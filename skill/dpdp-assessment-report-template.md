@@ -18,8 +18,10 @@
 This file is produced by Mode B of `dpdp-kit`'s `SKILL.md` (steps 1–7), not a separate review method.
 Do not re-assess from scratch here — fill this template with exactly what that assessment already found.
 
-1. Fill the **Summary** table: one row per control (01–32, plus any `controls/db/DB-*` assessed), its status,
-   top gap, evidence path, and the `master-checklist.md` ID(s) it maps to.
+1. Fill the **Summary** table: one row per control currently listed in `SKILL.md`'s index — today that's 01–32,
+   but match whatever the index actually lists at the time (add or drop rows if the kit's control count has
+   changed since this template's example rows were written), plus any `controls/db/DB-*` assessed. One row per
+   control, its status, top gap, evidence path, and the `master-checklist.md` ID(s) it maps to.
 2. For every control graded **Partial**, **Missing**, or **Not verifiable**, add a finding block below (one per
    control) with what's missing and the evidence grade reached (E1/E2/E3/Not static). Skip a block entirely for
    **Implemented**, **Implemented (policy)**, or **N/A** controls — collapse those to their one Summary row only.
