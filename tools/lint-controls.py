@@ -23,7 +23,7 @@ SECTIONS_FEATURE = ["Requirement", "Decide before building", "Rules", "Implement
 SECTIONS_OTHER = ["Requirement", "Decide before building", "Rules", "Implementation steps",
                   "Deliverable", "Verify", "Evidence for audit"]
 TAG_WORDS = re.compile(r"\b(?:s\.\d|r\.\d|CERT-In|policy|ASVS|NIST|OWASP|RFC|Mozilla|WCAG|CWE|SLSA|CIS|ISO|"
-                       r"see \d\d)")
+                       r"IRDAI|Aadhaar Act|SPDI|sector rules|see \d\d)")
 
 
 def trailing_group(line: str) -> str:
