@@ -57,6 +57,16 @@ Use this when asked "how DPDP compliant is this", "which controls exist", or bef
    and the gaps.
 7. Report a summary table: control, status, top gap, evidence path. Put security findings you found on the way
    (committed secrets, auth bypasses) first. Never print secret values.
+8. Save the assessment to a file, not just the chat reply:
+   - Copy `dpdp-kit/skill/dpdp-assessment-report-template.md`'s structure into
+     `dpdp-kit-scans/dpdp-assessment-<yyyy-mm-dd>.md` in the host repo root (create the folder
+     if missing). Fill it with the full summary table plus a findings section for every
+     Partial / Missing / Not-verifiable control — mirroring exactly what you already produced
+     for steps 4–7 above, not a re-derivation. If re-run the same day, overwrite that day's file.
+   - If `dpdp-kit-scans/` isn't already ignored by this repo, add `/dpdp-kit-scans/` to its
+     `.git/info/exclude` (local-only, nothing to commit — same handling security-kit's
+     `audit.sh` uses for its own scan history).
+   - Tell the user the report's file path, in addition to the inline summary.
 
 For large repos, assess in groups (01–05, 06–12, 13–18, 19–24, 25–32) so each group gets a full read.
 

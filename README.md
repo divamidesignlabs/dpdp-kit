@@ -11,7 +11,8 @@ It helps Claude build DPDP features the right way the first time, and assess an 
 3. Two modes:
    - **Build** — read the matching control, reuse the project's helpers, ask the open decisions, implement, verify.
    - **Assess** — go through all 32 controls, find evidence in the code, set a status per control
-     (Implemented / Partial / Missing / Not verifiable / N/A) and fill `.dpdp-kit/project-bindings.md`.
+     (Implemented / Partial / Missing / Not verifiable / N/A), fill `.dpdp-kit/project-bindings.md`, and save a
+     timestamped report to `dpdp-kit-scans/` in the host repo (see below).
 4. `.dpdp-kit/project-bindings.md` in the host repo maps each generic binding name (for example `requestRegister`,
    `captchaVerifier`) to that repo's own code, and records decisions and gaps.
 
@@ -23,6 +24,7 @@ on one edit cannot judge.
 ```
 dpdp-kit/
   skill/SKILL.md                 skill index: work type -> control file; build and assess modes
+  skill/dpdp-assessment-report-template.md  bundled report template for Assess mode (copied per-run, never edited in place)
   skill/master-checklist.md      source of truth: every DPDP item by stable ID, with legal source and control
   skill/controls/_TEMPLATE.md    format every control file follows
   skill/controls/NN-*.md         one file per control (01–32) — same in every repo
@@ -41,6 +43,7 @@ dpdp-kit/
 <host-repo>/                     PER REPO — never touched by kit updates
   .dpdp-kit/project-bindings.md  binding -> this repo's code, status, decisions, gaps
   .claude/skills/dpdp-controls   symlink -> ../../dpdp-kit/skill
+  dpdp-kit-scans/                Assess-mode reports (gitignored automatically — see below)
 ```
 
 ## Controls
@@ -59,6 +62,22 @@ Numbers 01–29 follow the row order of a common client DPDP application checkli
 requires at application level that the checklist did not list. Controls marked with an **Applies when** condition
 (for example 32, children) are N/A for projects where the condition is false.
 
+## Assessment report (`dpdp-kit-scans/`)
+
+Ask Claude to assess the project (Mode B) and it saves a dated report, not just a chat reply:
+`dpdp-kit-scans/dpdp-assessment-<yyyy-mm-dd>.md` in the host repo root, one new file per day (re-running the same
+day overwrites that day's file; old reports are never pruned — clean the folder out by hand whenever you like).
+
+It's filled from the bundled template (`skill/dpdp-assessment-report-template.md`): a Summary table (control,
+status, top gap, evidence path, `master-checklist.md` ID) for all 32 controls, plus a findings block for every
+control graded Partial, Missing, or Not verifiable — citing real `file:line` evidence, the evidence grade reached
+(E1 code / E2 test / E3 run / Not static), and any recorded decision or `TBD — owner`.
+
+Each report is a list of known compliance gaps — not something a routine `git add -A` should be able to commit.
+The first time a report is saved, if `dpdp-kit-scans/` isn't already covered by the host repo's `.gitignore`, it's
+added to that repo's own `.git/info/exclude` automatically (local-only, nothing to commit) — the same handling
+`security-kit`'s `audit.sh` uses for its own scan history.
+
 ## Add to a repo (git submodule)
 
 ```bash
@@ -69,10 +88,12 @@ bash dpdp-kit/install.sh .
 Then:
 
 1. Restart Claude Code and check that `dpdp-controls` appears in `/skills`.
-2. Ask Claude: "Assess this project against the DPDP controls." It fills `.dpdp-kit/project-bindings.md`.
+2. Ask Claude: "Assess this project against the DPDP controls." It fills `.dpdp-kit/project-bindings.md` and saves
+   a dated report to `dpdp-kit-scans/` (see [Assessment report](#assessment-report-dpdp-kit-scans) below).
    Review it: statuses marked "Not verifiable" need a person to check the cloud console, GitHub settings or contracts.
    Legal values marked `TBD — owner` need your DPO or counsel.
 3. Commit `.gitmodules`, `dpdp-kit`, `.dpdp-kit/`, the `.claude/skills/dpdp-controls` symlink and `CLAUDE.md`.
+   `dpdp-kit-scans/` stays local, gitignored automatically — nothing there needs committing.
 
 Without submodules, `bash dpdp-kit/install.sh /path/to/other-repo` copies the kit. Copies drift; use only for trials.
 
