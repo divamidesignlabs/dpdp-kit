@@ -60,6 +60,13 @@ Use this when asked "how DPDP compliant is this", "which controls exist", or bef
 
 For large repos, assess in groups (01–05, 06–12, 13–18, 19–24, 25–32) so each group gets a full read.
 
+## Master checklist
+
+`master-checklist.md` is the source of truth: every DPDP duty and related-law item as a stable ID (MAP, ACC, PUR,
+NTC, CNS, CHD, RTS, RTN, APP, LOG, DBA, BCK, INF, SDL, BRC, XFR, SCT, ORG) with level, legal source, condition,
+type and the control file that implements it. Cite these IDs in assessments and reports. ORG items sit outside the
+product: report them as "Not verifiable".
+
 ## Legal reference
 
 `reference/dpdp-act-and-rules.md` is wider background (as of 3 Dec 2026): commencement phases, Board status,

@@ -23,6 +23,7 @@ on one edit cannot judge.
 ```
 dpdp-kit/
   skill/SKILL.md                 skill index: work type -> control file; build and assess modes
+  skill/master-checklist.md      source of truth: every DPDP item by stable ID, with legal source and control
   skill/controls/_TEMPLATE.md    format every control file follows
   skill/controls/NN-*.md         one file per control (01–32) — same in every repo
   skill/controls/db/DB-NN-*.md    database controls (DB-01–28), index in skill/controls/db/README.md
@@ -32,6 +33,7 @@ dpdp-kit/
   templates/project-bindings.md  blank per-project bindings (generated)
   templates/claude-md-block.md   the CLAUDE.md block
   tools/gen-bindings-template.py regenerates templates/project-bindings.md from the control files
+  tools/checklist-crosswalk.py   checks master-checklist coverage, regenerates its summary and crosswalk
   tools/lint-controls.py         checks every control against the template and conventions
   docs/authoring-guide.md        rules for writing or changing a control
   install.sh                     wires the kit into a host repo
