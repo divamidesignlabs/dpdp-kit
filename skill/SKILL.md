@@ -1,11 +1,12 @@
 ---
 name: dpdp-controls
-description: India DPDP Act 2023 / DPDP Rules 2025 application controls. Use BEFORE building or changing features that collect, show, store, share, export, correct or delete personal data; privacy notice, consent, withdrawal, purposes; children or guardian data; rights requests, grievances, nomination, DPO contact, breach notices to users; login, passwords, SSO/MFA, roles, sessions, tokens, CSRF, CAPTCHA, rate limits; audit, failed-attempt or retention logs, SIEM; erasure and retention; CI security (SDLC, SAST, scans, security UAT), TLS, secrets, data-flow maps, test data. Also use when asked to assess a project's DPDP compliance or gaps.
+description: India DPDP Act 2023 / DPDP Rules 2025 controls. Use BEFORE building or changing features that collect, show, store, share, export, correct or delete personal data: privacy notice, consent, withdrawal, purposes; children or guardians; rights requests, grievances, DPO contact, breach notices; login, SSO/MFA, roles, sessions, tokens, CSRF, CAPTCHA, rate limits; audit logs, SIEM, retention, erasure; incident response, CERT-In; privacy review, exemptions, SDF duties; Aadhaar, insurance, health, SEBI, telecom; Consent Managers; compliance tests; cloud (encryption, networks, public buckets, IAM, SSH, audit trail, patching, hardening, Terraform, SPF/DKIM/DMARC, availability); CI security, TLS, secrets, data-flow maps, test data. Also use to assess a project's DPDP compliance or gaps.
 ---
 
 # DPDP Controls
 
-32 application controls, one file each in `controls/`. Every file is generic. This project's code is mapped in
+56 controls, one file each in `controls/`: 01–41 for the application and its process, 42–56 for cloud
+infrastructure. Every file is generic. This project's code is mapped in
 `.dpdp-kit/project-bindings.md` in the host repo.
 
 Two reference files back every control:
@@ -68,7 +69,7 @@ Use this when asked "how DPDP compliant is this", "which controls exist", or bef
      `audit.sh` uses for its own scan history).
    - Tell the user the report's file path, in addition to the inline summary.
 
-For large repos, assess in groups (01–05, 06–12, 13–18, 19–24, 25–32) so each group gets a full read.
+For large repos, assess in groups (01–05, 06–12, 13–18, 19–24, 25–32, 33–41, 42–49, 50–56) so each group gets a full read.
 
 ## Master checklist
 
@@ -120,9 +121,36 @@ load it by default; read only the section you need when the user asks a legal or
 | 30 | `30-notify-breach.md` | breach notices to affected users, incident affected-set queries | Feature |
 | 31 | `31-rights-grievance-desk.md` | rights request intake, grievances, nomination, deadlines, acknowledgements | Feature |
 | 32 | `32-children-and-guardians.md` | users under 18, dependants, age checks, parental consent, guardian of a person with disability, ads or tracking for minors | Feature |
+| 33 | `33-accountability-and-privacy-review.md` | fiduciary and processor roles, sub-processor approval, privacy review of new features, security policy, audit evidence pack | Process |
+| 34 | `34-exemptions-and-regulator-tracking.md` | s.17 exemptions, new MeitY or Board notifications, SDF status, Board orders and undertakings, IT Act s.43A / SPDI until May 2027 | Process |
+| 35 | `35-significant-data-fiduciary.md` | the client is notified as an SDF: DPO in India, independent audit, yearly DPIA, algorithm review, localisation | Process |
+| 36 | `36-incident-response-cert-in.md` | incident runbook, CERT-In 6-hour report, processor breach clauses, evidence hold, forensics, incident drills | Process |
+| 37 | `37-compliance-tests-in-ci.md` | automated tests for consent, withdrawal, erasure and access flows | Feature |
+| 38 | `38-consent-manager-operator.md` | the product is itself a Consent Manager: registration, First Schedule duties | Process |
+| 39 | `39-aadhaar-handling.md` | Aadhaar numbers, e-KYC, Aadhaar document uploads, masking | Feature |
+| 40 | `40-insurance-irdai.md` | insurer or insurance intermediary clients: IRDAI cyber and record rules | Process |
+| 41 | `41-health-sebi-telecom.md` | health, SEBI-regulated or telecom clients: sector consent, retention, localisation | Process |
+| 42 | `42-encrypt-cloud-storage.md` | cloud volumes, buckets, file shares, queues; key service, key rotation | Infra |
+| 43 | `43-network-segmentation.md` | VPCs, subnets, security groups, firewalls, environment separation | Infra |
+| 44 | `44-block-public-storage.md` | bucket policies, public access blocks, snapshot sharing, signed download links | Infra |
+| 45 | `45-cloud-console-sso-mfa.md` | cloud console and CLI sign-in, SSO, MFA, root account, break-glass | Infra |
+| 46 | `46-no-ssh-rdp-session-manager.md` | SSH, RDP, bastions, session manager, shell access to servers | Infra |
+| 47 | `47-least-privilege-cloud-iam.md` | cloud IAM roles and policies, access keys, admin rights, access reviews | Infra |
+| 48 | `48-cloud-audit-trail.md` | cloud audit trail, data events, VPC flow, WAF and load-balancer logs | Infra |
+| 49 | `49-cloud-threat-detection.md` | managed threat detection, posture management, WAF managed rules, findings | Infra |
+| 50 | `50-patch-hosts-and-images.md` | OS and base-image patching, runtimes, Kubernetes upgrades, end of life | Infra |
+| 51 | `51-hardening-baselines.md` | CIS hardening, container security context, pod security | Infra |
+| 52 | `52-infrastructure-as-code.md` | Terraform or other IaC, plan and apply pipeline, IaC scanning, drift | Infra |
+| 53 | `53-remove-unused-cloud-resources.md` | old snapshots, detached volumes, unused buckets, resource tags | Infra |
+| 54 | `54-disable-legacy-auth.md` | instance metadata v1, password SSH, basic auth on internal tools | Infra |
+| 55 | `55-email-domain-authentication.md` | SPF, DKIM, DMARC for domains that send user email | Infra |
+| 56 | `56-high-availability.md` | multi-zone deployment, database failover, RTO and RPO | Infra |
 
 Controls 01–29 follow the row order of a common DPDP application checklist used in Indian audits. Controls 30–32
-cover duties the Act and Rules require at application level that the checklist does not list.
+cover duties the Act and Rules require at application level that the checklist does not list. Controls 33–41 cover
+the product and process items of `master-checklist.md` that had no control: governance, exemptions, SDF duties,
+incident response and CERT-In, compliance tests, Consent Manager operators, Aadhaar and sector rules. Controls
+42–56 cover the cloud infrastructure items.
 
 ## Rules for every control
 
@@ -133,8 +161,9 @@ cover duties the Act and Rules require at application level that the checklist d
 - Legal choices (retention ceilings, purposes, lawful ground, response periods) come from the organisation. Mark them
   `TBD — <owner>` and never invent them.
 - Every control ends with evidence an auditor can check: a file path, a test run, a CI run, or a record.
-- Controls 01–32 cover the application and its delivery pipeline. Database-side controls (encryption at rest,
+- Controls 01–56 cover the application, its cloud infrastructure and its delivery pipeline. Database-side controls (encryption at rest,
   backups, restore and DR, DBA access, DB audit logs, hardening, network exposure) are in `controls/db/` (DB-01 to
   DB-28, index in `controls/db/README.md`): read the matching DB file when the work is on the database itself.
-  Infrastructure, endpoints and vendor contracts belong to separate checklists; Assess mode reports them as
-  "Not verifiable".
+  Office IT, endpoints and people (ORG items in `master-checklist.md`) belong to separate checklists; Assess mode
+  reports them as "Not verifiable". Cloud settings checked only in a console, not in `iacRepo`, are also "Not
+  verifiable" with where to check.

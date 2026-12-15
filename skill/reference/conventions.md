@@ -39,6 +39,30 @@ number; the other control writes "see NN" and does not restate it.
 | Breach notice to affected users (r.7(1)), the affected-set query | 30 | 16, 20 |
 | Rights and grievance desk: intake, identity check, `requestRegister`, deadlines, nomination (s.13, s.14, r.14) | 31 | 17, 18, 19, 20 |
 | Children and guardians (s.9, r.10–r.12), the r.11 guardian check, child flags in `subjectProfile` | 32 | 02, 04, 30 |
+| Fiduciary and processor roles, sub-processor approval, privacy review, security policy, audit evidence pack | 33 | 21, 27, 35 |
+| s.17 exemptions, watching for notifications (SDF, s.16, s.17(3)), Board orders and undertakings, SPDI duties until May 2027 | 34 | 19, 35 |
+| Significant Data Fiduciary duties (s.10(2), r.13) | 35 | 20, 27 |
+| Incident runbook, **the CERT-In 6-hour report and point of contact**, processor breach clauses, evidence hold, forensics, drills | 36 | 15, 30, 40, 41 |
+| Compliance tests for consent, withdrawal, erasure and access in CI | 37 | 21 |
+| Duties of a product that is itself a Consent Manager (r.4, First Schedule) | 38 | 02 |
+| Aadhaar numbers and documents | 39 | 05, 28 |
+| Insurance (IRDAI) duties | 40 | 15, 17, 36 |
+| Health, securities and telecom sector duties; `sectorRuleRegister` | 41 | 02, 04, 17, 27, 36, 40 |
+| Encryption at rest of cloud storage other than databases; cloud key management | 42 | 26, DB-01 |
+| Network segmentation and environment separation | 43 | DB-18, DB-19 |
+| Public access to buckets, shares and snapshots | 44 | 19 |
+| Human access to the cloud: SSO, MFA, root account, break-glass | 45 | 06, 46, 47 |
+| Server shell access: no SSH or RDP inbound, session manager | 46 | 54 |
+| Cloud IAM for people and workloads, access reviews | 47 | 07, DB-03 |
+| Cloud audit trail, flow, WAF and load-balancer logs | 48 | 15, 16 |
+| Managed cloud threat detection and its findings | 49 | 16, 36 |
+| Patching of hosts, images, runtimes and Kubernetes; end of life | 50 | 23, DB-16 |
+| Hardening baselines for hosts, containers and Kubernetes | 51 | DB-17 |
+| Infrastructure as code: review, IaC scanning, drift; `iacRepo` | 52 | 21, 42–51 |
+| Unused cloud storage resources | 53 | 17 |
+| Legacy authentication in the cloud (instance metadata v1, password SSH, basic auth) | 54 | 46, 51 |
+| SPF, DKIM and DMARC on sending domains | 55 | 30 |
+| High availability across zones | 56 | DB-25 |
 
 ## Registers vs runtime lookups
 
@@ -87,6 +111,9 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `clockSource` | Trusted, synchronised time |
 | `ciSystem` | The CI the project already uses |
 | `findingTracker` | Where security findings are tracked to closure |
+| `sectorRuleRegister` | Register: each sector instrument that applies, its version, duties and the control that meets each (owner 41; 40 uses it) |
+| `cloudAccounts` | The cloud accounts, subscriptions or projects the product runs in, per environment |
+| `iacRepo` | The infrastructure-as-code repository or folder (owner 52) |
 | `securityGate` | The required CI status check that blocks merge on failed security jobs (owner 21; 22 and 23 feed it) |
 
 ## Standard calls in patterns
@@ -223,6 +250,8 @@ and the team's answer goes into `.dpdp-kit/project-bindings.md`. Rules state the
 Every Rule ends with the source that makes it a rule:
 - `(s.6(4))`, `(r.8(3))` — the Act or the Rules.
 - `(CERT-In)` — the CERT-In Directions of 2022.
+- `(IRDAI)`, `(Aadhaar Act)`, `(IT Act s.43A; SPDI Rules 2011)`, `(sector rules)` — other Indian law that applies
+  beside DPDP (owners 34, 39, 40, 41). Never present them as DPDP.
 - `(ASVS 5.0 V3.3)`, `(NIST 800-63B)`, `(OWASP)`, `(RFC 9700)`, `(Mozilla TLS)`, `(WCAG 2.2)` — a named standard.
 - `(policy)` — the kit's default or the team's decision. It is not law, and the team may change it.
 - `(see NN)` — the rule is owned by control NN.

@@ -10,7 +10,7 @@ It helps Claude build DPDP features the right way the first time, and assess an 
    only the matching `skill/controls/NN-*.md`.
 3. Two modes:
    - **Build** — read the matching control, reuse the project's helpers, ask the open decisions, implement, verify.
-   - **Assess** — go through all 32 controls, find evidence in the code, set a status per control
+   - **Assess** — go through all 56 controls, find evidence in the code, set a status per control
      (Implemented / Partial / Missing / Not verifiable / N/A), fill `.dpdp-kit/project-bindings.md`, and save a
      timestamped report to `dpdp-kit-scans/` in the host repo (see below).
 4. `.dpdp-kit/project-bindings.md` in the host repo maps each generic binding name (for example `requestRegister`,
@@ -27,7 +27,7 @@ dpdp-kit/
   skill/dpdp-assessment-report-template.md  bundled report template for Assess mode (copied per-run, never edited in place)
   skill/master-checklist.md      source of truth: every DPDP item by stable ID, with legal source and control
   skill/controls/_TEMPLATE.md    format every control file follows
-  skill/controls/NN-*.md         one file per control (01–32) — same in every repo
+  skill/controls/NN-*.md         one file per control (01–56) — same in every repo
   skill/controls/db/DB-NN-*.md    database controls (DB-01–28), index in skill/controls/db/README.md
   skill/reference/dpdp-law.md    Act and Rules provisions the controls cite (official text)
   skill/reference/conventions.md owner of each rule, shared binding names, default values
@@ -57,9 +57,15 @@ dpdp-kit/
 | 21–24 | Secure SDLC, SAST, vulnerability scans, security UAT | Process |
 | 25–29 | TLS 1.2+, secrets storage, data-flow map, no prod PII in UAT, CAPTCHA | Infra / Process / Feature |
 | 30–32 | Breach notice to users, rights and grievance desk (incl. nomination), children and guardians | Feature |
+| 33–36 | Accountability and privacy review, exemptions and regulator orders, Significant Data Fiduciary, incident response and CERT-In | Process |
+| 37–39 | Compliance tests in CI, Consent Manager operator, Aadhaar | Feature / Process |
+| 40–41 | Insurance (IRDAI); health, SEBI and telecom sector rules | Process |
+| 42–49 | Cloud encryption at rest, network segmentation, no public storage, cloud SSO/MFA, no SSH/RDP, cloud IAM, cloud audit trail, threat detection | Infra |
+| 50–56 | Patching, hardening, infrastructure as code, unused resources, legacy auth, SPF/DKIM/DMARC, high availability | Infra |
 
 Numbers 01–29 follow the row order of a common client DPDP application checklist; 30–32 add duties the law
-requires at application level that the checklist did not list. Controls marked with an **Applies when** condition
+requires at application level that the checklist did not list; 33–41 cover the remaining product and process items
+of the master checklist, and 42–56 its cloud infrastructure items. Controls marked with an **Applies when** condition
 (for example 32, children) are N/A for projects where the condition is false.
 
 ## Assessment report (`dpdp-kit-scans/`)
@@ -69,7 +75,7 @@ Ask Claude to assess the project (Mode B) and it saves a dated report, not just 
 day overwrites that day's file; old reports are never pruned — clean the folder out by hand whenever you like).
 
 It's filled from the bundled template (`skill/dpdp-assessment-report-template.md`): a Summary table (control,
-status, top gap, evidence path, `master-checklist.md` ID) for all 32 controls, plus a findings block for every
+status, top gap, evidence path, `master-checklist.md` ID) for all 56 controls, plus a findings block for every
 control graded Partial, Missing, or Not verifiable — citing real `file:line` evidence, the evidence grade reached
 (E1 code / E2 test / E3 run / Not static), and any recorded decision or `TBD — owner`.
 
@@ -117,7 +123,7 @@ Without submodules, `bash dpdp-kit/install.sh /path/to/other-repo` copies the ki
 
 - Guidance for engineering, not legal advice. Retention periods, purposes and response deadlines come from the
   organisation's legal/DPO team; controls mark them `TBD — owner` instead of inventing them.
-- Scope is the application and its delivery pipeline. Database, infrastructure, endpoint, backup/DR and vendor
-  contract controls belong to separate checklists.
-- Controls 21–29 also depend on settings outside the repo (CI, cloud, GitHub); assessment reports these as
+- Scope is the application, its delivery pipeline, its cloud infrastructure (42–56) and its databases (DB-01–28).
+  Office IT, endpoints and people controls (the master checklist's ORG items) stay outside the kit.
+- Controls 21–29 and 42–56 also depend on settings outside the repo (CI, cloud, GitHub); assessment reports these as
   "Not verifiable" with where to check.

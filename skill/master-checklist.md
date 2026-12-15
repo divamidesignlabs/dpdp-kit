@@ -90,22 +90,22 @@ The status of each item is tracked per project, in that project's repo (`.dpdp-k
 
 | ID | Requirement | Level | Source | Applies | Type | Kit | Covers |
 |---|---|---|---|---|---|---|---|
-| ACC-01 | Record for each project who is the Data Fiduciary, who are Data Processors and any joint fiduciary (agency default: client is fiduciary, delivery team is processor) | MUST | s.2(i), s.2(k), s.8(1) | All | Process | — | — |
+| ACC-01 | Record for each project who is the Data Fiduciary, who are Data Processors and any joint fiduciary (agency default: client is fiduciary, delivery team is processor) | MUST | s.2(i), s.2(k), s.8(1) | All | Process | 33 | — |
 | ACC-02 | Name the DPO or contact person and the grievance owner, with business contact details | MUST | s.8(9), r.9 | All | Process | 20 | — |
 | ACC-03 | Valid contract with every processor before data flows: purpose, security safeguards, erasure on instruction, breach notice, sub-processor approval, audit cooperation | MUST | s.8(2), r.6(1)(f) | All | Process | DB-23 | D-23, I-13, GOV-01, SEC-06 |
-| ACC-04 | Sub-processors approved by the fiduciary and bound by the same terms | SHOULD | s.8(1), r.6(1)(f) | All | Process | — | GOV-01 |
-| ACC-05 | Privacy review (DPIA-style) for every new feature that touches personal data | SHOULD | s.8(4) | All | Process | — | GOV-04 |
-| ACC-06 | Audit evidence pack can be exported on demand: inventory, consents, notices, requests, logs, contracts | SHOULD | s.6(10), s.28 | All | Process | — | GOV-05 |
-| ACC-07 | Written technical and organisational security measures (security policy) | MUST | s.8(4), r.6(1)(g) | All | Process | — | — |
-| ACC-08 | Track whether the fiduciary is notified as a Significant Data Fiduciary; re-check on each notification | MUST | s.10 | All | Process | — | GOV-03 |
-| ACC-09 | SDF: DPO based in India and answerable to the board; independent data auditor | MUST | s.10(2)(a), s.10(2)(b) | SDF | Process | — | GOV-03 |
-| ACC-10 | SDF: yearly DPIA and data audit, significant observations reported to the Board | MUST | s.10(2)(c), r.13(1), r.13(2) | SDF | Process | — | GOV-03 |
-| ACC-11 | SDF: due diligence that technical measures, including algorithmic software, do not risk Data Principals' rights | MUST | r.13(3) | SDF | Process | — | GOV-03 |
-| ACC-12 | Record any s.17 exemption relied on (legal claims, offences, non-residents' data under foreign contract, merger, loan defaulter, research under the Second Schedule) and its scope; security safeguards still apply | MUST | s.17, r.16 | Exempt | Process | — | — |
+| ACC-04 | Sub-processors approved by the fiduciary and bound by the same terms | SHOULD | s.8(1), r.6(1)(f) | All | Process | 33 | GOV-01 |
+| ACC-05 | Privacy review (DPIA-style) for every new feature that touches personal data | SHOULD | s.8(4) | All | Process | 33 | GOV-04 |
+| ACC-06 | Audit evidence pack can be exported on demand: inventory, consents, notices, requests, logs, contracts | SHOULD | s.6(10), s.28 | All | Process | 33 | GOV-05 |
+| ACC-07 | Written technical and organisational security measures (security policy) | MUST | s.8(4), r.6(1)(g) | All | Process | 33 | — |
+| ACC-08 | Track whether the fiduciary is notified as a Significant Data Fiduciary; re-check on each notification | MUST | s.10 | All | Process | 34 | GOV-03 |
+| ACC-09 | SDF: DPO based in India and answerable to the board; independent data auditor | MUST | s.10(2)(a), s.10(2)(b) | SDF | Process | 35 | GOV-03 |
+| ACC-10 | SDF: yearly DPIA and data audit, significant observations reported to the Board | MUST | s.10(2)(c), r.13(1), r.13(2) | SDF | Process | 35 | GOV-03 |
+| ACC-11 | SDF: due diligence that technical measures, including algorithmic software, do not risk Data Principals' rights | MUST | r.13(3) | SDF | Process | 35 | GOV-03 |
+| ACC-12 | Record any s.17 exemption relied on (legal claims, offences, non-residents' data under foreign contract, merger, loan defaulter, research under the Second Schedule) and its scope; security safeguards still apply | MUST | s.17, r.16 | Exempt | Process | 34 | — |
 | ACC-13 | Process for government calls for information (Seventh Schedule), including a direction not to tell the person | MUST | s.36, r.23 | All | Process | 19 | — |
-| ACC-14 | Track Board directions, orders and voluntary undertakings to closure | MUST | s.27, s.32 | All | Process | — | — |
-| ACC-15 | Re-check the kit before 13 May 2027 and after each new notification (SDF list, s.16 restrictions, s.17(3) exemptions, Board formats, Supreme Court outcome) | SHOULD | policy | All | Process | — | — |
-| ACC-16 | Until 13 May 2027: published privacy policy, consent for sensitive personal data, reasonable security practices (ISO 27001 or equivalent) | MUST | IT Act s.43A; SPDI Rules 2011 | To May-27 | Process | — | — |
+| ACC-14 | Track Board directions, orders and voluntary undertakings to closure | MUST | s.27, s.32 | All | Process | 34 | — |
+| ACC-15 | Re-check the kit before 13 May 2027 and after each new notification (SDF list, s.16 restrictions, s.17(3) exemptions, Board formats, Supreme Court outcome) | SHOULD | policy | All | Process | 34 | — |
+| ACC-16 | Until 13 May 2027: published privacy policy, consent for sensitive personal data, reasonable security practices (ISO 27001 or equivalent) | MUST | IT Act s.43A; SPDI Rules 2011 | To May-27 | Process | 34 | — |
 
 ## PUR — Purpose, minimisation and accuracy
 
@@ -157,7 +157,7 @@ The status of each item is tracked per project, in that project's repo (`.dpdp-k
 | CNS-12 | Marketing and notification sends check consent at send time; every message has an unsubscribe link | MUST | s.6(4), s.6(6) | Consent | Code | 04 | — |
 | CNS-13 | Consent captured by staff or a representative records the actor and the channel | SHOULD | s.6(10) | Consent | Code | 02 | — |
 | CNS-14 | Accept and honour consent and withdrawals that arrive through a registered Consent Manager | SHOULD | s.6(7)–(9), r.4 | CM-int | Code | 02 | CONS-10 |
-| CNS-15 | Consent Manager operator: Board registration and First Schedule terms (Indian company, net worth at least ₹2 crore, data unreadable by the Consent Manager, records of consents, notices and sharing kept at least 7 years, machine-readable export, no subcontracting, audits, ownership disclosure) | MUST | s.6(9), r.4, First Schedule | CM-op | Process | — | — |
+| CNS-15 | Consent Manager operator: Board registration and First Schedule terms (Indian company, net worth at least ₹2 crore, data unreadable by the Consent Manager, records of consents, notices and sharing kept at least 7 years, machine-readable export, no subcontracting, audits, ownership disclosure) | MUST | s.6(9), r.4, First Schedule | CM-op | Process | 38 | — |
 
 ## CHD — Children and guardians
 
@@ -273,27 +273,27 @@ The status of each item is tracked per project, in that project's repo (`.dpdp-k
 | BCK-05 | Restore tested every quarter, with a recorded result | SHOULD | r.6(1)(d) | All | Process | DB-14 | D-14, I-17, I-22 |
 | BCK-06 | DR plan and runbook with RPO and RTO | SHOULD | r.6(1)(d) | All | Process | DB-25 | D-25, I-11 |
 | BCK-07 | DR environment, or infrastructure as code that rebuilds it, tested | SHOULD | r.6(1)(d) | All | Config | DB-25 | I-12 |
-| BCK-08 | High availability across zones for production | SHOULD | r.6(1)(d) | All | Config | — | I-34 |
+| BCK-08 | High availability across zones for production | SHOULD | r.6(1)(d) | All | Config | 56 | I-34 |
 
 ## INF — Cloud and hosting
 
 | ID | Requirement | Level | Source | Applies | Type | Kit | Covers |
 |---|---|---|---|---|---|---|---|
-| INF-01 | Encryption at rest for all cloud storage (block, object, file, queues) with managed keys and rotation | MUST | r.6(1)(a) | All | Config | — | I-02, SEC-01 |
+| INF-01 | Encryption at rest for all cloud storage (block, object, file, queues) with managed keys and rotation | MUST | r.6(1)(a) | All | Config | 42 | I-02, SEC-01 |
 | INF-02 | TLS 1.2+ on every hop (CDN, load balancer, service to service, outbound calls); HSTS | MUST | r.6(1)(a) | All | Config | 25 | A-25 |
-| INF-03 | Network segmentation: private subnets, security groups, network ACLs | MUST | r.6(1)(b) | All | Config | — | I-20 |
-| INF-04 | Public access blocked on storage buckets and snapshots | MUST | r.6(1)(b) | All | Config | — | — |
-| INF-05 | SSO and MFA on all human cloud access (console and CLI), conditional policies, no root use | SHOULD | r.6(1)(b) | All | Config | — | I-03, I-18 |
-| INF-06 | No inbound SSH or RDP; server access through a session manager with IAM and MFA, sessions logged | SHOULD | r.6(1)(b), r.6(1)(c) | All | Config | — | I-04, I-19 |
-| INF-07 | Least-privilege IAM roles, no long-lived access keys, reviewed every month | MUST | r.6(1)(b) | All | Config | — | I-31 |
-| INF-08 | Cloud audit trail in every region, VPC flow logs, WAF and load balancer logs enabled | MUST | r.6(1)(c) | All | Config | — | I-06, I-21 |
-| INF-09 | Threat detection (for example GuardDuty, Security Hub, WAF managed rules); findings exported beyond the tool's own retention | SHOULD | r.6(1)(c), r.6(1)(e) | All | Config | — | I-07, I-21, I-27 |
-| INF-10 | OS, images and Kubernetes patched; no end-of-life versions | SHOULD | r.6(1)(g) | All | Config | — | I-05 |
-| INF-11 | CIS hardening baselines for hosts, containers and Kubernetes | SHOULD | r.6(1)(g) | All | Config | — | — |
-| INF-12 | Infrastructure as code, reviewed changes, drift detection | SHOULD | r.6(1)(g) | All | Config | — | I-12 |
-| INF-13 | Unused snapshots, volumes and buckets deleted | SHOULD | s.8(7), r.6(1)(g) | All | Config | — | I-35 |
-| INF-14 | Legacy auth disabled in the cloud (instance metadata v1, password SSH, basic auth) | SHOULD | r.6(1)(b) | All | Config | — | I-30 |
-| INF-15 | Domain that sends user notices has SPF, DKIM and DMARC | SHOULD | r.7(1); policy | All | Config | — | I-28 |
+| INF-03 | Network segmentation: private subnets, security groups, network ACLs | MUST | r.6(1)(b) | All | Config | 43 | I-20 |
+| INF-04 | Public access blocked on storage buckets and snapshots | MUST | r.6(1)(b) | All | Config | 44 | — |
+| INF-05 | SSO and MFA on all human cloud access (console and CLI), conditional policies, no root use | SHOULD | r.6(1)(b) | All | Config | 45 | I-03, I-18 |
+| INF-06 | No inbound SSH or RDP; server access through a session manager with IAM and MFA, sessions logged | SHOULD | r.6(1)(b), r.6(1)(c) | All | Config | 46 | I-04, I-19 |
+| INF-07 | Least-privilege IAM roles, no long-lived access keys, reviewed every month | MUST | r.6(1)(b) | All | Config | 47 | I-31 |
+| INF-08 | Cloud audit trail in every region, VPC flow logs, WAF and load balancer logs enabled | MUST | r.6(1)(c) | All | Config | 48 | I-06, I-21 |
+| INF-09 | Threat detection (for example GuardDuty, Security Hub, WAF managed rules); findings exported beyond the tool's own retention | SHOULD | r.6(1)(c), r.6(1)(e) | All | Config | 49 | I-07, I-21, I-27 |
+| INF-10 | OS, images and Kubernetes patched; no end-of-life versions | SHOULD | r.6(1)(g) | All | Config | 50 | I-05 |
+| INF-11 | CIS hardening baselines for hosts, containers and Kubernetes | SHOULD | r.6(1)(g) | All | Config | 51 | — |
+| INF-12 | Infrastructure as code, reviewed changes, drift detection | SHOULD | r.6(1)(g) | All | Config | 52 | I-12 |
+| INF-13 | Unused snapshots, volumes and buckets deleted | SHOULD | s.8(7), r.6(1)(g) | All | Config | 53 | I-35 |
+| INF-14 | Legacy auth disabled in the cloud (instance metadata v1, password SSH, basic auth) | SHOULD | r.6(1)(b) | All | Config | 54 | I-30 |
+| INF-15 | Domain that sends user notices has SPF, DKIM and DMARC | SHOULD | r.7(1); policy | All | Config | 55 | I-28 |
 
 ## SDL — Secure SDLC and testing
 
@@ -305,7 +305,7 @@ The status of each item is tracked per project, in that project's repo (`.dpdp-k
 | SDL-04 | Secret scanning before commit and in CI | SHOULD | s.8(5) | All | Config | 26, 21 | — |
 | SDL-05 | Security UAT or VAPT before major releases; findings tracked to closure | SHOULD | r.6(1)(g) | All | Process | 24 | A-24 |
 | SDL-06 | No production personal data in dev, QA or UAT; masked or synthetic data, including on refresh | MUST | r.6(1)(a), s.8(5) | All | Process | 28, DB-10, DB-28 | A-28, D-10, D-28, SEC-07 |
-| SDL-07 | Automated tests for consent, withdrawal, erasure and access flows run in CI | SHOULD | s.6(10); policy | All | Code | — | — |
+| SDL-07 | Automated tests for consent, withdrawal, erasure and access flows run in CI | SHOULD | s.6(10); policy | All | Code | 37 | — |
 
 ## BRC — Breach and incident response
 
@@ -316,13 +316,13 @@ The status of each item is tracked per project, in that project's repo (`.dpdp-k
 | BRC-03 | Tell each affected person without delay through their account or registered contact: what, when and how much; likely consequences; mitigation; safety steps; contact | MUST | s.8(6), r.7(1) | All | Code | 30 | BRCH-01 |
 | BRC-04 | Tell the Board without delay: nature, extent, timing, location, likely impact | MUST | r.7(2)(a) | All | Process | 30 | BRCH-02 |
 | BRC-05 | Detailed report to the Board within 72 hours: facts, causes, mitigation, who caused it, remediation, report on user notices | MUST | r.7(2)(b) | All | Process | 30 | BRCH-02 |
-| BRC-06 | Report to CERT-In within 6 hours; designated point of contact | MUST | CERT-In | CERT-In | Process | — | BRCH-03 |
+| BRC-06 | Report to CERT-In within 6 hours; designated point of contact | MUST | CERT-In | CERT-In | Process | 36 | BRCH-03 |
 | BRC-07 | Tooling that lists affected people fast | SHOULD | r.7(1) | All | Code | 30 | BRCH-04 |
 | BRC-08 | Pre-approved breach notice templates in every supported language; guardians receive child notices | SHOULD | r.7(1), s.5(3) | All | Code | 30 | BRCH-04 |
 | BRC-09 | Breach register: every incident, decision and notice timestamp | SHOULD | r.7, s.6(10) | All | Process | 30 | — |
-| BRC-10 | Processor contracts require breach notice to the fiduciary within hours | SHOULD | s.8(6), r.6(1)(f) | All | Process | — | — |
-| BRC-11 | Forensic readiness: logs preserved, forensic partner on call | SHOULD | r.7(2)(b) | All | Process | — | — |
-| BRC-12 | Yearly incident drill (tabletop) | SHOULD | policy | All | Process | — | — |
+| BRC-10 | Processor contracts require breach notice to the fiduciary within hours | SHOULD | s.8(6), r.6(1)(f) | All | Process | 36 | — |
+| BRC-11 | Forensic readiness: logs preserved, forensic partner on call | SHOULD | r.7(2)(b) | All | Process | 36 | — |
+| BRC-12 | Yearly incident drill (tabletop) | SHOULD | policy | All | Process | 36 | — |
 
 ## XFR — Cross-border transfer
 
@@ -332,17 +332,17 @@ The status of each item is tracked per project, in that project's repo (`.dpdp-k
 | XFR-02 | Destinations checked against any s.16(1) restriction before deploying a region or onboarding a vendor | MUST | s.16(1) | Transfer | Process | 27 | GOV-02 |
 | XFR-03 | Government orders on making data available to a foreign State are met | MUST | r.15 | Transfer | Process | 27 | GOV-02 |
 | XFR-04 | Stricter sector localisation still applies (for example RBI payment data) | MUST | s.16(2) | Sector | Config | 27 | GOV-02 |
-| XFR-05 | SDF: notified data categories and their traffic data kept in India | MUST | r.13(4) | SDF | Config | — | GOV-03 |
+| XFR-05 | SDF: notified data categories and their traffic data kept in India | MUST | r.13(4) | SDF | Config | 35 | GOV-03 |
 
 ## SCT — Sector and related law
 
 | ID | Requirement | Level | Source | Applies | Type | Kit | Covers |
 |---|---|---|---|---|---|---|---|
-| SCT-01 | Insurance: incidents reported to IRDAI and CERT-In within 6 hours; 180-day log retention; NTP; cyber crisis plan; empanelled forensics; board reporting | MUST | IRDAI | Insurance | Process | — | BRCH-03 |
-| SCT-02 | Insurance record-keeping periods applied as legal holds | MUST | IRDAI, s.8(7) | Insurance | Code | 17 | RET-05 |
+| SCT-01 | Insurance: incidents reported to IRDAI and CERT-In within 6 hours; 180-day log retention; NTP; cyber crisis plan; empanelled forensics; board reporting | MUST | IRDAI | Insurance | Process | 40 | BRCH-03 |
+| SCT-02 | Insurance record-keeping periods applied as legal holds | MUST | IRDAI, s.8(7) | Insurance | Code | 17, 40 | RET-05 |
 | SCT-03 | BFSI: payment data stored in India; KYC records at least 5 years after the relationship ends; RBI outsourcing and IT directions | MUST | RBI, PMLA s.12 | BFSI | Config | 17 | RET-05 |
-| SCT-04 | Aadhaar: collect only where law allows; store tokenised or in a vault; mask on display | MUST | Aadhaar Act 2016 | Aadhaar | Code | — | — |
-| SCT-05 | Health, SEBI and telecom: sector consent artefacts, retention and localisation | MUST | sector rules | Health, Sector | Process | — | — |
+| SCT-04 | Aadhaar: collect only where law allows; store tokenised or in a vault; mask on display | MUST | Aadhaar Act 2016 | Aadhaar | Code | 39 | — |
+| SCT-05 | Health, SEBI and telecom: sector consent artefacts, retention and localisation | MUST | sector rules | Health, Sector | Process | 41 | — |
 | SCT-06 | State clients: s.7(b) or s.7(c) ground recorded; Second Schedule standards for subsidies and benefits | MUST | s.7(b), s.7(c), r.5 | State | Process | 04 | — |
 
 ## ORG — Organisational and physical
@@ -397,7 +397,7 @@ and names the owner.
 | SCT | 6 |
 | ORG | 17 |
 
-Product items with no control file yet (38): ACC-01, ACC-04, ACC-05, ACC-06, ACC-07, ACC-08, ACC-09, ACC-10, ACC-11, ACC-12, ACC-14, ACC-15, ACC-16, CNS-15, BCK-08, INF-01, INF-03, INF-04, INF-05, INF-06, INF-07, INF-08, INF-09, INF-10, INF-11, INF-12, INF-13, INF-14, INF-15, SDL-07, BRC-06, BRC-10, BRC-11, BRC-12, XFR-05, SCT-01, SCT-04, SCT-05.
+Product items with no control file yet (0): .
 
 ## Crosswalk (generated)
 
@@ -586,6 +586,30 @@ Where every old checklist row and reference-doc requirement ID went.
 | 30 | BRC-01, BRC-02, BRC-03, BRC-04, BRC-05, BRC-07, BRC-08, BRC-09 |
 | 31 | RTS-01, RTS-09, RTS-10, RTS-11, RTS-12, RTS-13, RTS-14, RTS-15 |
 | 32 | CHD-01, CHD-02, CHD-03, CHD-04, CHD-05, CHD-06, CHD-07, CHD-08 |
+| 33 | ACC-01, ACC-04, ACC-05, ACC-06, ACC-07 |
+| 34 | ACC-08, ACC-12, ACC-14, ACC-15, ACC-16 |
+| 35 | ACC-09, ACC-10, ACC-11, XFR-05 |
+| 36 | BRC-06, BRC-10, BRC-11, BRC-12 |
+| 37 | SDL-07 |
+| 38 | CNS-15 |
+| 39 | SCT-04 |
+| 40 | SCT-01, SCT-02 |
+| 41 | SCT-05 |
+| 42 | INF-01 |
+| 43 | INF-03 |
+| 44 | INF-04 |
+| 45 | INF-05 |
+| 46 | INF-06 |
+| 47 | INF-07 |
+| 48 | INF-08 |
+| 49 | INF-09 |
+| 50 | INF-10 |
+| 51 | INF-11 |
+| 52 | INF-12 |
+| 53 | INF-13 |
+| 54 | INF-14 |
+| 55 | INF-15 |
+| 56 | BCK-08 |
 | DB-01 | DBA-01 |
 | DB-02 | BCK-02 |
 | DB-03 | DBA-02 |
