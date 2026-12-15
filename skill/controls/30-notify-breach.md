@@ -5,7 +5,7 @@
 **Type:** Feature
 **Applies when:** Always
 **Bindings:** `dataInventory`, `auditLogReader`, `subjectProfile`, `disclosureLog`, `incidentRegister`, `breachTemplates`, `notifier`, `contactSource`, `auditRecorder`, `clockSource` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`)
-**Related controls:** 13 Audit logs, 16 SIEM and alerts, 20 Contact details, 27 Data-flow map, 31 Rights and grievance desk, 32 Children
+**Related controls:** 13 Audit logs, 16 SIEM and alerts, 20 Contact details, 27 Data-flow map, 31 Rights and grievance desk, 32 Children, 36 Incident response
 
 ## Requirement
 
@@ -47,7 +47,7 @@ Ask the user; do not guess. Record the answers in `.dpdp-kit/project-bindings.md
 - Delivery status (queued, sent, delivered, failed) is recorded per person, failures are retried on another registered channel, and a delivery report can be exported for the Board. (r.7(2)(b)(vi))
 - Each send is a `breach.notice.sent` audit event with the canonical fields and no message content. (see 13)
 - The full flow is tested in a dry run against test accounts, at the D7 frequency. (policy)
-- The incident runbook keeps the CERT-In 6-hour report as its own track, owned outside this control. (CERT-In)
+- The incident runbook keeps the CERT-In 6-hour report as its own track (see 36). (CERT-In)
 
 ## Implementation steps
 

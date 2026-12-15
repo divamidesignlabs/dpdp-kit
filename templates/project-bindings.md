@@ -50,6 +50,9 @@ Verified against: <branch>, <date>
 | `clockSource` | |
 | `ciSystem` | |
 | `findingTracker` | |
+| `sectorRuleRegister` | |
+| `cloudAccounts` | |
+| `iacRepo` | |
 | `securityGate` | |
 
 ## 01 Show Privacy Notice
@@ -834,5 +837,528 @@ Decisions:
 - D5 Child declares and no parent consents: 
 - D6 Turning 18: 
 - D7 Dependants added by a parent: 
+
+Gaps:
+
+## 33 Accountability and Privacy Review
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `recipientRegister`, `dataInventory`, `purposeRegister`, `consentStore`, `noticeRegistry`, `requestRegister`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `accountabilityRecord` | |
+| `privacyReviewRecord` | |
+| `securityPolicy` | |
+| `evidencePackExporter` | |
+
+Decisions:
+- D1 Roles: 
+- D2 Sub-processor approval: 
+- D3 Review trigger: 
+- D4 Review approver: 
+- D5 Security policy basis: 
+- D6 Evidence pack format: 
+
+Gaps:
+
+## 34 Exemptions, Notifications and Regulator Orders
+
+Applies when: Always. The exemption rules apply only when the team relies on an s.17 exemption.
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `dataInventory`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `exemptionRegister` | |
+| `lawWatchLog` | |
+| `regulatorOrderRegister` | |
+| `privacyPolicyPage` | |
+| `securityPolicy` | |
+
+Decisions:
+- D1 Watch owner and frequency: 
+- D2 Exemption sign-off: 
+- D3 SPDI privacy policy: 
+- D4 Order tracking: 
+
+Gaps:
+
+## 35 Significant Data Fiduciary Duties
+
+Applies when: the client is notified as a Significant Data Fiduciary under s.10(1) (34 tracks this)
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `dataInventory`, `recipientRegister`, `contactSource`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `sdfRecord` | |
+| `dpiaReport` | |
+| `dataAuditReport` | |
+| `algorithmReview` | |
+
+Decisions:
+- D1 Auditor: 
+- D2 DPIA method: 
+- D3 What counts as algorithmic: 
+- D4 Localisation scope: 
+- D5 Who reports to the Board: 
+
+Gaps:
+
+## 36 Incident Response and CERT-In Reporting
+
+Applies when: Always. The CERT-In rules apply where the organisation is covered by the CERT-In Directions (almost every Indian body corporate).
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `recipientRegister`, `clockSource`, `alertSink`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `incidentRunbook` | |
+| `incidentRegister` | |
+| `certInContact` | |
+| `forensicPartner` | |
+| `drillRecord` | |
+
+Decisions:
+- D1 CERT-In point of contact: 
+- D2 Processor notice window: 
+- D3 Forensic partner: 
+- D4 Drill frequency: 
+- D5 Severity scale: 
+
+Gaps:
+
+## 37 Compliance Tests in CI
+
+Applies when: Always. A case may be skipped only when the control that owns its flow (02, 03, 17 or 19) is N/A, with that reason written down.
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `ciSystem`, `securityGate`, `consentStore`, `erasureQueue`, `legalHoldRegister`, `requestRegister`, `clockSource`, `auditRecorder`
+
+| Binding | Use in this repo |
+|---|---|
+| `complianceTestSuite` | |
+| `testAccounts` | |
+
+Decisions:
+- D1 Test level: 
+- D2 Gate: 
+- D3 Time: 
+- D4 Data: 
+
+Gaps:
+
+## 38 Consent Manager Operator
+
+Applies when: the product is, or will register as, a Consent Manager. A product that only integrates a Consent Manager uses 02.
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `consentStore`, `retentionSchedule`, `recipientRegister`, `auditRecorder`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `cmRegistration` | |
+| `dataSharingChannel` | |
+
+Decisions:
+- D1 Record period: 
+- D2 Sharing design: 
+- D3 Audit cycle: 
+- D4 Export format: 
+
+Gaps:
+
+## 39 Aadhaar Handling
+
+Applies when: the product collects, stores, displays or verifies Aadhaar numbers or Aadhaar documents
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `purposeRegister`, `dataInventory`, `redactionFilter`, `authorizationGuard`, `auditRecorder`, `secretStore`
+
+| Binding | Use in this repo |
+|---|---|
+| `aadhaarVault` | |
+
+Decisions:
+- D1 Need: 
+- D2 Storage: 
+- D3 Document images: 
+- D4 Who may reveal the full number: 
+
+Gaps:
+
+## 40 Insurance Sector Duties
+
+Applies when: the client is an insurer or an IRDAI-regulated intermediary (for example a broker, TPA, corporate agent or web aggregator), or the product processes data for one
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `sectorRuleRegister`, `retentionSchedule`, `legalHoldRegister`, `clockSource`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `incidentRunbook` | |
+| `forensicPartner` | |
+
+Decisions:
+- D1 Instruments: 
+- D2 Record periods: 
+- D3 Who files with IRDAI: 
+
+Gaps:
+
+## 41 Health, Securities and Telecom Sector Rules
+
+Applies when: the client is in health, securities markets (SEBI-regulated) or telecom, or the product processes data for such a client
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `sectorRuleRegister`, `consentStore`, `purposeRegister`, `retentionSchedule`, `legalHoldRegister`, `dataInventory`, `recipientRegister`, `findingTracker`
+
+
+Decisions:
+- D1 Sector and instruments: 
+- D2 Health consent artefacts: 
+- D3 Localisation: 
+- D4 Review cycle: 
+
+Gaps:
+
+## 42 Encrypt Cloud Storage at Rest
+
+Applies when: the product runs on cloud infrastructure the team or the client controls
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `iacRepo`, `cloudAccounts`, `dataInventory`, `secretStore`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `kmsKeys` | |
+
+Decisions:
+- D1 Key type: 
+- D2 Key scope: 
+- D3 Rotation: 
+
+Gaps:
+
+## 43 Network Segmentation
+
+Applies when: the product runs on cloud infrastructure the team or the client controls
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `iacRepo`, `cloudAccounts`, `dataInventory`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `networkLayout` | |
+
+Decisions:
+- D1 Environment separation: 
+- D2 Outbound traffic: 
+- D3 Service-to-service rules: 
+
+Gaps:
+
+## 44 Block Public Storage Access
+
+Applies when: the product runs on cloud infrastructure the team or the client controls
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `iacRepo`, `cloudAccounts`, `dataInventory`, `alertSink`, `findingTracker`
+
+
+Decisions:
+- D1 Public website assets: 
+- D2 Signed link lifetime: 
+
+Gaps:
+
+## 45 SSO and MFA for Cloud Access
+
+Applies when: the product runs on cloud infrastructure the team or the client controls
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `cloudAccounts`, `iacRepo`, `alertSink`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `identityProvider` | |
+
+Decisions:
+- D1 Identity provider: 
+- D2 Second factor: 
+- D3 Session length: 
+- D4 Conditional access: 
+
+Gaps:
+
+## 46 No Inbound SSH or RDP
+
+Applies when: the product runs on virtual machines, containers or nodes the team or the client manages
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `iacRepo`, `cloudAccounts`, `alertSink`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `sessionManager` | |
+| `identityProvider` | |
+
+Decisions:
+- D1 Access path: 
+- D2 Session recording: 
+- D3 Production shell access: 
+
+Gaps:
+
+## 47 Least-Privilege Cloud IAM
+
+Applies when: the product runs on cloud infrastructure the team or the client controls
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `iacRepo`, `cloudAccounts`, `secretStore`, `alertSink`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `identityProvider` | |
+| `accessReviewLog` | |
+
+Decisions:
+- D1 Review frequency: 
+- D2 Admin rights: 
+- D3 Unused permission threshold: 
+
+Gaps:
+
+## 48 Cloud Audit Trail and Network Logs
+
+Applies when: the product runs on cloud infrastructure the team or the client controls
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `iacRepo`, `cloudAccounts`, `dataInventory`, `retentionSchedule`, `alertSink`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `cloudAuditTrail` | |
+
+Decisions:
+- D1 Data events: 
+- D2 Central log account: 
+- D3 Flow log scope: 
+
+Gaps:
+
+## 49 Cloud Threat Detection
+
+Applies when: the product runs on cloud infrastructure the team or the client controls
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `cloudAccounts`, `iacRepo`, `alertSink`, `retentionSchedule`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `threatDetector` | |
+
+Decisions:
+- D1 Services: 
+- D2 Paging threshold: 
+- D3 Triage time: 
+
+Gaps:
+
+## 50 Patch Hosts, Images and Kubernetes
+
+Applies when: the product runs on virtual machines, container images or Kubernetes clusters the team or the client manages
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `iacRepo`, `cloudAccounts`, `ciSystem`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `patchBaseline` | |
+
+Decisions:
+- D1 Patch method: 
+- D2 Routine cadence: 
+- D3 End-of-life warning: 
+
+Gaps:
+
+## 51 Hardening Baselines
+
+Applies when: the product runs on virtual machines, containers or Kubernetes clusters the team or the client manages
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `iacRepo`, `ciSystem`, `securityGate`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `hardeningBaseline` | |
+
+Decisions:
+- D1 Benchmark level: 
+- D2 Check point: 
+
+Gaps:
+
+## 52 Infrastructure as Code
+
+Applies when: the product runs on cloud infrastructure the team or the client controls
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `iacRepo`, `cloudAccounts`, `ciSystem`, `securityGate`, `alertSink`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `driftDetector` | |
+
+Decisions:
+- D1 Tool: 
+- D2 Who applies: 
+- D3 Drift check: 
+- D4 IaC scanner: 
+
+Gaps:
+
+## 53 Remove Unused Cloud Resources
+
+Applies when: the product runs on cloud infrastructure the team or the client controls
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `cloudAccounts`, `iacRepo`, `dataInventory`, `retentionSchedule`, `legalHoldRegister`, `findingTracker`
+
+
+Decisions:
+- D1 Scan frequency: 
+- D2 Unused threshold: 
+- D3 Required tags: 
+
+Gaps:
+
+## 54 Disable Legacy Authentication in the Cloud
+
+Applies when: the product runs on cloud infrastructure the team or the client controls
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `iacRepo`, `cloudAccounts`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `hardeningBaseline` | |
+
+Decisions:
+- D1 Metadata hop limit: 
+- D2 Internal tools: 
+
+Gaps:
+
+## 55 Email Domain Authentication
+
+Applies when: the product sends email to users (sign-up, OTP, consent, rights replies, breach notices)
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `notifier`, `iacRepo`, `alertSink`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `mailDomain` | |
+
+Decisions:
+- D1 Sending domain: 
+- D2 DMARC policy: 
+- D3 Report handling: 
+
+Gaps:
+
+## 56 High Availability Across Zones
+
+Applies when: the product runs in production on cloud infrastructure the team or the client controls
+
+Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
+
+Evidence: 
+
+Shared: `iacRepo`, `cloudAccounts`, `alertSink`, `findingTracker`
+
+| Binding | Use in this repo |
+|---|---|
+| `haTopology` | |
+
+Decisions:
+- D1 Targets: 
+- D2 Zones: 
+- D3 Failover test: 
 
 Gaps:
