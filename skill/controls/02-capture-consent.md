@@ -16,7 +16,7 @@
 | Owner (control) | DPO or the authorised privacy contact |
 | Owner (implementation) | Engineering lead of the product |
 | Bindings | `consentStore`, `noticeRegistry`, `purposeRegister`, `subjectProfile`, `authorizationGuard`, `contactSource`, `guardianVerifier`, `consentManagerGateway`, `auditRecorder`, `alertSink`, `secretStore`, `clockSource` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`) |
-| Reference utility | `../utilities/consent/` (JavaScript; tests named by T-ID) |
+| Reference utility | `../utilities/consent/` (`consent.mjs` and `consent.test.mjs`; tests named by T-ID) |
 | Related controls | 01 Privacy Notice, 03 Consent Withdrawal, 04 Purpose Restriction, 05 Remove Unnecessary Fields, 07 Role-Based Access, 13 CRUD Logs, 15 Log Retention, 20 DPO Details, 32 Children's Data |
 
 ## 1. Objective
@@ -113,7 +113,7 @@ E examine, I interview (NIST SP 800-53A).
 
 Structure follows ISO/IEC TS 27560; the field names are the kit's (`consentStore` in `../reference/conventions.md`).
 The person chooses only `purposeId`, `channel` and `state`; the server validates those and sets every other field.
-Machine-readable copy: `../utilities/consent/src/record-spec.js`.
+Machine-readable copy: `REQUIRED_FIELDS` and `HASHED_FIELDS` in `../utilities/consent/consent.mjs`.
 
 | Field | Required | Set by | Notes |
 |---|---|---|---|
@@ -158,8 +158,8 @@ Only `Granted` permits processing. Every arrow appends a record; none edits an e
    Resolve the bindings and ask D1–D7.
 2. **Items:** read consent-based purposes from `purposeRegister`; create one item per purpose and D1 grain.
 3. **Store:** build `consentStore` append-only. The application's database role gets INSERT and SELECT only, a
-   trigger blocks UPDATE and DELETE for everyone, and the D2 keyed chain uses a key from `secretStore`. Schemas:
-   `../utilities/consent/schema/`.
+   trigger blocks UPDATE and DELETE for everyone, and the D2 keyed chain uses a key from `secretStore`. Table SQL:
+   `../utilities/consent/README.md`.
 4. **Capture endpoint:** identity from the session, notice check against `noticeRegistry`, scope checked by
    `authorizationGuard`, time from `clockSource`, records and `auditRecorder` events in one transaction.
 5. **Screens:** nothing pre-selected, equal Yes and No, D4 handling, labels naming each purpose, keyboard support.
@@ -176,7 +176,7 @@ JavaScript or TypeScript projects can use `../utilities/consent/` directly; othe
 
 ```js
 // Illustrative: wiring the reference utility. Every dependency is a binding from project-bindings.md.
-import { createConsentStore, createConsentCapture, toHttp } from "../dpdp-kit/skill/utilities/consent/src/index.js";
+import { createConsentStore, createConsentCapture, toHttp } from "../dpdp-kit/skill/utilities/consent/consent.mjs";
 
 const consentStore = createConsentStore({ adapter, secretStore, alertSink, clockSource });
 const { capture } = createConsentCapture({
@@ -214,7 +214,7 @@ export async function postConsents(req, res) {
 ## 9. Verification procedures
 
 Each case states its procedure and expected result exactly, so a test cannot pass without proving the requirement.
-Cases marked "unit" are implemented in `../utilities/consent/test/`.
+Cases marked "unit" are implemented in `../utilities/consent/consent.test.mjs`.
 
 | ID | Covers | Procedure | Expected result | Method |
 |---|---|---|---|---|
@@ -229,15 +229,15 @@ Cases marked "unit" are implemented in `../utilities/consent/test/`.
 | T09 | R10 | Grant, then deny the same item | Two records; the first byte-for-byte unchanged; second links to the first | T, unit |
 | T10 | R11, R12 | Save with `subjectId`, `at`, `noticeVersion`, `proxy`, `source` in the body; read the record | Every §6 required field present; server values stored; body values ignored | T, unit |
 | T11 | R10 | Run UPDATE, DELETE and TRUNCATE as the application's database user, and UPDATE as the owner | All rejected | T, database |
-| T12 | R14 | Edit a record directly, recompute the chain **without** the key, run `verifyChain`; repeat with a wrong key | Detected; `consent-ledger-tampered` alert raised | T, unit and database |
+| T12 | R14 | Edit a record directly, recompute the chain **without** the key, run `verifyChain`; repeat with a wrong key | Detected; `consent-ledger-tampered` alert raised | T, unit |
 | T13 | R13 | Save two items with one invalid; force a database failure on the second insert; force the audit write to fail | Nothing stored in each case; the screen shows an error | T unit, rendered UI |
 | T14 | R15 | `hasConsent` with no record, and after `denied`, `withdrawn`, `expired` | false each time | T, unit |
 | T15 | R16 | Request or change another person's records with your own session | 404 (see 07) | T, unit and end to end |
 | T16 | R17 | Compare the configured retention for consent records with D3 | Match | E |
 | T17 | R18 | Submit consent for a child before guardian verification, then with a verified guardian | Refused; then stored with all four guardian fields and `proxy: true` | T, unit |
 | T18 | R19 | Record a choice as staff for a person; then as another user; then as staff with assisted capture turned off | Stored with actor, person and `proxy: true`; then refused twice | T, unit |
-| T19 | R20 | Send a message from an unregistered Consent Manager, then from a registered one | Refused; then stored with `source: consentManager` and the manager's id | T, unit |
-| T20 | R21 | For **each** capture channel, save one decision and check the stored record against the §6 required list | Every channel's record has every required field | T, unit, one case per channel |
+| T19 | R20 | Send a message from an unregistered Consent Manager, then from a registered one | Refused; then stored with `source: consentManager` and the manager's id | T, end to end |
+| T20 | R21 | For **each** capture channel, save one decision and check the stored record against the §6 required list | Every channel's record has every required field | T, one case per channel (unit for screen, staff and guardian) |
 | T21 | R22 | Run an automated accessibility check (for example axe) on the consent screen, plus one manual screen-reader pass | No violations; each label and state is announced | T and I |
 
 ## 10. Audit evidence

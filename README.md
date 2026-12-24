@@ -30,7 +30,7 @@ dpdp-kit/
   skill/controls/_TEMPLATE.md    format of controls not yet converted (v1)
   skill/controls/NN-*.md         one file per control (01–56) — same in every repo
   skill/utilities/README.md      rules for reference utilities and their index
-  skill/utilities/consent/       control 02 utility: tamper-evident consent records, capture service, SQL schemas, tests
+  skill/utilities/consent/       control 02 utility: consent.mjs, consent.test.mjs, README.md
   skill/controls/db/DB-NN-*.md    database controls (DB-01–28), index in skill/controls/db/README.md
   skill/reference/dpdp-law.md    Act and Rules provisions the controls cite (official text)
   skill/reference/conventions.md owner of each rule, shared binding names, default values

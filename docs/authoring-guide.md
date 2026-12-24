@@ -65,7 +65,7 @@ control" below). The linter detects v2 by the `## 0. Control card` heading and a
   covers a requirement that does not exist.
 - **Decisions:** at most 8, each with options, a default with a reason, and who decides.
 - **Anti-patterns:** a Feature control's section 8.3 table carries the `BAD:` marker.
-- **Reference utility:** `../utilities/<subject>/` must exist with a `README.md` and `test/*.test.js`.
+- **Reference utility:** `../utilities/<subject>/` must exist with a `README.md` and a `<subject>.test.mjs`.
 - The v1 rules on banned text, bindings, event types and actor types apply unchanged.
 
 Size: about 280 lines at most. The extra length buys IDs and tables, not more prose: keep each cell to one statement.
@@ -84,10 +84,10 @@ What v2 adds over v1, and why:
 ## Reference utilities
 
 A control whose rules are easy to get subtly wrong (tamper evidence, transactions, server-side trust) ships a
-utility in `skill/utilities/<subject>/`. Follow the nine rules in `skill/utilities/README.md`. In short: plain
-JavaScript, no dependencies, bindings injected by their conventions names, storage through an adapter with a
-contract test, schemas that enforce the database rules themselves, and tests named by T-ID that fail when the rule
-is broken.
+utility in `skill/utilities/<subject>/`: three files, `<subject>.mjs`, `<subject>.test.mjs` and `README.md`. Follow
+the rules in `skill/utilities/README.md`. In short: plain JavaScript, no dependencies, bindings injected by their
+conventions names, storage through a small adapter with an in-memory reference, and tests named by T-ID that fail
+when the rule is broken.
 
 Before committing a utility, break each rule it enforces once (skip a check, drop a transaction, trust a client
 value) and confirm a test goes red. A test that cannot fail is worse than none.
@@ -95,7 +95,7 @@ value) and confirm a test goes red. A test that cannot fail is worse than none.
 Run all utility tests:
 
 ```bash
-for d in skill/utilities/*/; do (cd "$d" && npm test) || exit 1; done
+node --test skill/utilities/*/*.test.mjs
 ```
 
 ## Converting a control to v2

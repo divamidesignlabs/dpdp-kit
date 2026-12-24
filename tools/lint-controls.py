@@ -280,8 +280,8 @@ def lint_v2(path: Path, text: str, existing: set[str], retired: set[str], events
         udir = CONTROLS.parent / "utilities" / um.group(1)
         if not (udir / "README.md").is_file():
             errs.append(f"reference utility {um.group(1)}/ has no README.md")
-        if not list((udir / "test").glob("*.test.js")) if (udir / "test").is_dir() else True:
-            errs.append(f"reference utility {um.group(1)}/ has no tests in test/*.test.js")
+        if not list(udir.glob("*.test.mjs")) + list(udir.glob("*.test.js")):
+            errs.append(f"reference utility {um.group(1)}/ has no <name>.test.mjs file")
     elif utility.lower() != "none":
         errs.append("Reference utility must be `../utilities/<subject>/` or 'none'")
 
