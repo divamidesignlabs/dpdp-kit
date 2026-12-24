@@ -85,20 +85,20 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `consentStore`, `noticeRegistry`, `purposeRegister`, `subjectProfile`, `authorizationGuard`, `contactSource`, `guardianVerifier`, `auditRecorder`, `alertSink`, `clockSource`
+Shared: `consentStore`, `noticeRegistry`, `purposeRegister`, `subjectProfile`, `authorizationGuard`, `contactSource`, `guardianVerifier`, `auditRecorder`, `alertSink`, `secretStore`, `clockSource`
 
 | Binding | Use in this repo |
 |---|---|
 | `consentManagerGateway` | |
 
 Decisions:
-- D1 Grain of an item: 
-- D2 Tamper evidence: 
-- D3 Retention of consent records: 
-- D4 "Skip" or no answer: 
-- D5 Expiry: 
-- D6 Assisted capture: 
-- D7 Consent Manager intake: 
+- D1 How fine-grained is each consent item?: 
+- D2 How are consent records protected from change?: 
+- D3 How long are consent records kept?: 
+- D4 What does "skip" or no answer do?: 
+- D5 Does consent expire?: 
+- D6 Can someone record a choice for another person?: 
+- D7 Are Consent Manager messages accepted?: 
 
 Gaps:
 
