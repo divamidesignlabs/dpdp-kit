@@ -9,6 +9,17 @@ description: India DPDP Act 2023 / DPDP Rules 2025 controls. Use BEFORE building
 infrastructure. Every file is generic. This project's code is mapped in
 `.dpdp-kit/project-bindings.md` in the host repo.
 
+Control files come in two formats while the kit migrates. Both carry the same duties; only the layout differs.
+
+| Part | v1 (most controls) | v2 (control card at the top, e.g. 02) |
+|---|---|---|
+| Applies when, bindings | `**Applies when:**`, `**Bindings:**` header lines | Rows in "0. Control card" |
+| Decisions to ask | "Decide before building" bullets D1… | "4. Decisions required before building" table D1… |
+| What must be true | "Rules" bullets | "5. Requirements" table R01…, each with level, basis and the tests that prove it |
+| How to check it | "Verify" checkboxes | "9. Verification procedures" table T01…, each naming the R-IDs it covers |
+| Patterns | "Correct pattern" / "Bad pattern" | "8.2 Reference pattern" / "8.3 Anti-patterns" |
+| Working code | none | "Reference utility" row: a folder in `utilities/` with code and tests |
+
 Two reference files back every control:
 - `reference/dpdp-law.md`: the Act and Rules provisions, with commencement dates, quoted from the official gazette.
 - `reference/conventions.md`: which control owns which rule or number, the shared binding names, the canonical log
@@ -21,11 +32,17 @@ Two reference files back every control:
    `reference/dpdp-law.md` only when a legal point needs checking.
 3. Open `.dpdp-kit/project-bindings.md`. Reuse the helper bound to each binding name. If a binding says
    "none — build it", build one shared helper and record it there.
-4. Ask the "Decide before building" questions that have no recorded answer under **Decisions**. Do not guess. Legal
-   values marked `TBD — owner` come from the organisation, not from you.
-5. Follow the Rules and Implementation steps. The patterns are illustrative TypeScript: write the same logic in the
-   project's own stack and libraries.
-6. Run the Verify checklist and report each item as pass / fail / not run.
+4. Ask the decisions (v1 "Decide before building", v2 section 4) that have no recorded answer under **Decisions**.
+   Do not guess. Legal values marked `TBD — owner` come from the organisation, not from you.
+5. Follow the Rules (v2: Requirements) and Implementation steps. If the control card names a **Reference utility**,
+   read `utilities/<subject>/README.md` first:
+   - JavaScript or TypeScript project: use the utility (import it from the kit, or copy it in) and bind its
+     dependencies to the project's helpers;
+   - any other stack: port it, and port its tests with their T-IDs;
+   - record the choice (imported, copied or ported) and the location in `.dpdp-kit/project-bindings.md`.
+   Without a utility, the patterns are illustrative: write the same logic in the project's own stack and libraries.
+6. Run the Verify checklist (v2: every T-case in section 9, each as a test that keeps its T-ID) and report each item
+   as pass / fail / not run. For v2, also report each R-ID as Met / Partly met / Not met.
 7. When a rule points to another control ("see NN"), follow that control for that point. Do not invent a local
    variant.
 
@@ -41,14 +58,14 @@ Use this when asked "how DPDP compliant is this", "which controls exist", or bef
    as "Implemented (policy)".
 3. Look for evidence in the code, CI, infrastructure config and docs. Read the code. Do not rely on design docs or
    older checklists alone, and note where they disagree with the code.
-4. Grade the evidence for each Verify item, and say which level you reached:
+4. Grade the evidence for each Verify item (v2: each T-case in section 9), and say which level you reached:
    - **E1 code**: the code or config that does it exists, and you read it.
    - **E2 test**: an automated test or CI job checks it.
    - **E3 run**: you saw the test or job pass, or ran it.
    - **Not static**: the item needs a running system or a person (for example "move the clock"). Mark it as
      not run; it does not lower the status.
 5. Set a status for each control:
-   - **Implemented**: every statically checkable Verify item is at E2 or higher.
+   - **Implemented**: every statically checkable Verify item (v2: T-case) is at E2 or higher.
    - **Partial**: some of it exists, or items are only at E1. List exactly what is missing.
    - **Missing**: nothing found.
    - **Not verifiable**: it lives outside the repo (cloud console, GitHub settings, feature-flag values, vendor
@@ -71,6 +88,12 @@ Use this when asked "how DPDP compliant is this", "which controls exist", or bef
 
 For large repos, assess in groups (01–05, 06–12, 13–18, 19–24, 25–32, 33–41, 42–49, 50–56) so each group gets a full read.
 
+## Reference utilities
+
+`utilities/` holds working code for controls whose rules are easy to get subtly wrong, with tests named by T-ID.
+Index and rules: `utilities/README.md`. Current utilities: `consent/` (control 02). A utility is a reference for
+the control, not a replacement for it: the control file stays the source of the duties.
+
 ## Master checklist
 
 `master-checklist.md` is the source of truth: every DPDP duty and related-law item as a stable ID (MAP, ACC, PUR,
@@ -90,7 +113,7 @@ load it by default; read only the section you need when the user asks a legal or
 | # | File | Read when the work involves | Type |
 |---|---|---|---|
 | 01 | `01-show-privacy-notice.md` | privacy notice, sign-up and other collection screens, notice versions, languages | Feature |
-| 02 | `02-capture-consent.md` | consent screens or checkboxes, consent for notifications or marketing, consent records, Consent Managers | Feature |
+| 02 | `02-capture-consent.md` | consent screens or checkboxes, consent for notifications or marketing, consent records, Consent Managers (v2; utility `utilities/consent/`) | Feature |
 | 03 | `03-consent-withdrawal.md` | withdraw or revoke consent, stopping processing and processors after withdrawal | Feature |
 | 04 | `04-enforce-purpose-restriction.md` | using data for a new purpose; notifications, reminders, SMS/email/push sends; marketing, analytics, sharing; legitimate-use grounds | Feature |
 | 05 | `05-remove-unnecessary-fields.md` | new form fields (sign-up, profile, booking), DTOs, API responses, exports, outbound payloads, field-level encryption | Feature |

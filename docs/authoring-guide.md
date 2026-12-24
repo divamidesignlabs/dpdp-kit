@@ -1,7 +1,8 @@
 # Authoring guide for control files
 
 Read this before you write or change a file in `skill/controls/`. Also read:
-- `skill/controls/_TEMPLATE.md` for the structure;
+- `skill/controls/_TEMPLATE-v2.md` for the structure of new and converted controls (worked example:
+  `02-capture-consent.md`); `skill/controls/_TEMPLATE.md` for controls not yet converted (v1);
 - `skill/reference/dpdp-law.md` for the law;
 - `skill/reference/conventions.md` for owners, shared binding names and default values.
 
@@ -49,3 +50,65 @@ by Claude in a project it has never seen. So:
 - **No statutory reply period** exists for access, correction or erasure requests. Only grievances have one (≤ 90
   days published, r.14(3)).
 - **s.14 nomination** applies on death or incapacity, not as a general power to act on someone's behalf.
+
+## Format v2
+
+New controls use `skill/controls/_TEMPLATE-v2.md`. Existing controls move to it one at a time (see "Converting a
+control" below). The linter detects v2 by the `## 0. Control card` heading and applies these checks:
+
+- **Control card:** rows `Control ID`, `Format`, `Type`, `DPDP`, `Commencement`, `Applies when`, `Bindings`,
+  `Reference utility` and `Related controls` are present; the ID matches the file name.
+- **Sections:** `0`–`11` in order with the template's titles. Sections 6 and 7 are optional and their titles are
+  free (record specification, configuration baseline, lifecycle, flow).
+- **Traceability:** every requirement `R..` cites a basis ref defined in section 3 and lists the `T..` cases that
+  prove it; every one of those cases lists the requirement under "Covers"; every requirement is covered; no case
+  covers a requirement that does not exist.
+- **Decisions:** at most 8, each with options, a default with a reason, and who decides.
+- **Anti-patterns:** a Feature control's section 8.3 table carries the `BAD:` marker.
+- **Reference utility:** `../utilities/<subject>/` must exist with a `README.md` and a `<subject>.test.mjs`.
+- The v1 rules on banned text, bindings, event types and actor types apply unchanged.
+
+Size: about 280 lines at most. The extra length buys IDs and tables, not more prose: keep each cell to one statement.
+
+What v2 adds over v1, and why:
+
+| v2 part | Why |
+|---|---|
+| Control card | Owner, commencement and utility are visible at a glance; tools read one table |
+| Basis refs (L1, S1, P1) | Each requirement points at its source once, instead of repeating citations |
+| Requirement IDs with level and "Verified by" | An assessment can report each duty as Met / Partly met / Not met |
+| Verification cases with exact procedure and expected result | A test cannot pass without proving the duty |
+| Decision owner column | The person who must answer is named by role |
+| Record specification and lifecycle | The data and its states are reviewed once, not inferred from code |
+
+## Reference utilities
+
+A control whose rules are easy to get subtly wrong (tamper evidence, transactions, server-side trust) ships a
+utility in `skill/utilities/<subject>/`: three files, `<subject>.mjs`, `<subject>.test.mjs` and `README.md`. Follow
+the rules in `skill/utilities/README.md`. In short: plain JavaScript, no dependencies, bindings injected by their
+conventions names, storage through a small adapter with an in-memory reference, and tests named by T-ID that fail
+when the rule is broken.
+
+Before committing a utility, break each rule it enforces once (skip a check, drop a transaction, trust a client
+value) and confirm a test goes red. A test that cannot fail is worse than none.
+
+Run all utility tests:
+
+```bash
+node --test skill/utilities/*/*.test.mjs
+```
+
+## Converting a control to v2
+
+1. Copy `_TEMPLATE-v2.md` beside the control and move the content across. Keep every duty and every source tag;
+   v2 changes the layout, not the law.
+2. Each v1 Rule becomes one requirement row; its source tag becomes a basis ref in section 3.
+3. Each v1 Verify checkbox becomes a verification case with an exact procedure and expected result. Split a box
+   that checks two things.
+4. Each v1 decision becomes a table row; add who decides.
+5. Decide whether the control needs a utility. Add one when the correct code is non-obvious and the same in every
+   project; skip it for Process and most Infra controls, whose deliverable is a document or configuration.
+6. Run `python3 tools/lint-controls.py NN` and `python3 tools/gen-bindings-template.py`, and commit the regenerated
+   `templates/project-bindings.md` with the control.
+7. Update the control's row in the `skill/SKILL.md` index if it now has a utility.
+

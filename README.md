@@ -26,8 +26,11 @@ dpdp-kit/
   skill/SKILL.md                 skill index: work type -> control file; build and assess modes
   skill/dpdp-assessment-report-template.md  bundled report template for Assess mode (copied per-run, never edited in place)
   skill/master-checklist.md      source of truth: every DPDP item by stable ID, with legal source and control
-  skill/controls/_TEMPLATE.md    format every control file follows
+  skill/controls/_TEMPLATE-v2.md format for new and converted controls (02 is the worked example)
+  skill/controls/_TEMPLATE.md    format of controls not yet converted (v1)
   skill/controls/NN-*.md         one file per control (01–56) — same in every repo
+  skill/utilities/README.md      rules for reference utilities and their index
+  skill/utilities/consent/       control 02 utility: consent.mjs, consent.test.mjs, README.md
   skill/controls/db/DB-NN-*.md    database controls (DB-01–28), index in skill/controls/db/README.md
   skill/reference/dpdp-law.md    Act and Rules provisions the controls cite (official text)
   skill/reference/conventions.md owner of each rule, shared binding names, default values
@@ -36,7 +39,7 @@ dpdp-kit/
   templates/claude-md-block.md   the CLAUDE.md block
   tools/gen-bindings-template.py regenerates templates/project-bindings.md from the control files
   tools/checklist-crosswalk.py   checks master-checklist coverage, regenerates its summary and crosswalk
-  tools/lint-controls.py         checks every control against the template and conventions
+  tools/lint-controls.py         checks every control (v1 and v2) against its template and the conventions
   docs/authoring-guide.md        rules for writing or changing a control
   install.sh                     wires the kit into a host repo
 

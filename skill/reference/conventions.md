@@ -83,7 +83,7 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `dataInventory` | Register: every store, field and data class holding personal data, with country/region and retention class. Owner 27; field-level rules from 05 |
 | `purposeRegister` | Register: each specified purpose with its `ground` (consent or an s.7 clause), `kind` (service / communication / analytics (aggregate only) / profiling / marketing / tracking / advertising / legal; s.9(3) blocks tracking, profiling and advertising for children), the data classes it uses, allowed recipients, and `exemption` (a Fourth Schedule item, if claimed, see 32). Owner 04 |
 | `noticeRegistry` | Versioned privacy notices and their languages (owner 01) |
-| `consentStore` | Runtime, append-only consent records. Fields: subjectId, purposeId, channel, `state` (granted / denied / withdrawn / expired), noticeVersion, language, source (direct / consentManager), `proxy` (true when staff or a representative captured it, with the actor in `actorId`), and for 32 `guardianSubjectId`, `verificationMethod`, `verificationRef`, `verifiedBy`. Owner 02 |
+| `consentStore` | Runtime, append-only, tamper-evident consent records. Fields: subjectId, purposeId, channel, `state` (granted / denied / withdrawn / expired), noticeVersion, noticeHash, language, source (direct / consentManager), consentManagerId, `proxy` (true when staff or a representative captured it, with the actor in `actorId` and `actorType`), at, prevHash and rowHash (keyed chain), and for 32 `guardianSubjectId`, `verificationMethod`, `verificationRef`, `verifiedBy`. Full specification: 02 §6. Owner 02 |
 | `recipientRegister` | Register: processors and other fiduciaries that receive data: what, why, country, contract with security clauses. Owner 27 |
 | `disclosureLog` | Runtime: one row per actual disclosure of a person's data to a recipient (subjectId, recipientId, purposeId, data classes, at, `lawfulRequest` flag for s.11(2), `suppressed` flag for r.23(2)). Written by the purpose check at sharing time (04); read by 19 |
 | `subjectProfile` | Runtime: per-person attributes the controls need: `preferredLanguage` (01), `isChild`, `guardedAdult`, `guardianSubjectId` (32) |
@@ -121,7 +121,8 @@ Use these exact names. A control may add its own bindings, but must not rename t
 Use these exact signatures so the same call reads the same everywhere:
 - `auditRecorder.write(event)`, or `write(tx, event)` inside a transaction.
 - `consentStore.hasConsent(subjectId, purposeId, channel?)`, `.latest(subjectId, purposeId, channel?)`,
-  `.append(record)`.
+  `.append(record)`, `.appendAll(records)` (all or nothing), `.history(subjectId)`, `.verifyChain()`.
+- `alertSink.raise(name, details?)`.
 - `purposeRegister.get(purposeId)`, `.list(filter?)`, `.classesOnlyFor(subjectId, purposeId)`. The last returns the
   data classes used by no other purpose this person still has a ground for.
 - `disclosureLog.record(row)`, `.forSubject(subjectId)`.

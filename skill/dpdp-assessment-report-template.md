@@ -115,7 +115,7 @@ Do not re-assess from scratch here — fill this template with exactly what that
 
 **Status:** `<Partial | Missing | Not verifiable>`
 
-**What's missing:** `<what the Verify checklist found absent or incomplete>`
+**What's missing:** `<what the Verify checklist (v2: verification cases T..) found absent or incomplete>`
 
 **Evidence path(s):** `<path/to/file.ext:line(s)>`
 
