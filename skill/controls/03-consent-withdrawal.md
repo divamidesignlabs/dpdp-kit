@@ -86,7 +86,7 @@ async function withdraw(session: Session, purposeId: string, channel: string, re
 }
 
 async function propagate(subjectId: string, purposeId: string, requestId?: string) {
-  for (const p of await recipientRegister.processorsFor(purposeId)) {
+  for (const p of recipientRegister.list({ role: "processor", purposeIds: purposeId })) {
     const receipt = await processorNotifier.stop(p.id, subjectId, purposeId);
     if (!receipt.confirmed) await alertSink.raise("processor-stop-unconfirmed", { processor: p.id });
   }

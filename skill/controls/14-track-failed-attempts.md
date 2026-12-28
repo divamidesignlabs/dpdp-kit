@@ -70,7 +70,7 @@ async function recordAttempt(req: Req, category: Category | null, outcome: "succ
     eventType: FLOW_EVENT[req.flow], outcome, failureCategory: category ?? undefined,
     actorId: accountId, actorType: "user", subjectId: accountId,
     resourceType: "auth", resourceId: req.routeName, purposeId: "security", requestId: req.id,
-    sourceAddress: clientAddressResolver.resolve(req), at: clockSource.nowUtc(),
+    sourceAddress: clientAddressResolver.resolve(req), at: clockSource.now().toISOString(),
     identifierHash: typed ? await identifierHasher.hash(typed) : null, priorFailures,     // never the raw value (D3)
     userAgent: redactionFilter.text(String(req.headers["user-agent"] ?? "")).slice(0, 300),
   };

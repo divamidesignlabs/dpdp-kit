@@ -91,7 +91,9 @@ For large repos, assess in groups (01–05, 06–12, 13–18, 19–24, 25–32, 
 ## Reference utilities
 
 `utilities/` holds working code for controls whose rules are easy to get subtly wrong, with tests named by T-ID.
-Index and rules: `utilities/README.md`. Current utilities: `consent/` (control 02). A utility is a reference for
+Index and rules: `utilities/README.md`. Current utilities: `consent/` (02), `access/` (07), `audit/` (13),
+`secrets/` (26) and `registers/` (27). Utilities call each other only through bindings, so `access/`'s guard and
+`audit/`'s recorder plug straight into `consent/`. A utility is a reference for
 the control, not a replacement for it: the control file stays the source of the duties.
 
 ## Master checklist
@@ -118,13 +120,13 @@ load it by default; read only the section you need when the user asks a legal or
 | 04 | `04-enforce-purpose-restriction.md` | using data for a new purpose; notifications, reminders, SMS/email/push sends; marketing, analytics, sharing; legitimate-use grounds | Feature |
 | 05 | `05-remove-unnecessary-fields.md` | new form fields (sign-up, profile, booking), DTOs, API responses, exports, outbound payloads, field-level encryption | Feature |
 | 06 | `06-integrate-sso-mfa.md` | sign-up and login, passwords, SSO/IdP, OTP, second factor, step-up, account recovery, account linking | Feature |
-| 07 | `07-implement-role-based-access.md` | roles, permissions, guards, list/search scoping, staff access to records | Feature |
+| 07 | `07-implement-role-based-access.md` | roles, permissions, guards, list/search scoping, staff access to records (v2; utility `utilities/access/`) | Feature |
 | 08 | `08-unique-ids-only.md` | user/actor identifiers, shared or service accounts, IDs in URLs, logs and tokens | Feature |
 | 09 | `09-auto-logout-control.md` | session timeout, idle logout, logout, session cookies | Feature |
 | 10 | `10-sqli-xss-protection.md` | queries, rendering user content, HTML/URL output, CSP, CSRF, CSV exports | Feature |
 | 11 | `11-oauth2-token-protection.md` | OAuth2/OIDC flows, JWT issue and verify, refresh tokens, token storage | Feature |
 | 12 | `12-enable-rate-limits.md` | rate limits, lockout, throttling, OTP limits, CAPTCHA triggers | Feature |
-| 13 | `13-enable-crud-logs.md` | audit trail of create/read/update/delete on personal data, log fields | Feature |
+| 13 | `13-enable-crud-logs.md` | audit trail of create/read/update/delete on personal data, log fields (v2; utility `utilities/audit/`) | Feature |
 | 14 | `14-track-failed-attempts.md` | failed logins, failed OTP or permission checks, attempt records | Feature |
 | 15 | `15-retain-logs-12-months.md` | log retention, archive, expiry jobs, log location, clock sync | Infra |
 | 16 | `16-forward-logs-to-siem.md` | log shipping, central log store, SIEM, detection alerts | Infra |
@@ -137,8 +139,8 @@ load it by default; read only the section you need when the user asks a legal or
 | 23 | `23-app-vulnerability-scans.md` | dependency/SCA, container and DAST scans, SBOM, scan schedule | Process |
 | 24 | `24-security-uat.md` | security test plan, pentest/VAPT, release sign-off | Process |
 | 25 | `25-enforce-tls.md` | CDN/load-balancer TLS, HSTS, DB TLS, outbound HTTPS and SMTP clients | Infra |
-| 26 | `26-store-secrets-securely.md` | API keys, passwords, env files, CI credentials, signing keys, secret stores | Infra |
-| 27 | `27-document-data-flows.md` | new store, integration, SDK, SMS/email/push vendor, processor or recipient; transfers outside India | Process |
+| 26 | `26-store-secrets-securely.md` | API keys, passwords, env files, CI credentials, signing keys, secret stores (v2; utility `utilities/secrets/`) | Infra |
+| 27 | `27-document-data-flows.md` | new store, integration, SDK, SMS/email/push vendor, processor or recipient; transfers outside India (v2; utility `utilities/registers/`) | Process |
 | 28 | `28-mask-pii-non-prod.md` | seeding or refreshing dev/QA/UAT data, prod copies, test fixtures | Process |
 | 29 | `29-add-captcha.md` | CAPTCHA on login, OTP, sign-up, public forms | Feature |
 | 30 | `30-notify-breach.md` | breach notices to affected users, incident affected-set queries | Feature |

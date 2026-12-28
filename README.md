@@ -31,6 +31,10 @@ dpdp-kit/
   skill/controls/NN-*.md         one file per control (01–56) — same in every repo
   skill/utilities/README.md      rules for reference utilities and their index
   skill/utilities/consent/       control 02 utility: consent.mjs, consent.test.mjs, README.md
+  skill/utilities/access/        control 07 utility: permission guard, scope helpers, role assignment
+  skill/utilities/audit/         control 13 utility: auditRecorder and auditContext
+  skill/utilities/secrets/       control 26 utility: secretStore with inventory checks
+  skill/utilities/registers/     control 27 utility: register loader and lookups
   skill/controls/db/DB-NN-*.md    database controls (DB-01–28), index in skill/controls/db/README.md
   skill/reference/dpdp-law.md    Act and Rules provisions the controls cite (official text)
   skill/reference/conventions.md owner of each rule, shared binding names, default values

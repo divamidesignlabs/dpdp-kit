@@ -90,7 +90,7 @@ async function checkPurpose(flowId: string, subjectId: string, actor: Actor, rec
   if (recipientId) {
     if (!purpose.recipients.includes(recipientId) || !(await recipientRegister.allowed(recipientId, purpose.id)))
       return no("recipient");
-    await disclosureLog.record({ subjectId, recipientId, purposeId: purpose.id, classIds: purpose.classIds,
+    await disclosureLog.record({ subjectId, recipientId, purposeId: purpose.id, classIds: purpose.dataClasses,
       at: clockSource.now(), lawfulRequest: false, suppressed: false });
   }
 }

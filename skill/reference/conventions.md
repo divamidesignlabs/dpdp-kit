@@ -67,8 +67,8 @@ number; the other control writes "see NN" and does not restate it.
 ## Registers vs runtime lookups
 
 `dataInventory`, `purposeRegister`, `recipientRegister` and `retentionSchedule` are **registers**. Each is a
-versioned file in the repo; 27 sets the format, and by default it is YAML under `docs/dpdp/`. The app loads each
-one as a read-only lookup, and patterns call that lookup, for example `purposeRegister.get(id)`. Changing a register
+versioned file in the repo; 27 sets the format, and by default it is YAML under `docs/dpdp/` (JSON allowed, D1 of 27). The app loads them with
+`loadRegisters` from `utilities/registers/` as read-only lookups, and patterns call that lookup, for example `purposeRegister.get(id)`. Changing a register
 is a reviewed change to that file.
 
 `disclosureLog`, `consentStore`, `requestRegister`, `subjectProfile` and `legalHoldRegister` are **runtime stores**
@@ -97,14 +97,19 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `guardianVerifier` | Checks a parent (r.10) or lawful guardian (r.11) before consent is recorded (owner 32; 02 uses it) |
 | `processorNotifier` | Tells processors to stop processing, restrict or erase, and records their confirmation |
 | `authorizationGuard` | Server-side permission and scope check (owner 07) |
+| `permissionCatalogue` | Register: versioned permission catalogue and role matrix (owner 07) |
+| `roleStore` | Runtime: role assignments and approval requests, read live (owner 07) |
+| `scopeResolver` | Query filter per actor and resource (owner 07) |
 | `sessionStore` | Server-side session and refresh state (owner 09) |
 | `tokenIssuer` / `tokenValidator` | Issue and verify tokens the product issues (owner 11) |
 | `secretStore` | Vault or secret manager, including signing and hashing keys (owner 26) |
+| `secretInventory` | Register: every secret's name, store, owner, consumers, purpose, kind, minimum bytes, encoding and rotation period; never values (owner 26) |
 | `rateLimiter` | Counters and limits (owner 12) |
 | `clientAddressResolver` | The real client address behind trusted proxies (owner 12) |
 | `identifierHasher` | Normalises a typed identifier (NFKC, trim, lowercase) and returns a keyed HMAC, key from `secretStore` (owner 14; 08 and 12 use it) |
 | `captchaVerifier` | Server-side CAPTCHA token check (owner 29) |
 | `auditRecorder` | Writes audit events with the canonical fields; fills `eventId` and `at` itself (owner 13) |
+| `auditContext` | Builds the actor part of an audit event (`actorId`, `actorType`, `requestId`, `sourceAddress`) from the server session, `clientAddressResolver` and the server's request ID; carries it into jobs and queues (owner 13) |
 | `eventLogger` | Application security-event logger |
 | `redactionFilter` | Removes secrets and personal data from logs, errors and outbound payloads |
 | `alertSink` | Where alerts go (on-call, SIEM, chat) |
@@ -119,14 +124,28 @@ Use these exact names. A control may add its own bindings, but must not rename t
 ## Standard calls in patterns
 
 Use these exact signatures so the same call reads the same everywhere:
-- `auditRecorder.write(event)`, or `write(tx, event)` inside a transaction.
+- `auditRecorder.write(event, { onFailure: "closed" }?)`, or `write(tx, event)` inside a transaction (owner 13).
+- `auditContext.fromRequest(req)`, `.forJob(serviceId, { requestId? })`, `.carry(ctx)`, `.resume(carried)` (owner 13).
+- `clientAddressResolver.resolve(req)`, `.bucket(req)` (owner 12).
+- `redactionFilter.text(string)` returns the string, and `redactionFilter.clean(object)` a copy of the object, with
+  secrets and personal data removed.
+- `authorizationGuard.require(actorId, permission, subjectId?)` throws (403 function-level, 404 object-level, 401 no
+  actor); `.allows(actorId, permission, subjectId?)` returns a boolean. `permission` is `"resource:action"`.
+  `.findInScope(actorId, permission, id, { findOne, exists })` and `.scopedFilter(actorId, permission, filters,
+  allowedFields)` for single records and lists (owner 07).
+- `scopeResolver.filterFor(actorId, resource)` returns a non-empty filter; `roleStore.rolesFor(actorId)` returns
+  `{ actorType, roles }` (owner 07).
+- `sessionStore.terminateAllFor(actorId)` ends every session and refresh token of a person (owner 09).
 - `consentStore.hasConsent(subjectId, purposeId, channel?)`, `.latest(subjectId, purposeId, channel?)`,
   `.append(record)`, `.appendAll(records)` (all or nothing), `.history(subjectId)`,
   `.verifyChain({ anchoredHead? })`. The scheduled check is `verifyAndAnchor(consentStore, anchorStore)`, with
   `anchorStore.latest()` and `.append(head)` (owner 02).
 - `alertSink.raise(name, details?)`.
+- `recipientRegister.get(recipientId)`, `.list(filter?)`, `.allowed(recipientId, purposeId)`. `dataInventory.list(filter?)`,
+  `.classes()`, `.byClass(classId)`, `.byStore(storeName)`, `.field(storeName, fieldName)` (format owner 27).
 - `purposeRegister.get(purposeId)`, `.list(filter?)`, `.classesOnlyFor(subjectId, purposeId)`. The last returns the
-  data classes used by no other purpose this person still has a ground for.
+  data classes used by no other purpose this person still has a ground for; the app supplies
+  `groundFor(subjectId, purposeId)` when loading the registers (see 27).
 - `disclosureLog.record(row)`, `.forSubject(subjectId)`.
 - `subjectProfile.get(subjectId)`.
 - `requestRegister.open({ type, subjectId, channel })` returns a `requestId`. Then `.update(requestId, { status })`
@@ -136,7 +155,8 @@ Use these exact signatures so the same call reads the same everywhere:
 - `rateLimiter.consume(policyName, key)`.
 - `notifier.send(subjectId, templateId, data, { channels? })`.
 - `contactSource.current()`.
-- `secretStore.read(name)`.
+- `secretStore.read(name)`; `assertRequiredSecrets(secretStore, inventory)` at start-up; `secretStore.useSecret(name,
+  fn)` refetches once on an auth failure; `secretStore.checkRotation(lastRotated)` raises `secret-rotation-due` (owner 26).
 - `eventLogger.write(event)` for structured security events; `eventLogger.warn(message, fields)` and `.error(...)`
   for operational messages with no `eventType`.
 - `identifierHasher.hash(typedIdentifier)`.
@@ -180,7 +200,11 @@ A control may add optional fields that hold no personal data:
 - `priorFailures`;
 - `userAgent`;
 - `identifierHash`, from `identifierHasher`;
-- `exportManifestId`, a reference to the stored list of subjectIds an export or bulk read returned.
+- `exportManifestId`, a reference to the stored list of subjectIds an export or bulk read returned;
+- `filter`, `rowCount` and `subjectIds` on `data.list` and `data.export` (D1 of 13): filter keys are field names;
+  values only for keys the team lists as non-personal; at most 100 subjectIds inline, otherwise `exportManifestId`;
+- `oldRoles` and `newRoles`, as role ids, on `role.assign` and `role.revoke`; `requestedBy`, the opaque actor ID of
+  who asked when a second person approved (07).
 
 Never put names, emails, phone numbers, tokens, passwords, OTPs or field values in a log record.
 

@@ -35,15 +35,20 @@ Verified against: <branch>, <date>
 | `guardianVerifier` | |
 | `processorNotifier` | |
 | `authorizationGuard` | |
+| `permissionCatalogue` | |
+| `roleStore` | |
+| `scopeResolver` | |
 | `sessionStore` | |
 | `tokenIssuer` | |
 | `tokenValidator` | |
 | `secretStore` | |
+| `secretInventory` | |
 | `rateLimiter` | |
 | `clientAddressResolver` | |
 | `identifierHasher` | |
 | `captchaVerifier` | |
 | `auditRecorder` | |
+| `auditContext` | |
 | `eventLogger` | |
 | `redactionFilter` | |
 | `alertSink` | |
@@ -203,19 +208,14 @@ Gaps:
 
 ## 07 Implement Role-Based Access
 
-Applies when: Always (any product where more than one person or service can reach personal data).
+Applies when: Always (any product where more than one person or service can reach personal data)
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `authorizationGuard`, `sessionStore`, `auditRecorder`, `eventLogger`, `alertSink`
+Shared: `authorizationGuard`, `permissionCatalogue`, `roleStore`, `scopeResolver`, `sessionStore`, `auditRecorder`, `eventLogger`, `alertSink`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `permissionCatalogue` | |
-| `roleStore` | |
-| `scopeResolver` | |
 
 Decisions:
 - D1 Role model: 
@@ -358,11 +358,8 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `auditRecorder`, `clientAddressResolver`, `dataInventory`, `redactionFilter`, `alertSink`, `clockSource`
+Shared: `auditRecorder`, `auditContext`, `clientAddressResolver`, `dataInventory`, `redactionFilter`, `alertSink`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `auditContext` | |
 
 Decisions:
 - D1 Read granularity: 
@@ -673,13 +670,11 @@ Gaps:
 
 ## 26 Store Secrets Securely
 
-Applies when: Always.
-
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `secretStore`, `redactionFilter`
+Shared: `secretStore`, `secretInventory`, `redactionFilter`, `alertSink`, `clockSource`
 
 | Binding | Use in this repo |
 |---|---|
@@ -687,19 +682,16 @@ Shared: `secretStore`, `redactionFilter`
 | `ciSecretStore` | |
 | `workloadIdentity` | |
 | `secretScanner` | |
-| `secretInventory` | |
 
 Decisions:
-- D1 Static secret or identity: 
-- D2 Secret store: 
-- D3 Delivery to the app: 
-- D4 Rotation: 
+- D1 Static secret or identity?: 
+- D2 Which secret store?: 
+- D3 How are secrets delivered to the app?: 
+- D4 How often are secrets rotated?: 
 
 Gaps:
 
 ## 27 Document Data Flows
-
-Applies when: Always.
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
@@ -713,7 +705,7 @@ Shared: `dataInventory`, `recipientRegister`, `purposeRegister`
 | `prTemplate` | |
 
 Decisions:
-- D1 Location and format: 
+- D1 Location and format of the registers and the map: 
 - D2 Granularity: 
 - D3 Purposes, grounds and retention: 
 - D4 Review period: 

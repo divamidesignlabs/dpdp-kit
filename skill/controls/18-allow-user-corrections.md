@@ -73,7 +73,7 @@ Ask the user; do not guess. Record the answers in `.dpdp-kit/project-bindings.md
 ```typescript
 // Illustrative TypeScript: adapt to the host stack using the bindings.
 async function reviewCorrection(reviewer: StaffSession, requestId: string, approve: boolean, reason: string) {
-  await authorizationGuard.require(reviewer, "correction.review");        // a role check, not ownership
+  await authorizationGuard.require(reviewer, "correction:review");        // a role check, not ownership
   const req = await correctionStore.pending(requestId);                   // requestId from 31 or open()
   if (!req) throw new NotFound();
   if (req.requesterId === reviewer.actorId || req.reviewerIds.includes(reviewer.actorId))

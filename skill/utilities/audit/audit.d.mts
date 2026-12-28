@@ -1,0 +1,179 @@
+// Types for audit.mjs, so TypeScript projects can import it without allowJs or hand-written types.
+// Keep in step with audit.mjs. audit.test.mjs does not check this file: run the command in README.md,
+// section "TypeScript", after changing either file.
+
+export type EventType =
+  | "auth.signin" | "auth.signout" | "auth.mfa" | "auth.stepup" | "auth.password.change" | "auth.recovery"
+  | "auth.factor.change" | "auth.lock" | "auth.unlock" | "auth.link"
+  | "session.expire" | "session.terminate" | "token.refresh" | "token.reuse" | "token.refused" | "token.revoke"
+  | "authz.denied"
+  | "data.create" | "data.read" | "data.list" | "data.update" | "data.delete" | "data.export" | "data.restrict"
+  | "data.erase" | "data.disclose"
+  | "consent.grant" | "consent.deny" | "consent.withdraw" | "notice.published" | "notice.shown" | "notice.sent"
+  | "purpose.denied" | "objection.received"
+  | "request.open" | "request.update" | "request.close"
+  | "guardian.verify"
+  | "breach.notice.sent"
+  | "role.assign" | "role.revoke" | "config.change"
+  | "log.pipeline.gap";
+export type Outcome = "success" | "failure" | "denied";
+export type ActorType = "user" | "staff" | "service" | "system";
+export type FailurePolicy = "mixed" | "closed" | "open";
+export type FilterValue = string | number | boolean | null;
+
+export declare const EVENT_TYPES: readonly EventType[];
+export declare const OUTCOMES: readonly Outcome[];
+export declare const ACTOR_TYPES: readonly ActorType[];
+export declare const UNATTRIBUTED: "unattributed";
+export declare const CANONICAL_FIELDS: readonly (keyof AuditRecord)[];
+export declare const SERVER_FIELDS: readonly ("eventId" | "at")[];
+export declare const OPTIONAL_FIELDS: readonly (keyof AuditRecord)[];
+export declare const LIST_FIELDS: readonly ("filter" | "rowCount" | "subjectIds")[];
+export declare const LIST_EVENT_TYPES: readonly ("data.list" | "data.export")[];
+export declare const AUDIT_CONFIG_RESOURCE: "audit-config";
+export declare const FAIL_OPEN_EVENT_TYPES: readonly EventType[];
+export declare const LIMITS: Readonly<{
+  userAgent: number; filterValue: number; filterKeys: number; changedFields: number; inlineSubjectIds: number;
+}>;
+
+/** What a caller passes to `write`. `eventId` and `at` are not accepted: the recorder sets them. */
+export interface AuditEventInput {
+  eventType: EventType;
+  outcome: Outcome;
+  actorId: string;
+  actorType: ActorType;
+  resourceType: string;
+  subjectId?: string | null;
+  resourceId?: string | null;
+  /** Required unless the recorder was created with `requirePurposeId: false` (D6). */
+  purposeId?: string | null;
+  requestId?: string | null;
+  sourceAddress?: string | null;
+  changedFields?: readonly string[];
+  failureCategory?: string;
+  priorFailures?: number;
+  userAgent?: string;
+  identifierHash?: string;
+  exportManifestId?: string | null;
+  filter?: Readonly<Record<string, FilterValue>> | null;
+  rowCount?: number;
+  subjectIds?: readonly string[];
+}
+
+/** A stored record: all twelve canonical fields, plus the optional ones that were given. */
+export interface AuditRecord {
+  eventId: string;
+  eventType: EventType;
+  outcome: Outcome;
+  actorId: string;
+  actorType: ActorType;
+  subjectId: string | null;
+  resourceType: string;
+  resourceId: string | null;
+  purposeId: string | null;
+  requestId: string | null;
+  sourceAddress: string | null;
+  /** ISO-8601 UTC with milliseconds, from clockSource. */
+  at: string;
+  changedFields?: string[];
+  failureCategory?: string;
+  priorFailures?: number;
+  userAgent?: string;
+  identifierHash?: string;
+  exportManifestId?: string | null;
+  filter?: Record<string, FilterValue>;
+  rowCount?: number;
+  subjectIds?: string[];
+}
+
+export interface ExportManifest {
+  exportManifestId: string;
+  subjectIds: string[];
+  at: string;
+}
+
+export declare class AuditError extends Error {
+  constructor(status: number, code: string, message: string);
+  status: number;
+  code: string;
+}
+
+export declare function toHttp(error: unknown): { status: number; body: { error: string; message: string } };
+export declare function encodeText(value: unknown, maxBytes: number): string;
+export declare function buildRecord(
+  event: unknown,
+  options?: { requirePurposeId?: boolean; redact?: (s: string) => string; nonPersonalFilterKeys?: Set<string> },
+): Omit<AuditRecord, "eventId" | "at">;
+
+/** Append-only storage. There is deliberately no update or delete method. `Tx` is your driver's transaction type. */
+export interface AuditAdapter<Tx = unknown> {
+  insert(tx: Tx | undefined, record: AuditRecord): unknown;
+  insertManifest?(tx: Tx | undefined, manifest: ExportManifest): unknown;
+  manifest?(exportManifestId: string): Promise<ExportManifest | null> | ExportManifest | null;
+}
+
+export interface AlertSink { raise(name: string, details?: Record<string, unknown>): unknown }
+export interface ClockSource { now(): Date }
+export interface RedactionFilter { text(s: string): string }
+
+export interface WriteOptions {
+  /** Only "closed" has an effect: it makes this call refuse the action on a store failure. D2 sets the rest. */
+  onFailure?: "closed";
+}
+export interface WriteResult {
+  status: "written" | "buffered" | "lost";
+  record: AuditRecord;
+}
+
+export interface AuditRecorder<Tx = unknown> {
+  write(event: AuditEventInput, options?: WriteOptions): Promise<WriteResult>;
+  write(tx: Tx, event: AuditEventInput, options?: WriteOptions): Promise<WriteResult>;
+  flush(): Promise<{ written: number; pending: number }>;
+  pending(): number;
+  resolveManifest(exportManifestId: string): Promise<string[] | null>;
+}
+
+export declare function createAuditRecorder<Tx = unknown>(deps: {
+  adapter: AuditAdapter<Tx>;
+  clockSource: ClockSource;
+  alertSink: AlertSink;
+  redactionFilter?: RedactionFilter;
+  idFactory?: () => string;
+  failurePolicy?: FailurePolicy;
+  requirePurposeId?: boolean;
+  nonPersonalFilterKeys?: readonly string[];
+  maxBuffer?: number;
+}): AuditRecorder<Tx>;
+
+/** The actor part of every record. Spread it into the event: `{ ...ctx, eventType, ... }`. */
+export interface AuditContext {
+  readonly actorId: string;
+  readonly actorType: ActorType;
+  readonly requestId: string;
+  readonly sourceAddress: string | null;
+}
+
+export interface ClientAddressResolver<Req = any> { resolve(req: Req): string | null | undefined }
+
+export interface AuditContextFactory<Req = any> {
+  fromRequest(req: Req): AuditContext;
+  forJob(serviceId: string, origin?: { requestId?: string | null }): AuditContext;
+  carry(ctx: AuditContext): { actorId: string; actorType: ActorType; requestId: string; sourceAddress: string | null };
+  resume(carried: unknown): AuditContext;
+}
+
+export declare function createAuditContext<Req = any>(deps: {
+  clientAddressResolver: ClientAddressResolver<Req>;
+  sessionOf?: (req: Req) => { actorId?: string; actorType?: string } | null | undefined;
+  requestIdOf?: (req: Req) => string | null | undefined;
+  idFactory?: () => string;
+}): AuditContextFactory<Req>;
+
+export interface MemoryAdapter extends AuditAdapter<unknown> {
+  insert(tx: unknown, record: AuditRecord): Promise<AuditRecord>;
+  insertManifest(tx: unknown, manifest: ExportManifest): Promise<void>;
+  manifest(exportManifestId: string): Promise<ExportManifest | null>;
+  records(): AuditRecord[];
+  _setDown(value: boolean): void;
+}
+export declare function createMemoryAdapter(): MemoryAdapter;

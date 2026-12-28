@@ -77,7 +77,7 @@ async function buildNotice(lang: string) {
       dataItems: p.dataItems,                    // r.3(b)(i): itemised, from the register
       goodsOrUses: p.goodsOrUses,                // r.3(b)(ii)
       retention: retentionSchedule.textFor(p.dataClasses),
-      recipients: recipientRegister.categoriesFor(p.id),
+      recipients: recipientRegister.list({ purposeIds: p.id }).map((r) => r.name),
     })),
     contact: await contactSource.current(),      // s.8(9), r.9 (see 20)
     links: { withdraw: "/privacy/consents", rights: "/privacy/requests", board: "/privacy#complain-to-board" },
