@@ -24,8 +24,8 @@ submodules, copy the three code files into the project instead, and record that 
 import { createConsentStore, createConsentCapture, toHttp } from "../../../dpdp-kit/skill/utilities/consent/consent.mjs";
 // Bound helpers from .dpdp-kit/project-bindings.md:
 import { clockSource, secretStore, alertSink, auditRecorder, noticeRegistry, purposeRegister,
-         authorizationGuard, subjectProfile } from "./dpdp/bindings.js";
-import { consentAdapter } from "./dpdp/consent-adapter.js";       // your database, see "Adapter" below
+         authorizationGuard, subjectProfile } from "./bindings.js";
+import { consentAdapter } from "./consent-adapter.js";       // your database, see "Adapter" below
 
 const consentStore = createConsentStore({ adapter: consentAdapter, secretStore, alertSink, clockSource });
 const { capture } = createConsentCapture({
