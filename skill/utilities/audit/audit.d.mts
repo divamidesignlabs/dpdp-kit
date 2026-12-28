@@ -116,7 +116,7 @@ export declare function toHttp(error: unknown): { status: number; body: { error:
 export declare function encodeText(value: unknown, maxBytes: number): string;
 export declare function buildRecord(
   event: unknown,
-  options?: { requirePurposeId?: boolean; redact?: (s: string) => string; nonPersonalFilterKeys?: Set<string> },
+  options?: { requirePurposeId?: boolean; redact?: (s: string) => string; nonPersonalFilterKeys?: Set<string>; signupResourceType?: string },
 ): Omit<AuditRecord, "eventId" | "at">;
 
 /** Append-only storage. There is deliberately no update or delete method. `Tx` is your driver's transaction type. */
@@ -155,6 +155,8 @@ export declare function createAuditRecorder<Tx = unknown>(deps: {
   idFactory?: () => string;
   failurePolicy?: FailurePolicy;
   requirePurposeId?: boolean;
+  /** resourceType of your account record; an anonymous data.create (refused sign-up) must carry it. Default "account". */
+  signupResourceType?: string;
   nonPersonalFilterKeys?: readonly string[];
   maxBuffer?: number;
 }): AuditRecorder<Tx>;

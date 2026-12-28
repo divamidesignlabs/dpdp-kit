@@ -36,7 +36,7 @@ export const UNATTRIBUTED = "unattributed";
 export const ANONYMOUS = "anonymous";
 /** The only events an anonymous actor may have, and only with outcome failure or denied. */
 export const ANONYMOUS_EVENT_TYPES = Object.freeze(["auth.signin", "auth.recovery", "data.create"]);
-/** The only resourceType an anonymous data.create may carry: a refused sign-up. */
+/** Default resourceType of the account record: the only one an anonymous data.create (a refused sign-up) may carry. */
 export const ANONYMOUS_SIGNUP_RESOURCE = "account";
 
 /** Every stored record has all twelve keys (R07). `eventId` and `at` are set by the recorder, never by the caller. */
@@ -138,7 +138,8 @@ const nullableId = (event, f) => {
  * ones. Throws `invalid_audit_event` (500) for anything outside the canonical and optional fields.
  * @param {object} event  @param {{ requirePurposeId: boolean, redact: (s: string) => string, nonPersonalFilterKeys: Set<string> }} o
  */
-export function buildRecord(event, { requirePurposeId = true, redact = (s) => s, nonPersonalFilterKeys = new Set() } = {}) {
+export function buildRecord(event, { requirePurposeId = true, redact = (s) => s, nonPersonalFilterKeys = new Set(),
+  signupResourceType = ANONYMOUS_SIGNUP_RESOURCE } = {}) {
   if (!event || typeof event !== "object" || Array.isArray(event)) throw invalid("event must be an object");
   for (const key of Object.keys(event)) {
     if (SERVER_FIELDS.includes(key)) throw invalid(`${key} is set by auditRecorder, never by the caller`);
@@ -156,8 +157,8 @@ export function buildRecord(event, { requirePurposeId = true, redact = (s) => s,
   if ((event.actorType === "system") !== (event.actorId === UNATTRIBUTED))
     throw invalid(`actorType system is only for actorId "${UNATTRIBUTED}", and "${UNATTRIBUTED}" only for system`);
   if (event.actorId === ANONYMOUS && (event.actorType !== "user" || event.outcome === "success" || !ANONYMOUS_EVENT_TYPES.includes(event.eventType)
-      || (event.eventType === "data.create" && event.resourceType !== ANONYMOUS_SIGNUP_RESOURCE)))
-    throw invalid(`actorId "${ANONYMOUS}" is only for a failed or denied auth.signin, auth.recovery, or data.create of resourceType "${ANONYMOUS_SIGNUP_RESOURCE}" (sign-up), by actorType user on a public route`);
+      || (event.eventType === "data.create" && event.resourceType !== signupResourceType)))
+    throw invalid(`actorId "${ANONYMOUS}" is only for a failed or denied auth.signin, auth.recovery, or data.create of resourceType "${signupResourceType}" (sign-up), by actorType user on a public route`);
   r.actorId = event.actorId;
   r.actorType = event.actorType;
   r.subjectId = nullableId(event, "subjectId");
@@ -261,11 +262,13 @@ function buildFilter(filter, redact, nonPersonal) {
 export function createAuditRecorder({
   adapter, clockSource, alertSink, redactionFilter, idFactory = randomUUID,
   failurePolicy = "mixed", requirePurposeId = true, nonPersonalFilterKeys = [], maxBuffer = 1000,
+  signupResourceType = ANONYMOUS_SIGNUP_RESOURCE,
 }) {
   if (!adapter?.insert || !clockSource || !alertSink) throw new Error("auditRecorder needs adapter, clockSource and alertSink");
   if (!["mixed", "closed", "open"].includes(failurePolicy)) throw new Error("failurePolicy must be mixed, closed or open (D2)");
   const opts = {
     requirePurposeId,
+    signupResourceType,
     redact: redactionFilter ? (s) => String(redactionFilter.text(s)) : (s) => s,
     nonPersonalFilterKeys: new Set(nonPersonalFilterKeys),
   };

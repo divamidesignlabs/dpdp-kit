@@ -242,6 +242,11 @@ test("T12 a failed sign-in with no session on a public route is user / anonymous
   await rejectsInvalid(d.audit.write({ ...signin, actorType: "staff" }), /anonymous/);
   await rejectsInvalid(d.audit.write({ ...signin, eventType: "data.update", changedFields: ["status"] }), /anonymous/);
   await rejectsInvalid(d.audit.write({ ...signin, eventType: "data.create", resourceType: "consent-manager-message" }), /anonymous/);
+  const custom = createAuditRecorder({ adapter: createMemoryAdapter(), clockSource: d.clock ?? { now: () => new Date("2026-12-28T10:00:00.000Z") },
+    alertSink: { raise() {} }, signupResourceType: "user" });
+  const refusedSignup = { ...signin, eventType: "data.create", resourceType: "user" };
+  assert.equal((await custom.write(refusedSignup)).status, "written");
+  await rejectsInvalid(custom.write({ ...refusedSignup, resourceType: "account" }), /anonymous/);
   const signedIn = d.context.fromRequest(req(), { publicRoute: true });           // a session always wins
   assert.deepEqual([signedIn.actorId, signedIn.actorType], ["u-17", "user"]);
   const forged = d.context.fromRequest(req({ session: { actorId: ANONYMOUS, actorType: "user" } }));

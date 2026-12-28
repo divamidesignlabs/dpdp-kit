@@ -30,7 +30,8 @@ Each line is enforced in `audit.mjs` and proved by the test named in brackets.
 - `actorType: "system"` is accepted only with `actorId: "unattributed"`, and every such write raises
   `audit-unattributed-write` (T12).
 - `actorId: "anonymous"` (`ANONYMOUS`) is accepted only with `actorType: "user"`, an outcome of `failure` or `denied`,
-  and `auth.signin`, `auth.recovery` or `data.create` with `resourceType: "account"` (a refused sign-up): a request
+  and `auth.signin`, `auth.recovery` or `data.create` whose `resourceType` is your account record (a refused sign-up; recorder option
+  `signupResourceType`, default `"account"`): a request
   with no session on a public route (07's D3 list). Any other failure with no actor is `system` / `unattributed` and
   alerts. It is not alerted and may carry `identifierHash` (T12). See "Public routes".
 - `oldRoles` and `newRoles` (lists of at most `LIMITS.roles` role ids) and `requestedBy` (an opaque ID) are accepted on
