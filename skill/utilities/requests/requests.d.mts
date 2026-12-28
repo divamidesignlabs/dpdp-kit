@@ -22,6 +22,9 @@ export declare const LIMITS: Readonly<{ idempotencyKey: number; reasonCode: numb
 export declare const CONSENT_MANAGER_CHANNEL: "consent-manager";
 /** Channel of a request staff file for a person (18 D7): staff only, checked at `strengths.assisted`. */
 export declare const ASSISTED_CHANNEL: "assisted";
+/** D3 default: every channel the kit's utilities open rows on. Extend with `[...INTAKE_CHANNELS, "kiosk"]`. */
+export declare const INTAKE_CHANNELS: readonly ["in-app", "web-form", "mailbox", "email", "assisted", "self-service", "consent-manager", "nominee"];
+export type IntakeChannel = (typeof INTAKE_CHANNELS)[number];
 export declare const OPEN_FIELDS: readonly (keyof OpenInput)[];
 
 /**
@@ -37,8 +40,21 @@ export interface Strengths {
 }
 /** D5: alert `alert` to `to` once `at` (a share of the period; 1 = the due date) has passed. */
 export interface EscalationPoint { readonly at: number; readonly alert: string; readonly to: string }
-/** D1 and D2, in days. `grievance` is required and at most 90; other types default to it. */
-export type Deadlines = { grievance: number } & Partial<Record<Exclude<RequestType, "grievance">, number>>;
+/** "TBD — owner": the owner has not decided yet (D1, D2). */
+export type Tbd = `TBD — ${string}`;
+/**
+ * D1 and D2, in days. `grievance` is required and at most 90; other types default to it. A TBD grievance period runs
+ * provisionally at 90 days (r.14(3)); a type with its own TBD entry is refused until set.
+ */
+export type Deadlines = { grievance: number | Tbd } & Partial<Record<Exclude<RequestType, "grievance">, number | Tbd>>;
+/** What resolveDeadlines returns. `days[type]` is null for a refused type. */
+export interface ResolvedPeriods {
+  readonly days: Readonly<Record<RequestType, number | null>>;
+  /** Types running on the provisional r.14(3) ceiling because D1 is TBD. */
+  readonly provisional: readonly RequestType[];
+  /** Types with their own TBD entry: open() refuses them (503 period_not_set). */
+  readonly refused: readonly RequestType[];
+}
 
 /** One register row. */
 export interface RequestRow {
@@ -68,6 +84,8 @@ export interface RequestRow {
   verificationRef: string | null;
   /** Indexes of the escalation points already alerted. */
   escalations: number[];
+  /** true when dueAt comes from a provisional period (D1 TBD, the r.14(3) ceiling). */
+  provisional: boolean;
 }
 
 export interface OpenInput {
@@ -97,7 +115,7 @@ export declare class RequestError extends Error {
   code: string;
 }
 export declare function toHttp(error: unknown): { status: number; body: { error: string; message: string } };
-export declare function resolveDeadlines(deadlines: Record<string, number | string>): Readonly<Record<RequestType, number>>;
+export declare function resolveDeadlines(deadlines: Record<string, number | string>): ResolvedPeriods;
 export declare function resolveEscalation(points: readonly EscalationPoint[]): readonly EscalationPoint[];
 export declare function newReference(): string;
 
@@ -110,6 +128,8 @@ export interface RequestAdapter<Tx = unknown> {
   insert(tx: Tx, row: RequestRow): Promise<RequestRow>;
   update(tx: Tx, row: RequestRow): Promise<RequestRow>;
   listOpen(): Promise<RequestRow[]>;
+  /** Every row of one person, newest first. */
+  listForSubject(subjectId: string): Promise<RequestRow[]>;
 }
 
 /** The events this utility writes. Every field is one auditRecorder (13) accepts, so its recorder fits AuditWriter. */
@@ -184,12 +204,17 @@ export interface RequestRegisterDeps<Tx = unknown> {
   purposeRegister?: { get(purposeId: string): unknown };
   strengths?: Partial<Strengths>;
   escalation?: readonly EscalationPoint[];
-  /** D3 intake channels. Unset accepts any short lowercase channel name. */
+  /** D3 intake channels. Default INTAKE_CHANNELS. */
   channels?: readonly string[];
   idFactory?: () => string;
 }
 
-export interface Acknowledgement<C = Contact> { requestId: string; type: RequestType; receivedAt: string; dueAt: string; contact: C }
+export interface Acknowledgement<C = Contact> {
+  requestId: string; type: RequestType; receivedAt: string; dueAt: string;
+  /** The due date comes from a provisional period: say so in the acknowledgement. */
+  provisional: boolean;
+  contact: C;
+}
 export interface Reply<C = Contact> {
   requestId: string;
   type: RequestType;
@@ -202,17 +227,31 @@ export interface Reply<C = Contact> {
 }
 export interface RaisedAlert { requestId: string; alert: string; to: string }
 
+/**
+ * Routing after verification (R12): called once, after commit, with the verified row. Route by `row.type` (README,
+ * "Routing"). A throw raises `request-routing-failed`; the row stays verified and open.
+ */
+export type OnVerified = (row: RequestRow, ctx?: ActorContext) => unknown;
+
 export interface RequestRegister {
-  /** `verified`: a check the caller has just run itself at the D4 level, for the signed-in person's own request only. */
-  open(input: OpenInput, ctx?: ActorContext, options?: { verified?: { method: string; ref?: string } }): Promise<string>;
-  verify(requestId: string, proof: unknown, ctx?: ActorContext): Promise<RequestRow>;
+  /**
+   * `verified`: a check the caller has just run itself at the D4 level, for the signed-in person's own request only.
+   * `onVerified`: runs when the row this call opened is already verified (a session-level request filed signed in).
+   */
+  open(input: OpenInput, ctx?: ActorContext, options?: { verified?: { method: string; ref?: string }; onVerified?: OnVerified }): Promise<string>;
+  /** `session` goes to identityVerifier with the proof (step-up); neither is stored. */
+  verify(requestId: string, proof: unknown, ctx?: ActorContext, options?: { session?: unknown; onVerified?: OnVerified }): Promise<RequestRow>;
   update(requestId: string, changes: UpdateInput, ctx?: ActorContext): Promise<RequestRow>;
   close(requestId: string, outcome: RequestOutcome, details?: CloseDetails, ctx?: ActorContext): Promise<RequestRow>;
   checkDeadlines(): Promise<RaisedAlert[]>;
+  /** Types on a provisional period (D1 TBD). A host may refuse to start in production when this is not empty. */
+  readonly provisional: readonly RequestType[];
   get(requestId: string): Promise<RequestRow | null>;
+  listForSubject(subjectId: string): Promise<RequestRow[]>;
   listOpen(): Promise<RequestRow[]>;
   listOverdue(): Promise<RequestRow[]>;
-  periods(): Readonly<Record<RequestType, number>>;
+  /** null for a type refused because its own period is TBD. */
+  periods(): Readonly<Record<RequestType, number | null>>;
   acknowledgement(requestId: string): Promise<Acknowledgement>;
   reply(requestId: string): Promise<Reply>;
 }

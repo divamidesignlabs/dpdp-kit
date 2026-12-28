@@ -64,7 +64,7 @@ and the date.
 |---|---|---|---|---|
 | D1 | Scope by ground | Only data processed on consent or s.7(a) / everything the person can be linked to | Everything, labelled with its ground from `purposeRegister`: one export is simpler and over-disclosure of a person's own data carries little risk. Data held only on other s.7 grounds is outside s.11; including it is policy | DPO |
 | D2 | Data about others | Include data the person supplied about others (dependants, nominees) / exclude | Include what this person supplied, because it is "their" submission; never include data others supplied about them unless counsel agrees | DPO and counsel |
-| D3 | File format | xlsx / csv in a zip / pdf / json | xlsx with one sheet per part, readable by non-technical people; add json if the team wants machine-readable output | Product owner |
+| D3 | File format | xlsx / csv in a zip / pdf / json | JSON with every part, the contact and the manifest (machine-readable, the utility's `renderJson`); add a spreadsheet (one sheet per part through `toSheets`, xlsx or CSV) when people need to read it without tools | Product owner |
 | D4 | Delivery | Synchronous download / async job with a link | Synchronous unless the build takes over about 10 s; async links are single-use and expire within 24 h (policy) | Engineering lead |
 | D5 | Reply period for the offline route | Not set by law | The grievance period from 31, `TBD — owner` | DPO |
 | D6 | Register unavailable | Refuse the download and point to the desk (31) / build the file, log an error and back-fill the row | Refuse: an access request with no register row cannot be proved or tracked. Teams that put availability first pick back-fill and alert on every gap (policy) | DPO and engineering lead |
@@ -93,8 +93,8 @@ E examine, I interview (NIST SP 800-53A).
 | R08 | Rows with `lawfulRequest` (a written request from a fiduciary authorised by law) are left out of Part 3 | MUST | L4 | T07 |
 | R09 | Rows with `suppressed` (a government direction not to tell the person) are left out of Part 3 and of every screen, with no count or hint | MUST | L5 | T07 |
 | R10 | Data still held but restricted (soft-deleted, held under r.8(3) or a legal hold) is included and labelled with its status | MUST | L1 | T08 |
-| R11 | Encrypted fields are decrypted through the normal data layer; the file never contains ciphertext | MUST | L1 | T06 |
-| R12 | Every cell that starts with `=`, `+`, `-`, `@`, tab or CR is neutralised before writing (see 10) | MUST | S2 | T09 |
+| R11 | Encrypted fields are decrypted through the normal data layer; the file never contains ciphertext. Values that another control keeps for a reviewer only (18's encrypted correction history, R11 of 18) are not decrypted: they are withheld, and the manifest names the field | MUST | L1 | T06 |
+| R12 | Every spreadsheet cell (xlsx or CSV) that starts with `=`, `+`, `-`, `@`, tab or CR is neutralised before writing (see 10); JSON keeps raw values, since no spreadsheet evaluates it | MUST | S2 | T09 |
 | R13 | Date-only fields are written without a timezone shift. Applies only when the inventory has date-only fields | SHOULD | P1 | T10 |
 | R14 | The file and the download screen show the contact from `contactSource` | MUST | L7 | T11 |
 
@@ -205,10 +205,10 @@ Cases marked "unit" are implemented in `../utilities/export/export.test.mjs`.
 | T03 | R03 | Request without a fresh step-up | Challenge (401), no file, no register row | T, unit |
 | T04 | R04 | More requests than the limit set in 12 | 429, no register row for the refused one | T, unit |
 | T05 | R06 | Open the file; for each data class and purpose in the inventory find its Part 2 row | Three parts; each row shows purpose, ground and retention matching the registers | T, unit |
-| T06 | R05, R11 | Grep Part 1 for password, hash, otp, token, secret; grep the whole file for seeded secret values and base64 ciphertext; seed a ciphertext value | No hits; the seeded ciphertext refuses the file (500) and the row goes `on_hold` | T, unit |
+| T06 | R05, R11 | Grep Part 1 for password, hash, otp, token, secret; grep the whole file for seeded secret values and base64 ciphertext; seed a ciphertext value | No hits (a field such as `sessions.created_at` or `passport_number` is still exported); the seeded ciphertext refuses the file (500) and the row goes `on_hold`; a sealed `v1:` value is withheld and listed in the manifest | T, unit |
 | T07 | R07, R08, R09 | Seed disclosures for this user (one plain, one `lawfulRequest`, one `suppressed`) and one for another user | Part 3 lists only the plain recipient with name, role and classes; no trace of the others anywhere in the file | T, unit |
 | T08 | R10 | Seed a soft-deleted (or r.8(3)-held) record. N/A when the stack has no restricted state | It appears with its status label | T, unit |
-| T09 | R12 | Store a name as `=1+1`; open the xlsx/csv | It appears as text, not 2 | T unit, opened in Excel |
+| T09 | R12 | Store a name as `=1+1`; render it with `toSheets` and `toCsv` (and the xlsx writer, if D3 adds one); open the file | It appears as text, not 2, in every sheet and CSV cell; the JSON file holds the raw value | T unit, opened in Excel |
 | T10 | R13 | When the inventory has a date-only field (for example a date of birth): store `2000-01-01`, export with the server in UTC and the user in IST | `2000-01-01`; a driver returning a `Date` refuses the file. N/A when there is no date-only field | T, unit |
 | T11 | R14 | Look for the `contactSource` contact in the file and on the download screen | Present in both; no contact refuses the file | T unit, rendered UI |
 | T12 | R15 | Check the response headers; use an async link twice, from another account, and after expiry; run `purgeExpired` | `no-store`; second use, another account and expiry all 404 and the file is gone from storage; the link holds a random token only | T unit, end to end |

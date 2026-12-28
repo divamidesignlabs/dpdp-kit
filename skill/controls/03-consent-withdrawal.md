@@ -60,7 +60,7 @@ and the date.
 
 | ID | Question | Options | Default and reason | Decided by |
 |---|---|---|---|---|
-| D1 | Time to stop | At next use in the app plus N hours for processors / N days overall | At next use for anything the app runs; processor confirmation within `TBD — owner` hours. s.6(6) sets no number and a live check costs nothing. The utility refuses to start without this value | DPO and product owner |
+| D1 | Time to stop | At next use in the app plus N hours for processors / N days overall | At next use for anything the app runs; processor confirmation within `TBD — owner` hours. s.6(6) sets no number and a live check costs nothing. The utility refuses to start without this value when any consent purpose has a processor (with none there is nothing to time) | DPO and product owner |
 | D2 | How are processors told? | API call with acknowledgement / ticket / contract only | API call or ticket through `processorNotifier`, with a stored confirmation, because the fiduciary answers for processors (L4) | Engineering and DPO |
 | D3 | Grain | Per purpose / per purpose and channel, plus "withdraw all" | The same grain as 02's D1, plus "withdraw all", because ease is judged against how consent was given | Product owner |
 | D4 | Confirmation | On screen only / on screen plus a message | Both, stating what stopped and what continues, because it helps prove the effect | Product owner |
@@ -101,7 +101,7 @@ E examine, I interview (NIST SP 800-53A).
 |---|---|---|---|---|
 | R13 | Every dependent flow, including queued, scheduled and retried jobs, checks `consentStore` at the moment of use, never a cache or copy that can lag | MUST | L3 | T13 |
 | R14 | Processing in the app stops at its next use; processors confirm within the D1 period | MUST | L3 | T13, T14 |
-| R15 | Each processor in `recipientRegister` for the purpose is told through `processorNotifier`, and its confirmation is stored | MUST | L3, L4 | T14 |
+| R15 | Each processor in `recipientRegister` for the purpose is told through `processorNotifier`, and its confirmation is stored. A recipient that is another fiduciary is not sent a processor stop: it is responsible for its own processing (s.8(1)) and needs its own ground for it. Record in D2 how the person's withdrawal reaches it (the sharing purpose stops, so 04 shares nothing more), and 18 still tells it of corrections (s.8(3)) | MUST | L3, L4 | T14 |
 | R16 | A failed or unconfirmed processor notice raises an alert, is retried, and stays open until confirmed | MUST | L3 | T15 |
 | R17 | Processing that continues because a law requires or allows it is listed with its basis and shown to the person | MUST | L3 | T16 |
 | R18 | Orders, payments and services contracted before the withdrawal are completed; earlier processing is not undone | MUST | L2 | T17 |
@@ -113,7 +113,7 @@ E examine, I interview (NIST SP 800-53A).
 
 | ID | Requirement | Level | Basis | Verified by |
 |---|---|---|---|---|
-| R22 | A withdrawal puts the data classes used only by that purpose (`purposeRegister.classesOnlyFor`) into `erasureQueue`; 17 erases them once the r.8(3) minimum and any legal hold end | MUST | L6, L7 | T21 |
+| R22 | A withdrawal puts the data classes used only by that purpose (`purposeRegister.classesOnlyFor`) into `erasureQueue`; 17 erases them once the r.8(3) minimum and any legal hold end. Before 17 is built the hand-over stays open and alerts, and goes when it is wired | MUST | L6, L7 | T21 |
 | R23 | Until then the data is restricted to the r.8(3) purposes (see 17) | MUST | L7 | T22 |
 | R24 | The consent records themselves are kept as proof (see 02 D3) | MUST | L5 | T23 |
 | R25 | Each withdrawal and each processor notice is written to `auditRecorder`, with no personal data (retention: see 15) | MUST | L12 | T24 |
@@ -247,7 +247,7 @@ Cases marked "unit" are implemented in `../utilities/withdrawal/withdrawal.test.
 | T18 | R19 | Read the consequences before confirming; withdraw; use a feature of another purpose | Consequences name what stops, the processors and what continues, and write nothing; the text appears before the button; the other feature works | T unit, rendered UI |
 | T19 | R20 | Withdraw with D4 "plus a message"; make the message fail once; repeat with "on screen only" | One message per withdrawal; a failure alerts and is retried; none sent for screen only | T, unit |
 | T20 | R21 | Call a flow of another purpose for data collected only for the withdrawn purpose | Refused (see 04) | T, end to end |
-| T21 | R22 | Withdraw one of two channels; then the other; make the hand-over fail once | No erasure while a channel is granted; then one `erasureQueue` request with only the classes no other ground uses; a failure alerts and is retried | T, unit |
+| T21 | R22 | Withdraw one of two channels; then the other; make the hand-over fail once | No erasure while a channel is granted; then one `erasureQueue` request with only the classes no other ground uses; a failure alerts and is retried; with no `erasureQueue` yet the task stays open (`erasure_not_wired`) and goes once it is wired; a `rightsRequestId` that is not this person's open withdrawal row is refused | T, unit |
 | T22 | R23 | After a withdrawal, read the purpose's data as a normal app role before one year has passed | 404, and the data is not yet erased (see 17) | T, end to end |
 | T23 | R24 | Erase the purpose's data, then read the consent records | The records remain | T, database |
 | T24 | R25 | Withdraw and read the audit store | One `consent.withdraw` per record and per processor notice, with `purposeId` and `requestId` (the HTTP trace ID; `rightsRequestId` when the withdrawal came through 31), canonical fields only, no names or emails | T, unit |

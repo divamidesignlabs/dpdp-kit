@@ -10,8 +10,13 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 export const SCOPES = Object.freeze(["all", "consent-and-s7a"]);
 /** Labels for data still held (R10). A reader returns one per record; `active` when it says nothing. */
 export const RECORD_STATUSES = Object.freeze(["active", "restricted", "soft_deleted", "retained", "legal_hold"]);
-/** Field names never exported, even when the inventory lists them (R05). */
-export const SECRET_FIELD_PATTERN = /pass(word|wd)?|pwd|hash|salt|otp|token|secret|api[_-]?key|totp|mfa|recovery[_-]?code|session|nonce/i;
+/**
+ * Field names never exported, even when the inventory lists them (R05). Tested by `isSecretField` against the column
+ * part of a name (after the last "."), split into words (`passwordHash` -> `password_hash`), so `sessions.created_at`,
+ * `passport_number` and `hashtag` are exported and `password_hash`, `sessions.token` and `apiKey` are not.
+ */
+export const SECRET_FIELD_PATTERN =
+  /(?:^|_)(?:password|passwd|passphrase|pwd|hash|hashed|salt|otp|token|secret|api_?key|totp|mfa|recovery_codes?|nonce|cookie|session_(?:id|token|key|secret))(?:_|$)/;
 /** A spreadsheet cell starting with one of these runs as a formula (R12, see 10). */
 export const FORMULA_START = /^[=+\-@\t\r]/;
 export const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
@@ -24,8 +29,10 @@ export const MAX_LINK_TTL_MINUTES = 24 * 60;
 export const CONTACT_FIELDS = Object.freeze(["role", "name", "email", "phone", "address", "isDpo"]);
 /** identityVerifier strength for R03, and the 31 D4 level of an access request: the same step-up counts for both. */
 export const STEP_UP = "step-up";
-/** Channel of the 31 row this utility opens for a self-service download. */
+/** Default channel of the 31 row this utility opens for a self-service download: in 31's default `INTAKE_CHANNELS`. */
 export const SELF_SERVICE_CHANNEL = "self-service";
+/** What a withheld sealed value is replaced by in the file; the manifest lists each withheld field (`withheld`). */
+export const WITHHELD = Object.freeze({ withheld: "reviewer-only" });
 
 // ---- 2. Errors ------------------------------------------------------------------------------------------------
 
@@ -67,19 +74,43 @@ export function toCsv(rows) {
   return "\uFEFF" + rows.map((r) => r.map(cell).join(",")).join("\r\n") + "\r\n";
 }
 
-/** Default ciphertext check (R11): binary, or one unbroken run of 40+ standard base64 characters. */
+/**
+ * The kit's own sealed format, `v1:<base64url>` (18's correction history and pending values). 18 R11 makes those
+ * values reviewer-only, so 19 withholds them (WITHHELD, listed in `manifest.withheld`) instead of decrypting them.
+ */
+export function isSealedValue(value) {
+  return typeof value === "string" && /^v1:[A-Za-z0-9_-]{16,}$/.test(value);
+}
+
+/** Default ciphertext check (R11): binary, the kit's sealed `v1:` format, or one unbroken run of 40+ base64 characters. */
 export function looksLikeCiphertext(value) {
   if (value instanceof Uint8Array) return true;
-  return typeof value === "string" && /^[A-Za-z0-9+/]{40,}={0,2}$/.test(value);
+  return typeof value === "string" && (isSealedValue(value) || /^[A-Za-z0-9+/]{40,}={0,2}$/.test(value));
+}
+
+/** true when the field (or a key inside a JSON value) names a secret (R05); see SECRET_FIELD_PATTERN. */
+export function isSecretField(field) {
+  const column = String(field).split(".").at(-1);
+  const words = column.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+  return SECRET_FIELD_PATTERN.test(words);
 }
 
 /** Fields that may leave the system: inventory fields minus secrets and team exclusions (R05). */
 export function exportableFields(fields, exclude = []) {
-  return [...new Set(fields)].filter((f) => !SECRET_FIELD_PATTERN.test(f) && !exclude.includes(f));
+  return [...new Set(fields)].filter((f) => !isSecretField(f) && !exclude.includes(f));
 }
 
-function exportValue(value, { store, field, dateOnly, isCiphertext }) {
+/** A JSON value with every secret-named key removed, at any depth (R05: a blob column can hold a password hash). */
+function withoutSecrets(v) {
+  if (Array.isArray(v)) return v.map(withoutSecrets);
+  if (v && typeof v === "object" && !(v instanceof Date) && !(v instanceof Uint8Array))
+    return Object.fromEntries(Object.entries(v).filter(([k]) => !isSecretField(k)).map(([k, x]) => [k, withoutSecrets(x)]));
+  return v;
+}
+
+function exportValue(value, { store, field, dateOnly, isCiphertext, withheld }) {
   if (value === null || value === undefined) return null;
+  if (isSealedValue(value)) { withheld.add(`${store}.${field}`); return WITHHELD; }                // 18 R11: reviewer-only
   if (isCiphertext && isCiphertext(value)) throw fail("ciphertext_in_export", `${store}.${field} looks encrypted: read it through the data layer`);
   if (dateOnly) {                                                                                       // R13
     if (value instanceof Date) throw fail("date_only_as_date", `${store}.${field} is date-only: have the driver return it as YYYY-MM-DD text`);
@@ -87,8 +118,14 @@ function exportValue(value, { store, field, dateOnly, isCiphertext }) {
     return value;
   }
   if (value instanceof Date) return value.toISOString();
+  if (typeof value === "string" && /^\s*[[{]/.test(value)) {                                           // JSON stored as text
+    let parsed;
+    try { parsed = JSON.parse(value); } catch { return value; }
+    const clean = JSON.stringify(withoutSecrets(parsed));
+    return clean === JSON.stringify(parsed) ? value : clean;
+  }
   if (["string", "number", "boolean"].includes(typeof value)) return value;
-  return JSON.stringify(value);
+  return JSON.stringify(withoutSecrets(value));
 }
 
 // ---- 4. The access summary (s.11(1)) --------------------------------------------------------------------------
@@ -119,6 +156,7 @@ export async function buildAccessSummary(deps, subjectId, options = {}) {
 
   // Part 1: personal data, read through an allow-list per store (R05, R10, R11, R13).
   const personalData = [];
+  const withheld = new Set();
   for (const [store, rows] of byStore) {
     const fieldClasses = {};
     for (const r of rows) for (const f of exportableFields(r.fields, excludeFields[store])) fieldClasses[f] ??= r.class;
@@ -133,7 +171,8 @@ export async function buildAccessSummary(deps, subjectId, options = {}) {
       const values = {};
       for (const field of fields) {                                                                     // allow-list copy only
         if (!Object.hasOwn(data, field)) continue;
-        values[field] = exportValue(data[field], { store, field, dateOnly: (dateOnlyFields[store] ?? []).includes(field), isCiphertext: ciphertextCheck });
+        values[field] = exportValue(data[field], { store, field, dateOnly: (dateOnlyFields[store] ?? []).includes(field),
+          isCiphertext: ciphertextCheck, withheld });
       }
       return { status, values };
     });
@@ -181,6 +220,7 @@ export async function buildAccessSummary(deps, subjectId, options = {}) {
     personalData: personalData.map((p) => ({ store: p.store, fields: Object.keys(p.fieldClasses), records: p.records.length })),
     processingRows: processing.length,
     recipients: sharedWith.length,
+    withheld: [...withheld].sort(),                       // sealed, reviewer-only values (18 R11): names, never values
   };
   return { personalData, processing, sharedWith, contact, manifest };
 }
@@ -204,6 +244,42 @@ export function renderJson(summary) {
   const { personalData, processing, sharedWith, contact, manifest } = summary;
   const doc = { format: "dpdp-access-summary", version: 1, generatedAt: manifest.generatedAt, contact, personalData, processing, sharedWith, manifest };
   return { bytes: Buffer.from(JSON.stringify(doc, null, 2), "utf8"), contentType: "application/json; charset=utf-8", extension: "json" };
+}
+
+// ---- 4b. A reader for a store that holds many tables ----------------------------------------------------------
+
+const IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
+
+/**
+ * One `storeReaders` entry for a store with several tables (one SQLite file, one Postgres schema). The inventory lists
+ * that store's fields as `table.column`. `tables` maps each table to the column holding the person's id, or `null` for
+ * a table not keyed by person (it is read for nobody). `select(table, columns, subjectColumn, subjectId)` returns that
+ * person's rows as plain objects; table and column names are checked identifiers, quote them in your SQL. `status(table,
+ * row)` labels a record (R10, default "active"). A field naming a table missing from `tables` fails the export, so no
+ * table is left out silently.
+ */
+export function multiTableReader({ tables, select, status }) {
+  if (!tables || typeof tables !== "object") throw new Error("multiTableReader needs tables: { [table]: subjectColumn | null }");
+  if (typeof select !== "function") throw new Error("multiTableReader needs select(table, columns, subjectColumn, subjectId)");
+  for (const [t, c] of Object.entries(tables))
+    if (!IDENT.test(t) || (c !== null && !IDENT.test(c))) throw new Error(`multiTableReader: ${t} is not a plain table and column name`);
+  return async (subjectId, fields) => {
+    const byTable = new Map();
+    for (const f of fields) {
+      const [table, column, extra] = f.split(".");
+      if (!column || extra !== undefined || !IDENT.test(column)) throw fail("bad_field", `${f}: name multi-table fields table.column`);
+      if (!Object.hasOwn(tables, table)) throw fail("table_unmapped", `${table} has no subject column in multiTableReader: its data would be left out`);
+      if (tables[table] === null) continue;
+      if (!byTable.has(table)) byTable.set(table, []);
+      byTable.get(table).push(column);
+    }
+    const out = [];
+    for (const [table, columns] of byTable)
+      for (const row of (await select(table, columns, tables[table], subjectId)) ?? [])
+        out.push({ status: status ? status(table, row) : "active",
+          data: Object.fromEntries(columns.filter((c) => Object.hasOwn(row, c)).map((c) => [`${table}.${c}`, row[c]])) });
+    return out;
+  };
 }
 
 // ---- 5. Link and file storage (D4 async) ----------------------------------------------------------------------
@@ -254,7 +330,9 @@ export function createAccessExport(deps, options = {}) {
     "dataInventory", "purposeRegister", "recipientRegister", "disclosureLog", "contactSource", "storeReaders"])
     if (!deps[name]) throw new Error(`accessExport needs ${name}`);
   const { purposeId, permission = "personal-data:export", ratePolicy = "rights-request", scope = "all", delivery = "sync",
-    linkTtlMinutes = 60, registerDown = "refuse", render = renderJson, dateOnlyFields, excludeFields, ciphertextCheck } = options;
+    linkTtlMinutes = 60, registerDown = "refuse", render = renderJson, dateOnlyFields, excludeFields, ciphertextCheck,
+    channel = SELF_SERVICE_CHANNEL } = options;
+  if (typeof channel !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(channel)) throw new Error("options.channel must be one of 31's D3 intake channels");
   if (!purposeId || !purposeRegister.get(purposeId)) throw new Error("options.purposeId must be a purposeRegister id (the rights-request purpose)");
   if (!["sync", "link"].includes(delivery)) throw new Error("delivery must be sync or link (D4)");
   if (delivery === "link" && (!linkStore || !fileStore)) throw new Error("link delivery needs linkStore and fileStore");
@@ -266,7 +344,7 @@ export function createAccessExport(deps, options = {}) {
   const traceOf = (s) => Object.fromEntries(["requestId", "sourceAddress"].filter((f) => s[f] != null).map((f) => [f, s[f]]));
   const quietly = async (fn) => { try { await fn(); } catch { /* the original failure is what the caller sees */ } };
 
-  async function run(session, subjectId, routedRequestId) {
+  async function run(session, subjectId, routedRequestId, proof) {
     if (!session?.actorId) throw new ExportError(401, "unauthenticated", "sign in first");
     const trace = traceOf(session);
     const decision = await authorizationGuard.require({ id: session.actorId, type: session.actorType }, permission, subjectId, trace); // R02
@@ -275,9 +353,10 @@ export function createAccessExport(deps, options = {}) {
       const r = await rateLimiter.consume(ratePolicy, session.actorId);                                 // a thrown 429 also refuses
       if (r?.allowed === false) throw new ExportError(429, "rate_limited", "too many requests; try again later");
     }
-    // R03: a recent step-up of whoever is signed in (the person, or staff for a routed request). The session is passed
-    // to identityVerifier and never stored.
-    const check = await identityVerifier.verify({ subjectId: session.actorId, strength: STEP_UP, session });
+    // R03: a recent step-up of whoever is signed in (the person, or staff for a routed request). The session, and the
+    // step-up proof the route collected (a password or code), are passed to identityVerifier and never stored.
+    const check = await identityVerifier.verify({ subjectId: session.actorId, strength: STEP_UP, session,
+      ...(proof !== undefined ? { proof } : {}) });
     if (check?.verified !== true || (check.subjectId ?? session.actorId) !== session.actorId)
       throw new ExportError(401, "step_up_required", "confirm it is you before downloading");
 
@@ -286,9 +365,11 @@ export function createAccessExport(deps, options = {}) {
     let backfill = false;
     try {
       if (requestId) await requestRegister.update(requestId, { status: "in_progress" }, actorCtx);
-      else requestId = await requestRegister.open({ type: "access", subjectId, channel: SELF_SERVICE_CHANNEL }, actorCtx,
+      else requestId = await requestRegister.open({ type: "access", subjectId, channel }, actorCtx,
         { verified: { method: STEP_UP, ...(typeof check.ref === "string" ? { ref: check.ref } : {}) } });   // 31 R08: the step-up just made
-    } catch {
+    } catch (error) {
+      // 31 refused the call (a closed row, an unknown channel, an unverified row): that answer is the reply, not D6.
+      if (Number.isInteger(error?.status) && error.status >= 400 && error.status < 500) throw error;
       if (registerDown === "refuse")
         throw new ExportError(503, "register_unavailable", "we cannot record your request right now; please use the rights desk or try later");
       backfill = true;
@@ -334,13 +415,16 @@ export function createAccessExport(deps, options = {}) {
   }
 
   return {
-    /** Self-service: the subject is the session's actorId, never a request parameter (R01, R02). */
-    exportMine: (session) => run(session, session?.actorId),
+    /**
+     * Self-service: the subject is the session's actorId, never a request parameter (R01, R02). `proof`: the step-up
+     * the route collected (R03), passed to identityVerifier and never stored.
+     */
+    exportMine: (session, { proof } = {}) => run(session, session?.actorId, null, proof),
     /** A request routed from the desk (31): its requestId, a role that permits on-behalf export (R02, R16). */
-    async exportFor(session, subjectId, requestId) {
+    async exportFor(session, subjectId, requestId, { proof } = {}) {
       if (typeof subjectId !== "string" || !subjectId || typeof requestId !== "string" || !requestId)
         throw new ExportError(400, "routed_request_needed", "an on-behalf export needs the desk's requestId");
-      return run(session, subjectId, requestId);
+      return run(session, subjectId, requestId, proof);
     },
     /** D4 async: single use; expired, reused, wrong person or malformed all give the same 404 (R15). */
     async redeem(session, token) {

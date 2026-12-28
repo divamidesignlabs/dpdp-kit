@@ -228,10 +228,36 @@ test("T08 an unlisted field or an invalid value is refused and nothing is stored
   assert.deepEqual([a.register.length, (await historyOf(a)).length, a.records("data.update").length], [0, 0, 0]);
   const inv = loadRegisters(REGISTERS).dataInventory;
   const { city, ...noCity } = RULES;
-  assert.throws(() => loadFieldRules(noCity, inv), /profile\.city\/city/);
+  assert.throws(() => loadFieldRules(noCity, inv, { correctableClasses: CLASSES }), /profile\.city\/city/);
   assert.throws(() => loadFieldRules({ ...RULES, nickname: { ...city, classId: "profile.city" } }, inv), /no store/);
   assert.throws(() => loadFieldRules({ ...RULES, grade: { ...RULES.grade, route: "direct" } }, inv), /goes by review/);
   assert.throws(() => loadFieldRules({ ...RULES, city: { ...city, approve: true } }, inv), /unknown key/);
+});
+
+test("T08 only correctable classes need written rules; every other inventory field gets a review rule corrected at the source", async () => {
+  const inv = loadRegisters({ ...REGISTERS, purposeRegister: [purpose("learner-support", "s.7(a)", "service", [...CLASSES, "ops.logs"])],
+    dataInventory: [...REGISTERS.dataInventory, row("ops.logs", ["stdout lines", "requestPath"], ["learner-support"], "log-store")] }).dataInventory;
+  const { city, ...noCity } = RULES;
+  const rules = loadFieldRules(noCity, inv, { sourceOwners: { "ops.logs": "platform team" } });
+  assert.deepEqual(["city", "requestPath"].map((f) => { const r = rules.get(f); return [r.classId, r.route, r.editable, r.keyId, r.sourceOwner, r.stores]; }), [
+    ["profile.city", "review", false, KEY_ID, null, ["main"]], ["ops.logs", "review", false, KEY_ID, "platform team", ["log-store"]]]);
+  assert.equal(rules.get("stdout lines"), null);                               // not a field name: no rule, never addressable
+  assert.throws(() => loadFieldRules({ ...noCity, grade: { ...RULES.grade, keyId: "other-key" } }, inv), /defaultKeyId/);
+  assert.equal(loadFieldRules({ ...noCity, grade: { ...RULES.grade, keyId: "other-key" } }, inv, { defaultKeyId: KEY_ID }).get("city").keyId, KEY_ID);
+  assert.throws(() => loadFieldRules(noCity, inv, { correctableClasses: ["no.such"] }), /not in dataInventory/);
+});
+
+test("T03 approving a field held at its source records the decision and writes nothing; the reply lists it as atSource", async () => {
+  const a = app();
+  await a.submit(self(), change("grade", "A"));
+  await a.review(reviewer("r1"), "rr-1", { decision: "approve" });
+  const out = await a.review(reviewer("r2"), "rr-1", { decision: "approve" });
+  assert.deepEqual([out.body.outcome, out.body.applied, out.body.atSource], ["fulfilled", ["grade"], ["grade"]]);
+  assert.equal(a.correctionStore.value("main", "u1", "grade"), "B");           // the exams team corrects it at the source
+  const [entry] = await historyOf(a);
+  assert.deepEqual([entry.field, entry.oldValue, entry.newValue, entry.reviewerIds], ["grade", "B", "A", ["r1", "r2"]]);
+  assert.deepEqual(a.records("data.update"), []);                               // the app changed no data
+  assert.deepEqual(a.sent.at(-1).atSource, ["grade"]);
 });
 
 test("T10 a reviewer cannot decide their own request; a D4 field waits for a second, different reviewer", async () => {
@@ -245,7 +271,6 @@ test("T10 a reviewer cannot decide their own request; a D4 field waits for a sec
     ["in_progress", ["update", "r1", "req-r1"], "B"]);
   await rejects(a.review(reviewer("r1"), "rr-1", { decision: "approve" }), 403, "already_reviewed");
   assert.equal((await a.review(reviewer("r2"), "rr-1", { decision: "approve" })).body.outcome, "fulfilled");
-  assert.equal(a.correctionStore.value("main", "u1", "grade"), "A");
   assert.deepEqual((await historyOf(a))[0].reviewerIds, ["r1", "r2"]);
   await rejects(a.review(reviewer("r2"), "rr-1", { decision: "approve" }), 409, "already_decided");
   await rejects(a.review(reviewer("r1"), "rr-404", { decision: "approve" }), 404);
@@ -277,13 +302,12 @@ test("T12 a failure leaves the value and the history unchanged: history write fa
   await rejects(down.submit(self(), change("displayName", "Asha Kumar")), 503);
   assert.deepEqual([down.correctionStore.value("main", "u1", "displayName"), (await down.correctionStore.history("u1")).length], ["Asha K", 0]);
   const b = app();
-  await b.submit(self(), change("grade", "A"));
-  await b.review(reviewer("r1"), "rr-1", { decision: "approve" });
+  await b.submit(self(), change("email", "asha@new.example"));
   b.auditAdapter._setDown(true);
-  await rejects(b.review(reviewer("r2"), "rr-1", { decision: "approve" }), 503);
+  await rejects(b.review(reviewer("r1"), "rr-1", { decision: "approve" }), 503);
   b.auditAdapter._setDown(false);
   const pending = await b.correctionStore.getPending("rr-1");
-  assert.deepEqual([pending.status, pending.reviews.map((r) => r.reviewerId), b.correctionStore.value("main", "u1", "grade")], ["pending", ["r1"], "B"]);
+  assert.deepEqual([pending.status, pending.reviews.length, b.correctionStore.value("main", "u1", "email")], ["pending", 0, "asha@old.example"]);
   assert.equal((await b.correctionStore.history("u1")).length, 0);
 });
 
@@ -339,7 +363,8 @@ test("T17 a correction reaches every inventory copy and every recipient that rec
   const unconfirmed = app({ unconfirmed: ["mailer"] });                              // { confirmed: false } is a failure, not a throw
   assert.deepEqual((await unconfirmed.submit(self(), change("displayName", "Asha Kumar"))).body.propagation.map((p) => p.status), ["failed", "confirmed"]);
   assert.deepEqual(unconfirmed.alerts.map((x) => [x.recipientId, x.reason]), [["mailer", "not_confirmed"]]);
-  const logged = app({ disclosures: [{ subjectId: "u1", recipientId: "mailer", classIds: ["contact.email"] }] });
+  const logged = app({ disclosures: [{ subjectId: "u1", recipientId: "mailer", purposeId: "learner-support", dataClasses: ["contact.email"],
+    at: "2026-12-01T00:00:00.000Z" }] });                                                 // the shared DisclosureRow (04)
   await logged.submit(self(), change("email", "asha@new.example"));
   await logged.review(reviewer("r1"), "rr-1", { decision: "approve" });
   assert.deepEqual(logged.corrected.map((c) => [c.recipientId, c.classIds, c.requestId, c.noticeId]), [["mailer", ["contact.email"], "rr-1", "rr-1:mailer"]]);
@@ -347,6 +372,16 @@ test("T17 a correction reaches every inventory copy and every recipient that rec
   await internal.submit(self(), change("displayName", "Asha Kumar"));
   assert.deepEqual(internal.corrected, []);
   assert.throws(() => createCorrections({ ...a.deps, processorNotifier: undefined }, { purposeId: RIGHTS, evidenceClassId: "identity.dob" }), /D8/);
+});
+
+test("T17 retryPropagations resends each still-failed row to that recipient only, with the same noticeId", async () => {
+  const a = app({ failRecipients: ["partner-crm"] });
+  await a.submit(self(), change("displayName", "Asha Kumar"));
+  const [, failed] = a.correctionStore.propagations();
+  a.deps.processorNotifier.correct = async (recipientId, notice) => { a.corrected.push({ recipientId, ...notice }); return { confirmed: true }; };
+  assert.deepEqual(await a.retryPropagations(), [{ noticeId: failed.noticeId, recipientId: "partner-crm", status: "confirmed" }]);
+  assert.deepEqual(a.corrected.map((c) => [c.recipientId, c.noticeId]), [["mailer", `${failed.batchId}:mailer`], ["partner-crm", failed.noticeId]]);
+  assert.deepEqual(await a.retryPropagations(), []);                                  // the latest record is confirmed
 });
 
 test("T18 the person gets a receipt with a reference and then the outcome, each with the contact", async () => {
@@ -370,7 +405,7 @@ test("T19 one register row per request, conventions statuses and outcomes; a req
     ["rr-1", "correction", "closed", "fulfilled", [["open", "u1", "req-u1"], ["close", "r1", "req-r1"]]],
     ["desk-42", null, "closed", "fulfilled", [["close", "u1", "req-u1"]]],                 // closed, never reopened
   ]);
-  assert.deepEqual([a.register[0].subjectId, a.register[0].channel], ["u1", "web"]);
+  assert.deepEqual([a.register[0].subjectId, a.register[0].channel], ["u1", "in-app"]);   // a 31 D3 channel by default
   await a.submit(self(), change("grade", "A"));
   await a.review(reviewer("r1"), "rr-2", { decision: "decline", reasonCode: "data_current" });
   assert.deepEqual([a.register[2].outcome, a.register[2].details], ["refused", { reasonCode: "data_current", basis: "s.12(2)" }]);
@@ -411,6 +446,36 @@ test("T19 through the real requestRegister (31): self, staff-assisted and declin
     [["request.open", "s1"], ["request.update", "s1"], ["request.update", "r1"], ["request.close", "r2"]]);
   assert.ok(req.every((r) => r.resourceType === "request" && r.purposeId === RIGHTS));
   assert.ok(!JSON.stringify(a.records()).includes("passport"));                              // the proof is never stored
-  assert.deepEqual(a.records("data.update").map((r) => [r.rightsRequestId, r.requestId]), [["rr-1", "req-r1"], ["rr-2", "req-r2"]]);
+  assert.deepEqual(a.records("data.update").map((r) => [r.rightsRequestId, r.requestId]), [["rr-1", "req-r1"]]);   // grade: at its source
   assert.deepEqual(a.alerts, []);
+});
+
+test("T06 the D3 codes travel in body.proof to identityVerifier and are never stored", async () => {
+  const a = app();
+  await a.submit(self(), { ...change("email", "asha@new.example"), proof: { current: "111111", next: "222222" } });
+  assert.deepEqual(a.verifications.map((v) => [v.strength, v.proof.field, v.proof.codes]), [["contact-change", "email", { current: "111111", next: "222222" }]]);
+  await a.review(reviewer("r1"), "rr-1", { decision: "approve" });
+  const stored = JSON.stringify([await a.correctionStore.history("u1"), await a.correctionStore.getPending("rr-1"), a.records()]);
+  assert.ok(!stored.includes("111111") && !stored.includes("222222"));
+});
+
+test("T10 pendingReviews lists the review queue for the reviewer role only, without the proposed values", async () => {
+  const a = app();
+  await a.submit(self(), change("grade", "A"));
+  await a.submit(self(), change("displayName", "Asha Kumar"));                       // direct: not queued
+  await rejects(a.pendingReviews(self()), 403);
+  const queue = await a.pendingReviews(reviewer("r1"));
+  assert.deepEqual(queue.map((q) => [q.requestId, q.subjectId, q.fields, q.reviewersNeeded]),
+    [["rr-1", "u1", [{ field: "grade", kind: "correct", sourceOwner: "exams team" }], 2]]);
+  assert.ok(!JSON.stringify(queue).includes("v1:"));
+  await a.review(reviewer("r1"), "rr-1", { decision: "decline", reasonCode: "data_accurate" });
+  assert.deepEqual(await a.pendingReviews(reviewer("r1")), []);
+});
+
+test("T16 options.resourceType and options.directPurposeId set the audit record of a plain edit; a 31 request keeps purposeId", async () => {
+  const a = app({ options: { resourceType: "profile", directPurposeId: "learner-support" } });
+  await a.submit(self(), change("displayName", "Asha Kumar"));
+  await a.submit(self(), change("email", "asha@new.example"));
+  await a.review(reviewer("r1"), "rr-1", { decision: "approve" });
+  assert.deepEqual(a.records("data.update").map((r) => [r.resourceType, r.purposeId]), [["profile", "learner-support"], ["profile", RIGHTS]]);
 });

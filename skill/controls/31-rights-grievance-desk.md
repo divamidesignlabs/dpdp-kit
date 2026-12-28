@@ -59,9 +59,9 @@ and the date.
 
 | ID | Question | Options | Default and reason | Decided by |
 |---|---|---|---|---|
-| D1 | Grievance response period | Any value up to 90 days | None: `TBD — owner`. The kit only enforces ≤ 90 days (r.14(3)) and refuses to start without a value | Owner (DPO) |
-| D2 | Period for access, correction and erasure | Same as D1 / shorter | The same as D1 (`TBD — owner`): one period is simpler to publish and track (policy) | Owner (DPO) |
-| D3 | Intake channels | In-app form only / in-app and public web form / plus the role mailbox from 20 | All three into one register: people who cannot sign in still need a way in | Product owner and DPO |
+| D1 | Grievance response period | Any value up to 90 days | None: `TBD — owner`. The kit enforces ≤ 90 days (r.14(3)). While D1 is `TBD`, the desk runs **provisionally** at the 90-day ceiling: each row it dates is marked provisional and an alert is raised at start, so the team can refuse to run that way in production | Owner (DPO) |
+| D2 | Period for access, correction and erasure | Same as D1 / shorter | The same as D1 (`TBD — owner`): one period is simpler to publish and track (policy). A type whose own period is `TBD` has no ceiling in law, so only that type is refused until it is set | Owner (DPO) |
+| D3 | Intake channels | In-app form only / in-app and public web form / plus the role mailbox from 20 | All three into one register: people who cannot sign in still need a way in. The utility's default list (`INTAKE_CHANNELS`) also holds the channels other controls open rows on: `assisted` (18, 03), `self-service` (19), `consent-manager` (R06) and `nominee` (R19) | Product owner and DPO |
 | D4 | Identity check strength | Session only / session plus step-up / OTP to a registered channel | Session for low-risk requests; step-up via `identityVerifier` for access, erasure and nomination; OTP to a registered channel for signed-out requests; `assisted` (staff checked the person) for a request staff file for a person on the `assisted` channel: the check matches the harm of acting for the wrong person. Each level is the `strength` passed to `identityVerifier.verify({ subjectId, strength, proof })` | DPO and security lead |
 | D5 | Escalation points | On due date only / at fixed shares of the period | Alert the handler at 50%, the DPO at 80% and on the due date (policy) | DPO |
 | D6 | Nominee proof | Document upload with manual review / an official registry check where one exists | Manual review of the nominee's identity plus a death certificate, or a medical certificate or court order for incapacity (s.14(2)), with the outcome recorded | DPO and counsel |
@@ -92,7 +92,7 @@ E examine, I interview (NIST SP 800-53A).
 | R09 | Each row records type, received date, due date, status, outcome and handler, with times from `clockSource`; due = received + D1/D2 | MUST | L5 | T10 |
 | R10 | On receipt the person gets an acknowledgement with a reference number | MUST | L3, P1 | T11 |
 | R11 | Open rows raise alerts through `alertSink` at the D5 points, also while on hold | MUST | L5 | T12 |
-| R12 | Requests route to the owning control with the `requestId`: access to 19, correction to 18, withdrawal to 03, erasure to 17 through `erasureQueue.request({ subjectId, classIds, trigger, requestId })`. Those controls update and close the same row; the desk does not reimplement them | MUST | P1 | T13, T14 |
+| R12 | Requests route to the owning control with the `requestId`: access to 19, correction to 18, withdrawal to 03, erasure to 17 through `erasureQueue.request({ subjectId, classIds, trigger, requestId })`. The desk's intake and verify routes do the routing, once the requester is verified; those controls update and close the same row; the desk does not reimplement them | MUST | P1 | T13, T14 |
 | R13 | Every state change is an audit event (`request.open`, `request.update`, `request.close`) with the canonical fields, written in the same transaction as the row; neither row nor event holds complaint text or other personal values | MUST | P2 | T15 |
 
 ### 5.3 Respond
@@ -183,16 +183,16 @@ import { createRequestRegister, toHttp } from "../../../dpdp-kit/skill/utilities
 
 const requestRegister = createRequestRegister({ adapter, clockSource, auditRecorder, alertSink, identityVerifier,
   contactSource, nominationStore, purposeRegister, purposeId: "rights-requests", serviceActorId: "rights-desk",
-  deadlines: { grievance: D1_DAYS } });                         // D1 from project-bindings.md; ≤ 90 or it refuses
+  deadlines: { grievance: D1_DAYS } });                         // D1 from project-bindings.md; ≤ 90, or "TBD — owner" (provisional)
 
 export async function receive(req, res) {
   try {
     const ctx = auditContext.fromRequest(req, { publicRoute: true });          // signed out: the desk records it
-    const subjectId = req.session?.actorType === "user" ? req.session.actorId : null;
+    const subjectId = ctx.actorId === "anonymous" ? null : ctx.actorId;          // from the server session only
     const limit = await rateLimiter.consume("rights-request", subjectId ?? ctx.sourceAddress);   // numbers from 12
     if (limit.allowed === false) return res.status(429).json({ error: "too_many_requests", retryAfterSeconds: limit.retryAfterSeconds });
     const requestId = await requestRegister.open({ type: req.body.type, subjectId,
-      channel: subjectId ? "in-app" : "web-form", idempotencyKey: req.body.formToken }, ctx);
+      channel: subjectId ? "in-app" : "web-form", idempotencyKey: req.body.formToken }, ctx, { onVerified: routeVerified });
     const ack = await requestRegister.acknowledgement(requestId);              // reference, due date, contact (r.9)
     if (subjectId) await notifier.send(subjectId, "request-ack", ack);
     res.status(201).json(ack);
@@ -201,7 +201,8 @@ export async function receive(req, res) {
     res.status(status).json(body);
   }
 }
-// Then: verify(requestId, proof, ctx) at D4 -> route with the requestId (17, 18, 19, 03) -> they call
+// Then: verify(requestId, proof, ctx, { session, onVerified: routeVerified }) at D4 -> routeVerified sends the row to
+// 17, 18, 19 or 03 with the requestId (routing table: the utility README) -> they call
 // update(requestId, { status }, ctx) and close(requestId, outcome, { reasonCode, basis }, ctx) -> notifier.send(reply(requestId)).
 // Staff filing for a person (18 D7): channel "assisted", then verify(requestId, proof, staffCtx) checks at strength "assisted".
 // Nominee: open({ type: "nominee_action", subjectId, nomineeId, channel: "nominee" }, nomineeCtx) checks nominationStore.
@@ -229,7 +230,7 @@ Cases marked "unit" are implemented in `../utilities/requests/requests.test.mjs`
 | T02 | R01 | Submit one request through each D3 channel | Exactly one register row per submission | T, end to end, one case per channel |
 | T03 | R02 | Open with an unknown type; update to an unknown status and to `closed`; close with an unknown outcome; move `on_hold` back to `received`; change a closed row | 400, 400, 400, 400; 409; 409 each time | T, unit |
 | T04 | R03, R04 | Open the privacy page and the in-app help | The means, the identifier needed and the period are shown; the period equals the register's configured value and is ≤ 90 | T, rendered UI |
-| T05 | R04 | Start the register with no grievance period, with `TBD — owner`, and with 91 days; then with 90 and read the due date of a grievance | Refuses to start three times; then due = received + 90 days | T, unit |
+| T05 | R04 | Start the register with no grievance period and with 91 days; then with 90 and read the due date of a grievance; then with `TBD — owner` for D1 and for one other type | Refuses to start twice; then due = received + 90 days; then it starts with an alert, a grievance row due in 90 days marked provisional, and the type with its own `TBD` refused | T, unit |
 | T06 | R05 | With no session, file a grievance on the public form; verify by OTP | A reference number is returned; the row is recorded by the desk's service ID; the check is at OTP strength and binds the subject | T, unit and end to end |
 | T07 | R06 | Send a Consent Manager request without and with the manager's id | 400; then stored with `consentManagerId` | T, unit |
 | T08 | R07 | Send one more `rights-request` than the 12 limit for one person | Refused with the response 12 defines | T, end to end |
@@ -238,7 +239,7 @@ Cases marked "unit" are implemented in `../utilities/requests/requests.test.mjs`
 | T11 | R10 | Open a request and build its acknowledgement | The acknowledgement holds the reference number, due date and contact | T, unit |
 | T12 | R11 | Move `clockSource` to 50%, 80% (with the row on hold) and 100% of the period; run the job twice more | One alert each: handler, DPO, overdue; no repeats; no person in the alert | T, unit |
 | T13 | R12 | Open and verify an erasure; as the 17 job, set `in_progress` twice and close `partly_fulfilled` with reason and basis | One row; the job's events are on the same `requestId`; the retry is a no-op | T, unit |
-| T14 | R12 | Submit access, correction, erasure and withdrawal requests through the desk | They reach 19, 18, 17 and 03 with the `requestId`; the erasure job in `erasureQueue` carries it, and 17 closes that same row | T, end to end |
+| T14 | R12 | Submit access, correction, erasure and withdrawal requests through the desk | They reach 19, 18, 17 and 03 with the `requestId` once verified, and only once; the erasure job in `erasureQueue` carries it, and 17 closes that same row | T, unit (the hand-off) and end to end |
 | T15 | R13 | Open (with a complaint text and server fields in the body), verify and close; read the audit records; repeat with the audit store down | Three events with canonical fields, `resourceType` request and the purpose; body values ignored and absent; with the store down nothing is opened or changed (503) | T, unit |
 | T16 | R14 | Build the reply to a refused correction; build an acknowledgement with no contact configured; render a sample reply of each type | Contact present; error; every sample shows the current contact | T, unit and rendered |
 | T17 | R15 | Close an erasure inside the r.8(3) year as `refused` with no reason, no basis, a free-text basis; then with `retention_minimum` and `s.12(3); r.8(3)` | 400 three times; then the reply names the reason and basis | T, unit |
@@ -261,7 +262,8 @@ Cases marked "unit" are implemented in `../utilities/requests/requests.test.mjs`
 
 ## 11. Known limitations and decisions for counsel
 
-1. **D1 period:** the owner sets it; the kit only enforces the 90-day ceiling of r.14(3). The kit counts calendar
+1. **D1 period:** the owner sets it; the kit only enforces the 90-day ceiling of r.14(3), and runs at that ceiling,
+   marked provisional, while D1 is `TBD`. Whether to run provisionally in production is the team's choice. The kit counts calendar
    days from receipt; whether a shorter published period should count working days is for counsel.
 2. **On hold:** the kit never pauses the due date. If counsel finds a lawful pause (for example while waiting for the
    person's identity proof), record it as a decision and change the escalation job, not the due date.

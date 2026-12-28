@@ -8,6 +8,7 @@
 //   markShown(session, shown)    -> { shownNoticeVersion, shownNoticeHash, shownNoticeLanguage } and a notice.shown event
 //   publish(actor, contents, ctx)-> a new immutable version and a notice.published event (editor role only)
 //   sendNotice(ctx, subjectId, reason) -> notifier.send and a notice.sent event
+//   importVersion(actor, legacy, ctx) -> stores a notice published before the kit, so its version id is never reused
 //   changesSince(version, language), proofFor(consentRecord), checkCoverage(), versions()
 
 import { createHash } from "node:crypto";
@@ -29,11 +30,19 @@ export const SEND_REASONS = Object.freeze(["pre-commencement", "older-version", 
 export const CONTACT_FIELDS = Object.freeze(["role", "name", "email", "phone", "address", "isDpo"]);
 /** The only keys read from an editor's content per language. */
 export const CONTENT_FIELDS = Object.freeze(["title", "summary", "purposes", "dataClasses", "retention", "recipients", "routes", "changeSummary"]);
+/**
+ * D2: the retention sentence frames an editor writes per language. The period itself comes from `retentionSchedule`
+ * (17), keyed by data class, so the notice and the erasure pipeline read one source. `days` must contain `{days}`
+ * (and may contain `{basis}`); `none` is for `retainDays: null`; `provisional` must contain `{decidedBy}`.
+ */
+export const RETENTION_TEXT_KEYS = Object.freeze(["days", "none", "provisional"]);
 export const PUBLISH_PERMISSION = "notice:publish";
 
 const TAG = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/;
 const isPlain = (o) => o !== null && typeof o === "object" && !Array.isArray(o);
 const isTbd = (v) => typeof v === "string" && v.startsWith("TBD");
+/** Who decides a `TBD — owner` value: the text after the dash, or "the owner". */
+const decidedByOf = (v) => (typeof v === "string" && /^TBD — \S/.test(v) ? v.slice(6).trim() : "the owner");
 const own = (o, k) => isPlain(o) && Object.hasOwn(o, k);
 
 /** `en`, `hi`, `en-IN` ...; lower case. Returns null for anything else. */
@@ -94,15 +103,16 @@ export function hashDocument(document) {
  */
 export function factKeys(doc, { named = false } = {}) {
   const keys = [];
-  for (const p of doc.purposes) {
+  for (const p of doc.purposes ?? []) {                                       // a legacy (imported) notice has none
     keys.push(`purpose:${p.id}:${p.ground}`);
     for (const d of p.data) {
       keys.push(`data:${p.id}:${d.classId}`);
-      for (const r of d.retention) keys.push(`retention:${p.id}:${d.classId}:${r.retentionClass}`);
+      const r = d.retention;
+      if (r) keys.push(`retention:${p.id}:${d.classId}:${r.provisional ? "tbd" : (r.retainDays ?? "none")}`);
     }
     for (const r of p.recipients) keys.push(`recipient:${p.id}:${r.id}:${r.role}:${r.country}${named ? `:${r.label}` : ""}`);
   }
-  for (const k of ROUTES) keys.push(`route:${k}:${doc.routes[k].href}`);
+  for (const k of ROUTES) if (doc.routes?.[k]) keys.push(`route:${k}:${doc.routes[k].href}`);
   return keys.sort();
 }
 
@@ -166,9 +176,9 @@ const uniq = (xs) => [...new Set(xs)];
  *        retention (D2), shortLayer (D1), materialChange (D5), channels (D7), templateId
  */
 export function createNoticeRegistry(deps, options) {
-  const { adapter, purposeRegister, recipientRegister, dataInventory, contactSource, authorizationGuard, auditRecorder,
+  const { adapter, purposeRegister, recipientRegister, retentionSchedule, contactSource, authorizationGuard, auditRecorder,
     alertSink, clockSource, notifier } = deps ?? {};
-  for (const [n, v] of Object.entries({ adapter, purposeRegister, recipientRegister, dataInventory, contactSource, authorizationGuard, auditRecorder, alertSink, clockSource }))
+  for (const [n, v] of Object.entries({ adapter, purposeRegister, recipientRegister, contactSource, authorizationGuard, auditRecorder, alertSink, clockSource }))
     if (!v) throw new Error(`noticeRegistry needs ${n}`);
   const { noticePurposeId, links, languages = [ENGLISH], fallbackLanguage = ENGLISH, recipients = "categories",
     retention = "include", shortLayer = true, materialChange = "facts", channels, templateId = "privacy-notice" } = options ?? {};
@@ -181,20 +191,33 @@ export function createNoticeRegistry(deps, options) {
   if (!fallback || langs.includes(null) || !langs.includes(fallback)) throw new Error("languages must be valid tags and include fallbackLanguage (D4)");
   if (!D3.includes(recipients)) throw new Error("recipients must be categories or named (D3)");
   if (!["include", "omit"].includes(retention)) throw new Error("retention must be include or omit (D2)");
+  if (retention === "include" && typeof retentionSchedule?.get !== "function")
+    throw new Error("noticeRegistry needs retentionSchedule (17's createRetentionSchedule) for D2 include: the periods come from it");
   if (!D5.includes(materialChange)) throw new Error("materialChange must be facts or any (D5)");
   const named = recipients === "named";
   const trace = (ctx) => Object.fromEntries(["requestId", "sourceAddress"].filter((f) => ctx?.[f] != null).map((f) => [f, ctx[f]]));
 
-  /** Facts from the registers now (R02, R09). Unknown (TBD) data classes or retention classes cannot be published. */
-  async function registerFacts(problems) {
+  /**
+   * Facts from the registers now (R02, R09). A TBD data class cannot be published. Retention comes from
+   * `retentionSchedule.get(classId)` (17): a class with no row cannot be published; a TBD period only with
+   * `allowProvisional`, and then the notice says who is deciding it.
+   */
+  async function registerFacts(problems, { allowProvisional = false } = {}) {
     const purposes = [];
     for (const p of await purposeRegister.list()) {
       const data = [];
       for (const classId of p.dataClasses) {
         if (isTbd(classId)) { problems.push(`purpose ${p.id}: a data class is TBD`); continue; }
-        const rcs = retention === "omit" ? [] : uniq((await dataInventory.byClass(classId)).map((r) => r.retentionClass));
-        if (rcs.some(isTbd)) problems.push(`data class ${classId}: retention class is TBD`);
-        data.push({ classId, retention: rcs.filter((rc) => !isTbd(rc)).map((retentionClass) => ({ retentionClass })) });
+        let r = null;
+        if (retention === "include") {
+          const entry = await retentionSchedule.get(classId);
+          if (!entry) problems.push(`data class ${classId}: no retentionSchedule row (see 17)`);
+          else if (Number.isInteger(entry.retainDays) || entry.retainDays === null)
+            r = { retainDays: entry.retainDays, basis: typeof entry.basis === "string" && entry.basis ? entry.basis : null };
+          else if (allowProvisional) r = { retainDays: null, basis: null, provisional: true, decidedBy: decidedByOf(entry.retainDays) };
+          else problems.push(`data class ${classId}: retention period is TBD (${String(entry.retainDays)}); publish with allowProvisional to say it is being decided`);
+        }
+        data.push({ classId, retention: r });
       }
       const recs = (await recipientRegister.list({ purposeIds: p.id }))
         .map((r) => ({ id: r.id, role: r.role, country: r.country, ...(named ? { label: r.name } : {}) }));
@@ -218,14 +241,28 @@ export function createNoticeRegistry(deps, options) {
     const c = raw;
     const map = (key) => (isPlain(c[key]) ? c[key] : {});
     const out = { title: text(c.title, "title"), summary: shortLayer ? text(c.summary, "summary") : null, purposes: [] };
+    const frames = map("retention");
+    const frame = (key, needs) => {
+      const v = own(frames, key) ? frames[key] : null;
+      if (typeof v === "string" && v.trim() && needs.every((n) => v.includes(n))) return v;
+      problems.push(at(`retention.${key} is missing${needs.length ? ` or lacks ${needs.join(", ")}` : ""}`));
+      return "";
+    };
+    const framesNeeded = {};
+    /** The retention line for one class: the editor's frame for the language, the period from retentionSchedule (D2). */
+    const retentionText = (r) => {
+      const key = r.provisional ? "provisional" : r.retainDays === null ? "none" : "days";
+      framesNeeded[key] ??= frame(key, key === "days" ? ["{days}"] : key === "provisional" ? ["{decidedBy}"] : []);
+      return framesNeeded[key].replaceAll("{days}", String(r.retainDays ?? "")).replaceAll("{basis}", r.basis ?? "")
+        .replaceAll("{decidedBy}", r.decidedBy ?? "");
+    };
     for (const f of facts.purposes) {
       const pt = own(map("purposes"), f.id) ? map("purposes")[f.id] : {};
       out.purposes.push({
         id: f.id, ground: f.ground, purpose: text(pt?.purpose, `purposes.${f.id}.purpose`), uses: text(pt?.uses, `purposes.${f.id}.uses`),
         data: f.data.map((d) => ({
           classId: d.classId, label: text(own(map("dataClasses"), d.classId) ? map("dataClasses")[d.classId] : null, `dataClasses.${d.classId}`),
-          retention: d.retention.map((r) => ({ retentionClass: r.retentionClass,
-            text: text(own(map("retention"), r.retentionClass) ? map("retention")[r.retentionClass] : null, `retention.${r.retentionClass}`) })),
+          retention: d.retention ? { ...d.retention, text: retentionText(d.retention) } : null,
         })),
         recipients: f.recipients.map((r) => ({ id: r.id, role: r.role, country: r.country,
           label: named ? r.label : text(own(map("recipients"), r.id) ? map("recipients")[r.id] : null, `recipients.${r.id}`) })),
@@ -244,7 +281,8 @@ export function createNoticeRegistry(deps, options) {
       await alertSink.raise("notice-tampered", { version: stored.version, language: lang, at: clockSource.now().toISOString() });
       throw new NoticeError(500, "notice_integrity", "the stored privacy notice failed its integrity check");
     }
-    return { version: stored.version, hash: v.hash, language: lang, publishedAt: stored.publishedAt, document: v.document };
+    return { version: stored.version, hash: v.hash, language: lang, publishedAt: stored.publishedAt, document: v.document,
+      languages: Object.keys(stored.variants), provisional: stored.provisional === true, ...(stored.legacy ? { legacy: true } : {}) };
   }
 
   /** The variant for a requested language: exact tag, then its primary subtag, then the fallback (D4, R13). */
@@ -253,7 +291,8 @@ export function createNoticeRegistry(deps, options) {
     if (tag && stored.variants[tag]) return { lang: tag };
     const primary = tag?.split("-")[0];
     if (primary && stored.variants[primary]) return { lang: primary };
-    return { lang: fallback, fallbackFrom: tag ?? undefined };
+    const lang = stored.variants[fallback] ? fallback : Object.keys(stored.variants)[0];     // an imported notice may lack it
+    return { lang, fallbackFrom: tag ?? undefined };
   }
 
   /** A fallback for English or an Eighth Schedule language: a translation is owed within the D4 period (R13). */
@@ -306,9 +345,11 @@ export function createNoticeRegistry(deps, options) {
 
   /**
    * Publish a new immutable version (R18, R20). `contents` is `{ [language]: content }`, one per D4 language.
-   * The notice.published event is written in the same transaction: no record, no version.
+   * The notice.published event is written in the same transaction: no record, no version. A TBD retention period is
+   * refused unless `allowProvisional: true`: then each such class says who is deciding the period, and the version is
+   * stored and returned with `provisional: true` (D2).
    */
-  async function publish(actor, contents, ctx = {}) {
+  async function publish(actor, contents, ctx = {}, { allowProvisional = false } = {}) {
     const t = trace(ctx);
     const decision = await authorizationGuard.require(actor, PUBLISH_PERMISSION, undefined, t);      // 403, audited by the guard
     const actorId = decision?.actorId ?? (typeof actor === "string" ? actor : actor?.id);
@@ -317,40 +358,83 @@ export function createNoticeRegistry(deps, options) {
     const problems = [];
     const variantLangs = uniq([...langs, ...Object.keys(contents).map(normaliseLanguage)]);
     if (variantLangs.includes(null)) problems.push("a content key is not a language tag");
-    const facts = await registerFacts(problems);
+    const facts = await registerFacts(problems, { allowProvisional: allowProvisional === true });
     const contact = await readContact(problems);
     const byLang = Object.fromEntries(Object.entries(contents).map(([k, v]) => [normaliseLanguage(k), v]));
     const read = Object.fromEntries(variantLangs.filter(Boolean).map((l) => [l, readContent(l, byLang[l], facts, problems)]));
     if (problems.length) throw new NoticeError(400, "notice_incomplete", "the notice is missing required items", uniq(problems));
 
+    const provisional = facts.purposes.some((p) => p.data.some((d) => d.retention?.provisional));
     return adapter.transaction(async (tx) => {
       const prev = await adapter.latest(tx);
       const seq = (prev?.seq ?? 0) + 1;
-      const version = String(seq);
+      const version = String(seq);                                    // importVersion keeps seq above any numeric legacy id
       const publishedAt = clockSource.now().toISOString();
       const variants = {};
       for (const [l, r] of Object.entries(read)) {
         const document = { version, language: l, publishedAt, fullNoticeHref: links.notice, ...r, contact };
         variants[l] = { document, hash: hashDocument(document) };
       }
-      const prevDoc = prev ? (await verified(prev, fallback)).document : null;
-      const material = !prevDoc || materialChange === "any" ||
+      const prevDoc = prev ? (await verified(prev, prev.variants[fallback] ? fallback : Object.keys(prev.variants)[0])).document : null;
+      const material = !prevDoc || materialChange === "any" || prev.legacy === true ||
         canonicalJson(factKeys(prevDoc, { named })) !== canonicalJson(factKeys(variants[fallback].document, { named }));   // D5
       const missingSummary = Object.keys(variants).filter((l) => prevDoc && material && !variants[l].document.changeSummary);
       if (missingSummary.length)                                                                       // R17
         throw new NoticeError(400, "change_summary_missing", "a material change needs a 'what changed' summary in every language",
           missingSummary.map((l) => `${l}: changeSummary is missing`));
-      await adapter.insert(tx, { version, seq, publishedAt, material, publishedBy: actorId, variants });
+      await adapter.insert(tx, { version, seq, publishedAt, material, publishedBy: actorId, variants, ...(provisional ? { provisional: true } : {}) });
       await auditRecorder.write(tx, {
         eventType: "notice.published", outcome: "success", actorId, actorType, resourceType: "notice", resourceId: version,
         purposeId: noticePurposeId, ...t,
       });
-      return { version, publishedAt, material, hashes: Object.fromEntries(Object.entries(variants).map(([l, v]) => [l, v.hash])) };
+      return { version, publishedAt, material, provisional,
+        hashes: Object.fromEntries(Object.entries(variants).map(([l, v]) => [l, v.hash])) };
     });
   }
 
   /**
-   * Send the current notice to one person through notifier, which uses their preferredLanguage (R15, R16, R17, R24).
+   * Store a notice published before the kit (01-a), so consent records that cite it keep their proof and the kit's
+   * own versions continue after it instead of reusing its id. Only before the kit has published anything. `documents`
+   * maps each language to `{ text, hash? }`: the old notice's full text as it was shown, and the hash the old consent
+   * records cite (kept as `legacyHash`, so proofFor accepts it). The kit pins its own hash over the stored document.
+   */
+  async function importVersion(actor, legacy, ctx = {}) {
+    const t = trace(ctx);
+    const decision = await authorizationGuard.require(actor, PUBLISH_PERMISSION, undefined, t);
+    const actorId = decision?.actorId ?? (typeof actor === "string" ? actor : actor?.id);
+    const actorType = decision?.actorType ?? (typeof actor === "object" ? actor?.type : undefined) ?? "staff";
+    const version = legacy?.version;
+    const at = new Date(String(legacy?.publishedAt ?? ""));
+    if (typeof version !== "string" || !/^[A-Za-z0-9._-]{1,32}$/.test(version)) throw new NoticeError(400, "bad_version", "version must be the old notice's id: letters, digits, . _ -");
+    if (Number.isNaN(at.getTime())) throw new NoticeError(400, "bad_published_at", "publishedAt must be the date the old notice was published");
+    const docs = isPlain(legacy?.documents) ? Object.entries(legacy.documents) : [];
+    if (!docs.length || docs.some(([l, d]) => !normaliseLanguage(l) || typeof d?.text !== "string" || !d.text.trim() || (d.hash !== undefined && typeof d.hash !== "string")))
+      throw new NoticeError(400, "bad_content", "documents maps each language to { text, hash? }: the full text that was shown");
+    return adapter.transaction(async (tx) => {
+      const all = await adapter.list();
+      if (all.some((s) => !s.legacy)) throw new NoticeError(409, "kit_versions_exist", "import older notices before the first publish");
+      if (all.some((s) => s.version === version)) throw new NoticeError(409, "version_exists", `version ${version} is already stored`);
+      const prev = await adapter.latest(tx);
+      if (prev && Date.parse(prev.publishedAt) > at.getTime()) throw new NoticeError(400, "bad_published_at", "import older notices oldest first");
+      const publishedAt = at.toISOString();
+      const variants = {};
+      for (const [l, d] of docs) {
+        const language = normaliseLanguage(l);
+        const document = { version, language, publishedAt, legacy: true, text: d.text };
+        variants[language] = { document, hash: hashDocument(document), ...(d.hash ? { legacyHash: d.hash } : {}) };
+      }
+      // The kit numbers its own versions String(seq): keep seq at or above a numeric legacy id, so "3" is never reused.
+      const seq = Math.max((prev?.seq ?? 0) + 1, /^[1-9][0-9]{0,8}$/.test(version) ? Number(version) : 0);
+      await adapter.insert(tx, { version, seq, publishedAt, material: true, legacy: true, publishedBy: actorId, variants });
+      await auditRecorder.write(tx, { eventType: "notice.published", outcome: "success", actorId, actorType, resourceType: "notice",
+        resourceId: version, purposeId: noticePurposeId, ...t });
+      return { version, seq, publishedAt, languages: Object.keys(variants) };
+    });
+  }
+
+  /**
+   * Send the current notice to one person through notifier (R15, R16, R17, R24). The registry has no subjectProfile:
+   * the host's notifier looks up the person's preferredLanguage itself and sends that variant (`get(version, language)`).
    * `ctx` is the actor part from auditContext (a job: `auditContext.forJob(...)`). Records notice.sent either way.
    */
   async function sendNotice(ctx, subjectId, reason) {
@@ -375,7 +459,7 @@ export function createNoticeRegistry(deps, options) {
     const all = await load(() => adapter.list());
     const from = version == null ? 0 : (all.find((s) => s.version === String(version))?.seq ?? 0);
     const out = [];
-    for (const s of all.filter((x) => x.seq > from && x.material)) {
+    for (const s of all.filter((x) => x.seq > from && x.material && !x.legacy)) {
       const v = await verified(s, resolve(s, language).lang);
       out.push({ version: v.version, publishedAt: v.publishedAt, language: v.language, changeSummary: v.document.changeSummary });
     }
@@ -385,7 +469,8 @@ export function createNoticeRegistry(deps, options) {
   /** The exact notice a consent record cites (s.6(10)): its hash must equal the record's noticeHash. */
   async function proofFor(record) {
     const v = await get(record?.noticeVersion, record?.language);
-    if (v.language !== normaliseLanguage(record.language) || v.hash !== record.noticeHash) {
+    const legacyHash = v.legacy ? (await adapter.get(v.version))?.variants?.[v.language]?.legacyHash : undefined;
+    if (v.language !== normaliseLanguage(record.language) || (v.hash !== record.noticeHash && legacyHash !== record.noticeHash)) {
       await alertSink.raise("notice-tampered", { version: v.version, language: v.language, reason: "consent_hash_mismatch", at: clockSource.now().toISOString() });
       throw new NoticeError(500, "notice_integrity", "the notice text does not match the hash the consent record holds");
     }
@@ -398,10 +483,12 @@ export function createNoticeRegistry(deps, options) {
    */
   async function checkCoverage() {
     const problems = [];
-    const facts = await registerFacts(problems);
-    const contact = await readContact(problems);
     let doc = null;
-    try { doc = (await current(fallback)).document; } catch (e) { problems.push(`no notice: ${e.code ?? "error"}`); }
+    let docProvisional = false;
+    try { const c = await current(fallback); doc = c.document; docProvisional = c.provisional; } catch (e) { problems.push(`no notice: ${e.code ?? "error"}`); }
+    // A provisional notice is compared with the registers as published: a period still TBD is not a new gap.
+    const facts = await registerFacts(problems, { allowProvisional: docProvisional });
+    const contact = await readContact(problems);
     if (doc) {
       const want = new Set(factKeys(facts, { named }));
       const have = new Set(factKeys(doc, { named }));
@@ -409,13 +496,13 @@ export function createNoticeRegistry(deps, options) {
       for (const k of have) if (!want.has(k)) problems.push(`stale ${k}`);
       if (canonicalJson(doc.contact) !== canonicalJson(contact)) problems.push("stale contact: contactSource has changed");
     }
-    return { ok: problems.length === 0, version: doc?.version ?? null, problems };
+    return { ok: problems.length === 0, version: doc?.version ?? null, problems, provisional: docProvisional };
   }
 
   async function versions() {
     return (await load(() => adapter.list())).map((s) => ({ version: s.version, publishedAt: s.publishedAt, material: s.material,
-      languages: Object.keys(s.variants) }));
+      languages: Object.keys(s.variants), provisional: s.provisional === true, legacy: s.legacy === true }));
   }
 
-  return { current, get, markShown, publish, sendNotice, changesSince, proofFor, checkCoverage, versions };
+  return { current, get, markShown, publish, importVersion, sendNotice, changesSince, proofFor, checkCoverage, versions };
 }

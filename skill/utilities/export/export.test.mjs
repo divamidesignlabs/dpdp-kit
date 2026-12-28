@@ -12,8 +12,8 @@ import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "
 import { loadRegisters } from "../registers/registers.mjs";
 import { createMemoryAdapter as createRequestAdapter, createRequestRegister } from "../requests/requests.mjs";
 import {
-  ExportError, buildAccessSummary, createAccessExport, createMemoryFileStore, createMemoryLinkStore, neutraliseCell, toCsv,
-  toHttp, toSheets,
+  ExportError, WITHHELD, buildAccessSummary, createAccessExport, createMemoryFileStore, createMemoryLinkStore, exportableFields,
+  isSealedValue, multiTableReader, neutraliseCell, toCsv, toHttp, toSheets,
 } from "./export.mjs";
 
 const SECURITY = "security-monitoring";
@@ -388,4 +388,73 @@ test("T13 through the real requestRegister (31): self-service and desk-routed ex
     [["request.open", "u1", "req-7"], ["request.update", "u1", "req-8"], ["request.update", "s2", "req-9"], ["request.close", "s2", "req-9"]]);
   assert.deepEqual(s.records("data.export").map((r) => [r.rightsRequestId, r.requestId]), [[row.requestId, "req-1"], [id, "req-9"]]);
   assert.deepEqual(s.alerts, []);
+});
+
+test("T02 through the real requestRegister (31): staff downloading their own data is self-service, verified by the step-up", async () => {
+  const s = setup({ realRegister: true });
+  const res = await s.exporter.exportMine(me({ actorId: "s1", actorType: "staff" }));
+  assert.equal(res.status, 200);
+  const row = await s.requestRegister.get(s.records("data.export")[0].rightsRequestId);
+  assert.deepEqual([row.subjectId, row.channel, row.status, row.outcome, row.verificationMethod], ["s1", "self-service", "closed", "fulfilled", "step-up"]);
+  assert.deepEqual(s.alerts, []);
+});
+
+test("T03 the step-up proof the route collected reaches identityVerifier, for self-service and desk routes; it is never stored", async () => {
+  const s = setup();
+  s.deps.identityVerifier.verify = async (input) => { s.verifierCalls.push(input); return { verified: input.proof === "pw-ok", subjectId: input.subjectId }; };
+  const exporter = createAccessExport(s.deps, { purposeId: RIGHTS });
+  await rejectsWith(exporter.exportMine(me({ recentStepUp: false })), 401, "step_up_required");
+  assert.equal((await exporter.exportMine(me({ recentStepUp: false }), { proof: "pw-ok" })).status, 200);
+  assert.equal((await exporter.exportFor(me({ actorId: "s2", actorType: "staff" }), "u1", "rq-desk-1", { proof: "pw-ok" })).status, 200);
+  assert.deepEqual(s.verifierCalls.map((c) => [c.subjectId, c.strength, c.proof]), [["u1", "step-up", undefined], ["u1", "step-up", "pw-ok"], ["s2", "step-up", "pw-ok"]]);
+  assert.ok(!JSON.stringify(s.records()).includes("pw-ok"));
+});
+
+test("T14 a refusal from 31 (closed row, unknown channel) is passed through as it is; only a register failure is 503", async () => {
+  const s = setup({ realRegister: true });
+  const id = await s.requestRegister.open({ type: "access", subjectId: "u1", channel: "in-app" }, { actorId: "u1", actorType: "user" });
+  await s.requestRegister.close(id, "refused", { reasonCode: "ground_not_covered", basis: "s.11(1)" }, { actorId: "s2", actorType: "staff" });
+  const closed = await s.exporter.exportFor(me({ actorId: "s2", actorType: "staff" }), "u1", id).catch((e) => e);
+  assert.ok(closed.status >= 400 && closed.status < 500 && closed.code !== "register_unavailable", closed.code);
+  const odd = createAccessExport(s.deps, { purposeId: RIGHTS, channel: "carrier-pigeon" });
+  await rejectsWith(odd.exportMine(me()), 400, "unknown_channel");
+  assert.equal(toHttp(await odd.exportMine(me()).catch((e) => e)).body.error, "unknown_channel");
+  assert.deepEqual(s.alerts.filter((a) => a.name === "request-register-gap"), []);           // never the D6 path
+});
+
+test("T06 a value in the kit's sealed v1: format (18's history) is withheld and listed, never exported or decrypted", async () => {
+  const sealed = "v1:Q0lQSEVSVEVYVF9GUk9NXzE4X3NlYWxfZnVuY3Rpb24";
+  assert.ok(isSealedValue(sealed));
+  const s = setup({ readers: { "notes-db": async () => [{ data: { noteText: sealed } }] } });
+  const doc = json(await s.exporter.exportMine(me()));
+  assert.deepEqual(doc.personalData.find((p) => p.store === "notes-db").records[0].values, { noteText: { ...WITHHELD } });
+  assert.deepEqual(doc.manifest.withheld, ["notes-db.noteText"]);
+  assert.ok(!JSON.stringify(doc).includes(sealed));
+});
+
+test("T06 secret names are matched on whole words of the column, also inside JSON values; ordinary fields pass", async () => {
+  assert.deepEqual(exportableFields(["sessions.created_at", "sessions.language", "passport_number", "hashtag", "sessions.token", "session_id",
+    "users.password_hash", "apiKey", "refreshToken", "otp_code", "users.mfa_secret", "authCookie"]),
+  ["sessions.created_at", "sessions.language", "passport_number", "hashtag"]);
+  const blob = { name: "Asha", password_hash: "$2b$12$x", nested: [{ apiKey: "k-1", city: "Pune" }] };
+  const s = setup({ readers: { "notes-db": async () => [{ data: { noteText: blob } }, { data: { noteText: JSON.stringify(blob) } }, { data: { noteText: "{ not json" } }] } });
+  const notes = json(await s.exporter.exportMine(me())).personalData.find((p) => p.store === "notes-db").records.map((r) => r.values.noteText);
+  const clean = JSON.stringify({ name: "Asha", nested: [{ city: "Pune" }] });
+  assert.deepEqual(notes, [clean, clean, "{ not json"]);
+});
+
+test("T05 multiTableReader reads a many-table store by table.column, skips tables not keyed by person, and refuses an unmapped table", async () => {
+  const calls = [];
+  const read = multiTableReader({
+    tables: { users: "id", orders: "user_id", notice_versions: null },
+    select: async (table, columns, subjectColumn, subjectId) => { calls.push([table, columns, subjectColumn, subjectId]);
+      return table === "users" ? [{ name: "Asha", email: "a@x.in", extra: "not asked" }] : [{ total: 499 }, { total: 120 }]; },
+    status: (table) => (table === "orders" ? "retained" : "active"),
+  });
+  assert.deepEqual(await read("u1", ["users.name", "users.email", "orders.total", "notice_versions.text"]), [
+    { status: "active", data: { "users.name": "Asha", "users.email": "a@x.in" } },
+    { status: "retained", data: { "orders.total": 499 } }, { status: "retained", data: { "orders.total": 120 } }]);
+  assert.deepEqual(calls, [["users", ["name", "email"], "id", "u1"], ["orders", ["total"], "user_id", "u1"]]);
+  await assert.rejects(read("u1", ["payments.amount"]), (e) => e.code === "table_unmapped");
+  assert.throws(() => multiTableReader({ tables: { "users; drop": "id" }, select: async () => [] }), /plain table/);
 });

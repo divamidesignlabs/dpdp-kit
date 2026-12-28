@@ -15,7 +15,7 @@
 | Not applicable when | All processing rests on an s.7 ground, recorded per purpose in `purposeRegister` (see 04), and the team chose not to build it |
 | Owner (control) | DPO or the authorised privacy contact |
 | Owner (implementation) | Engineering lead of the product |
-| Bindings | `noticeRegistry`, `purposeRegister`, `dataInventory`, `recipientRegister`, `retentionSchedule`, `subjectProfile`, `contactSource`, `notifier`, `authorizationGuard`, `auditRecorder`, `auditContext`, `alertSink`, `clockSource` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`) |
+| Bindings | `noticeRegistry`, `purposeRegister`, `recipientRegister`, `retentionSchedule`, `subjectProfile`, `contactSource`, `notifier`, `authorizationGuard`, `auditRecorder`, `auditContext`, `alertSink`, `clockSource` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`) |
 | Reference utility | `../utilities/notice/` (`notice.mjs`, types in `notice.d.mts`, tests in `notice.test.mjs` named by T-ID) |
 | Related controls | 02 Capture Consent, 03 Consent Withdrawal, 04 Purpose Restriction, 10 SQLi/XSS Protection, 17 Delete Pipeline, 20 DPO Details, 27 Data Flows, 31 Rights and Grievance Desk |
 
@@ -59,7 +59,7 @@ and the date.
 | ID | Question | Options | Default and reason | Decided by |
 |---|---|---|---|---|
 | D1 | Shape | One full notice / short layer at collection plus the full notice | Short layer plus full notice: it reads better. The full notice is the r.3 notice and must stand alone; the layer only links to it | Product owner and DPO |
-| D2 | Retention in the notice | Period per data class / the event that decides it / omit | The event and the period, per `retentionClass` of each data class in `dataInventory` (a `retentionSchedule` class): people expect it; r.3 does not require it. Periods: `TBD — owner` (see 17) | DPO |
+| D2 | Retention in the notice | Period per data class / the event that decides it / omit | The period of each data class, read from 17's class-keyed `retentionSchedule` (the schedule erasure runs by, one source) into the editor's wording frame: people expect it; r.3 does not require it. Periods: `TBD — owner` (see 17). A TBD period refuses the publish unless the editor publishes it as provisional, which says "being decided by <owner>" and flags the version | DPO |
 | D3 | Recipients in the notice | Categories / named processors / link to a live list | Categories, with names in the access view (see 19): r.3 does not require names and s.11(1)(b) gives them on request | DPO |
 | D4 | Languages | The option of English or any Eighth Schedule language is law (L3). Decide only which are pre-translated and how fast any other is produced on request | English plus the languages the audience uses pre-translated; others on request within `TBD — owner` | Product owner and DPO |
 | D5 | What counts as a material change | Any edit / change of data, purpose, recipient or rights route | The second: wording fixes should not re-prompt. New consent-based purposes still need new consent (see 02) | DPO |
@@ -84,7 +84,7 @@ E examine, I interview (NIST SP 800-53A).
 | R06 | The notice gives a direct link, and any other means, to exercise rights and to raise a grievance (see 31) | MUST | L6, P1 | T03 |
 | R07 | The notice says how to complain to the Data Protection Board | MUST | L1, L6 | T04 |
 | R08 | The notice shows the DPO or authorised contact read from `contactSource` (see 20) | MUST | L8 | T05 |
-| R09 | Recipient lists are generated from `recipientRegister`, and retention text is keyed by each data class's `retentionClass`; neither is typed per purpose by hand | MUST | P1 | T06 |
+| R09 | Recipient lists are generated from `recipientRegister`, and retention periods are read per data class from `retentionSchedule` (17); neither is typed per purpose by hand, and a changed period fails the release check until republished | MUST | P1 | T06 |
 | R10 | The notice names no right, route, recipient or retention rule the system does not implement | MUST | P1 | T07 |
 
 ### 5.2 Timing, language, reach
@@ -148,8 +148,9 @@ sequenceDiagram
 1. **Inspect** the project. Report every collection point, every consent request, where notice text lives, how it
    is versioned, which languages exist, and which withdraw, rights and complaint routes really work. Resolve the
    bindings and ask D1–D8.
-2. **Registers:** `purposeRegister` (see 04) is the source of purposes and data classes; `dataInventory` gives each
-   class's `retentionClass`; `recipientRegister` the recipients (see 27).
+2. **Registers:** `purposeRegister` (see 04) is the source of purposes and data classes; `retentionSchedule` (17)
+   each class's period; `recipientRegister` the recipients (see 27). A notice published before the kit is imported
+   first (`importVersion`), so consent records citing it keep their proof.
 3. **Language:** store the chosen language in `subjectProfile.preferredLanguage`; serve pre-translated languages and
    track requests for others (D4).
 4. **Registry:** bind `noticeRegistry` to the reference utility with an append-only store; editor text per language
@@ -172,7 +173,7 @@ JavaScript or TypeScript projects can use `../utilities/notice/` directly; other
 import { createNoticeRegistry, toHttp } from "../../../dpdp-kit/skill/utilities/notice/notice.mjs";
 
 export const noticeRegistry = createNoticeRegistry(
-  { adapter, purposeRegister, recipientRegister, dataInventory, contactSource, authorizationGuard, auditRecorder,
+  { adapter, purposeRegister, recipientRegister, retentionSchedule, contactSource, authorizationGuard, auditRecorder,
     alertSink, clockSource, notifier },
   { noticePurposeId: "privacy-compliance", languages: ["en", "hi"], channels: ["email", "inapp"],
     links: { notice: "/privacy", withdraw: "/privacy/consents", rights: "/privacy/requests",
@@ -216,7 +217,7 @@ Cases marked "unit" are implemented in `../utilities/notice/notice.test.mjs`.
 | T03 | R05, R06 | Read the withdraw, rights and grievance links of every variant; open each | Present in every variant; each opens a working screen (not a 404, not a mailbox only) | T unit, end to end |
 | T04 | R07 | Publish with the Board route missing in one D4 language | Refused; when published, the Board text is in every variant | T, unit |
 | T05 | R08 | Compare the contact shown with `contactSource`; change it there and run the release check | Equal, only the contact fields; the check fails until republished | T, unit |
-| T06 | R09 | Compare recipients and retention in the notice with `recipientRegister` and each class's `retentionClass`; compare retention wording with `retentionSchedule` | Match exactly | T unit, E |
+| T06 | R09 | Compare recipients and retention in the notice with `recipientRegister` and `retentionSchedule`; change a period; publish with a TBD period, with and without `allowProvisional` | Match exactly; the changed period fails the release check; TBD refused, or published flagged provisional with "being decided by" the owner | T unit, E |
 | T07 | R10 | Remove a recipient from the register and run the release check; grep the notice for each right and route it names | Reported stale; each named right and route has a working implementation | T unit, E |
 | T08 | R11 | Capture consent before the notice is shown; take the notice store down and load the notice, mark it shown and capture | 409; then 503 each time, no consent record, no audit record | T, unit |
 | T09 | R12 | Visit every collection point in the inventory; crawl the site | Each shows the short layer and the link; no page lacks the full-notice link | T, end to end |
@@ -225,7 +226,7 @@ Cases marked "unit" are implemented in `../utilities/notice/notice.test.mjs`.
 | T12 | R13 | Request an Eighth Schedule language that is not pre-translated | English served with `translationOwed`; the request is tracked to the D4 period | T unit, E |
 | T13 | R15, R16 | Send the notice to a pre-commencement consent and to a consent citing an older version; make the send fail | Sent by the D7 channels; `notice.sent` recorded; a failure recorded and retried | T, unit |
 | T14 | R17 | Publish a wording fix, then a change of data with and without "what changed" | Wording fix not material and not listed; the change is refused without a summary, then listed for existing users with it | T, unit |
-| T15 | R18 | Try to change a published version; edit a stored document; edit it and recompute its hash, then check a consent record citing it; run UPDATE and DELETE on the notice tables | Refused; load refused and alert; consent check refused and alert; database refuses | T unit, database |
+| T15 | R18 | Try to change a published version; edit a stored document; edit it and recompute its hash, then check a consent record citing it; run UPDATE and DELETE on the notice tables; import a pre-kit notice and check a consent record citing it | Refused; load refused and alert; consent check refused and alert; database refuses; the imported version proves the old record and its id is never reused | T unit, database |
 | T16 | R19 | Open the public page and the in-app notice | Same version id and publish date | T, end to end |
 | T17 | R20 | Publish as a non-editor; publish as an editor; publish with the audit store down | 403 with `authz.denied` outcome `denied`, nothing stored; `notice.published` with the version; refused, nothing stored | T, unit |
 | T18 | R21 | Publish text containing `<script>`; configure a `javascript:` link | Stored and rendered as text; start-up refused | T unit, rendered UI |
@@ -251,8 +252,9 @@ Cases marked "unit" are implemented in `../utilities/notice/notice.test.mjs`.
    notice displayed and recorded by the server. Counsel may accept a short layer with a link for consent requests;
    the kit does not, by default.
 2. **Board link:** the kit does not track the Board's complaint address; the team keeps it current.
-3. **Retention text** is written per `retentionClass` by the editor from `retentionSchedule` (17), which has no
-   standard text lookup yet; T06 checks the wording by examination.
+3. **Retention text:** the periods come from `retentionSchedule` (17); the editor writes only the frame around them
+   ("Kept for {days} days after we last use it"), checked by examination in T06. A provisional notice (a TBD period)
+   is honest about the gap but is still a gap: counsel decides whether to publish one.
 4. **Hash strength:** the notice hash is a plain SHA-256. An edit that recomputes it is caught only against 02's
    keyed consent chain (T15).
 5. **D4 period and D2 periods** are `TBD — owner`.

@@ -89,11 +89,19 @@ export function describeConsequences({ purposeRegister, recipientRegister }, pur
   });
 }
 
+const HEX = /^(?:[0-9a-fA-F]{2})+$/;
+
 /** Key strength in bytes: a Buffer's length, a hex string's decoded length, otherwise UTF-8 bytes. */
 export function keyBytes(key) {
   if (Buffer.isBuffer(key) || key instanceof Uint8Array) return key.length;
   if (typeof key !== "string") return 0;
-  return /^(?:[0-9a-fA-F]{2})+$/.test(key) ? key.length / 2 : Buffer.byteLength(key, "utf8");
+  return HEX.test(key) ? key.length / 2 : Buffer.byteLength(key, "utf8");
+}
+
+/** The key bytes `keyBytes` counted: a hex string decoded (as 26 stores an `encoding: "hex"` secret), else as given. */
+function keyMaterial(key) {
+  if (typeof key === "string") return Buffer.from(key, HEX.test(key) ? "hex" : "utf8");
+  return Buffer.from(key);
 }
 
 // ---- 4. Signed withdraw links (D5, R05) -----------------------------------------------------------------------
@@ -110,7 +118,7 @@ export function createWithdrawLinks({ secretStore, clockSource, keyName = LINK_K
     if (keyBytes(k) < 32) throw new Error(`secret ${keyName} is missing or under 32 bytes`);
     return k;
   }
-  const mac = (k, payload) => createHmac("sha256", k).update(payload).digest("base64url");
+  const mac = (k, payload) => createHmac("sha256", keyMaterial(k)).update(payload).digest("base64url");
   const bad = () => new WithdrawalError(403, "bad_link", "This link is not valid or has expired. Sign in to withdraw.");
   return {
     async sign({ subjectId, purposeId, channel }) {
@@ -177,18 +185,25 @@ export function createMemoryAdapter({ failInsert = false } = {}) {
 
 /**
  * @param {Object} deps  bindings from .dpdp-kit/project-bindings.md (see withdrawal.d.mts for each shape)
- * @param {{ confirmWithinHours: number, allowAssisted?: boolean, confirmationTemplate?: string, idFactory?: () => string }} options
- *        confirmWithinHours: the D1 period for a processor's stop confirmation. Required: s.6(6) sets no number.
+ * @param {{ confirmWithinHours?: number, allowAssisted?: boolean, confirmationTemplate?: string, idFactory?: () => string }} options
+ *        confirmWithinHours: the D1 period for a processor's stop confirmation. s.6(6) sets no number, so it is
+ *        required as soon as any consent purpose has a processor; with none, it may be left out (dueBy is null).
+ *        `erasureQueue` may be left out until 17 is built: erasure hand-overs then stay open with lastError
+ *        "erasure_not_wired" and alert, and `retryOpen` hands them over once it is wired (README "Before 17").
  */
 export function createWithdrawal(deps, options) {
   const { consentStore, auditRecorder, authorizationGuard, clockSource, recipientRegister, processorNotifier,
     erasureQueue, purposeRegister, alertSink, adapter, requestRegister, notifier } = deps ?? {};
   const missing = Object.entries({ consentStore, auditRecorder, authorizationGuard, clockSource, recipientRegister,
-    processorNotifier, erasureQueue, purposeRegister, alertSink, adapter }).filter(([, v]) => !v).map(([k]) => k);
+    processorNotifier, purposeRegister, alertSink, adapter }).filter(([, v]) => !v).map(([k]) => k);
   if (missing.length) throw new Error(`createWithdrawal needs ${missing.join(", ")}`);
   const { confirmWithinHours, allowAssisted = true, confirmationTemplate = CONFIRMATION_TEMPLATE, idFactory = randomUUID } = options ?? {};
-  if (!(Number.isFinite(confirmWithinHours) && confirmWithinHours > 0))
-    throw new Error("set options.confirmWithinHours: the D1 period processors have to confirm a stop (s.6(6) sets none)");
+  const hasProcessors = purposeRegister.list().some((p) => p.ground === "consent"
+    && recipientRegister.list({ role: "processor", purposeIds: p.id }).length > 0);
+  if (confirmWithinHours !== undefined || hasProcessors) {
+    if (!(Number.isFinite(confirmWithinHours) && confirmWithinHours > 0))
+      throw new Error("set options.confirmWithinHours: the D1 period processors have to confirm a stop (s.6(6) sets none)");
+  }
   const registers = { purposeRegister, recipientRegister };
   const raise = async (name, details) => { try { await alertSink.raise(name, details); } catch { /* never hide the cause */ } };
   const needActor = (actor) => {
@@ -208,7 +223,7 @@ export function createWithdrawal(deps, options) {
     if (session.actorId === session.subjectId) return;
     if (grant.guardianSubjectId && grant.guardianSubjectId === session.actorId) return;
     const id = ctx.verifiedIdentity;
-    if (allowAssisted && session.actorType === "staff" && id?.verified === true && id.subjectId === session.subjectId) return;
+    if (allowAssisted && session.actorType === "staff" && id?.verified === true && (id.subjectId ?? session.subjectId) === session.subjectId) return;
     throw new WithdrawalError(403, "proxy_not_allowed",
       "only the person, the guardian on the consent record, or staff after an identity check may withdraw");
   }
@@ -233,8 +248,19 @@ export function createWithdrawal(deps, options) {
     return [...seen.values()];
   }
 
+  /** A rightsRequestId must be an open withdrawal row of this person (31): never someone else's, never another type. */
+  async function checkRightsRequest(session, ctx) {
+    const rid = ctx.rightsRequestId;
+    if (rid === undefined || rid === null) return;
+    if (typeof requestRegister?.get !== "function") throw new Error("a rightsRequestId needs requestRegister.get (31)");
+    const row = typeof rid === "string" ? await requestRegister.get(rid) : null;
+    if (!row || row.subjectId !== session.subjectId || row.type !== "withdrawal" || row.status === "closed")
+      throw new WithdrawalError(409, "bad_rights_request", "This request reference is not an open withdrawal request for this person.");
+  }
+
   async function commit(session, trace, grants, ctx) {
     grants.forEach((g) => checkActor(session, g, ctx));
+    await checkRightsRequest(session, ctx);
     const at = clockSource.now().toISOString();
     const proxy = session.actorId !== session.subjectId;
     // Every field is set here. Nothing is spread from the grant or the client: the grant gives only its item and the
@@ -249,7 +275,7 @@ export function createWithdrawal(deps, options) {
     const batchId = String(idFactory());
     const base = { batchId, subjectId: session.subjectId, rightsRequestId: ctx.rightsRequestId ?? null, status: "open",
       attempts: 0, createdAt: at, lastAttemptAt: null, lastError: null, doneAt: null, ref: null, dueBy: null, items: null };
-    const dueBy = new Date(Date.parse(at) + confirmWithinHours * 3_600_000).toISOString();
+    const dueBy = confirmWithinHours === undefined ? null : new Date(Date.parse(at) + confirmWithinHours * 3_600_000).toISOString();
     const tasks = [];
     for (const it of items)                                                                            // R15
       for (const r of recipientRegister.list({ role: "processor", purposeIds: it.purposeId }))
@@ -305,7 +331,7 @@ export function createWithdrawal(deps, options) {
     await adapter.update(task.id, { attempts, lastAttemptAt: now, lastError: code });
     if (task.kind === "processor")
       await raise(ALERTS.processor, { noticeId: String(task.id), recipientId: task.recipientId, purposeId: task.purposeId,
-        attempts, overdue: now > task.dueBy });
+        attempts, overdue: task.dueBy !== null && now > task.dueBy });
     else await raise(ALERTS.handover, { taskId: String(task.id), kind: task.kind, attempts });
     return false;
   }
@@ -331,6 +357,7 @@ export function createWithdrawal(deps, options) {
         if (await stillGranted(task.subjectId, task.purposeId)) return finish(task, attempts, now, ERASURE_SKIPPED[0]);
         const classIds = [...await purposeRegister.classesOnlyFor(task.subjectId, task.purposeId)];
         if (classIds.length === 0) return finish(task, attempts, now, ERASURE_SKIPPED[1]);
+        if (!erasureQueue) return fail(task, attempts, now, "erasure_not_wired");                     // before 17: stays open
         const job = await erasureQueue.request({ subjectId: task.subjectId, classIds, trigger: "withdrawal",
           ...(task.rightsRequestId ? { requestId: task.rightsRequestId } : {}) });                     // 17 applies r.8(3)
         return finish(task, attempts, now, jobRef(job));

@@ -2,6 +2,11 @@
 // Keep in step with erasure.mjs. erasure.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
+import type { ProcessorNotifier as SharedProcessorNotifier } from "../shared-bindings.mjs";
+/** The shared binding shapes (conventions.md), declared once in ../shared-bindings.d.mts. */
+export type { ProcessorReceipt, RestrictNotice, EraseNotice, StopNotice, CorrectNotice, DisclosureRow, DisclosureLog } from "../shared-bindings.mjs";
+export type { SharedProcessorNotifier };
+
 export type Trigger = "withdrawal" | "purpose_end" | "objection" | "field_removed" | "request" | "inactivity";
 export type JobStatus = "pending" | "restricted" | "blocked" | "erased" | "cancelled";
 export type KeptReason = "minimum" | "hold" | "retention" | "purpose";
@@ -22,6 +27,8 @@ export declare const INACTIVITY_WARNING_HOURS: 48;
 export declare const DEFAULT_SAFETY_LIMIT: 1000;
 export declare const ERASURE_RESOURCE: "data-class";
 export declare const TBD_PATTERN: RegExp;
+/** Audit events that do not count as processing for the r.8(3) year: 17's own restrict and erase, and request.* events. */
+export declare const NOT_PROCESSING_EVENTS: readonly ("data.restrict" | "data.erase" | "request.open" | "request.update" | "request.close")[];
 
 export declare class ErasureError extends Error {
   constructor(status: number, code: string, message: string);
@@ -157,6 +164,20 @@ export interface ProcessingLog {
   /** Last processing of this class for this person other than the r.8(3) retention itself (D8). null: unknown. */
   lastProcessedAt(subjectId: string, classId: string): Date | string | null | undefined | Promise<Date | string | null | undefined>;
 }
+/** The fields processingLogFromAudit reads from a 13 audit record. `createAuditRecorder` records fit. */
+export interface ProcessingAuditRecord {
+  readonly eventType: string;
+  readonly outcome: string;
+  readonly at: string;
+  readonly subjectId?: string | null;
+  readonly dataClasses?: readonly string[];
+}
+type MaybePromise<T> = T | Promise<T>;
+/** A reference processingLog over the audit records that carry `dataClasses` (13). */
+export declare function processingLogFromAudit(deps: {
+  recordsFor(subjectId: string): MaybePromise<readonly ProcessingAuditRecord[] | null | undefined>;
+  fallback?: (subjectId: string, classId: string) => MaybePromise<Date | string | null | undefined>;
+}): { lastProcessedAt(subjectId: string, classId: string): Promise<Date | null> };
 
 /** One per store name in dataInventory. Each method must be idempotent: jobs are retried and replayed. */
 export interface StoreEraser<Row extends InventoryStoreRow = InventoryStoreRow> {
@@ -170,14 +191,12 @@ export interface StoreEraser<Row extends InventoryStoreRow = InventoryStoreRow> 
   holds(subjectId: string, classId: string, row: Row): boolean | Promise<boolean>;
 }
 
-/** The shared processorNotifier receipt: `confirmed: false` for "not confirmed" (never a throw; a throw is a transport error). */
-export interface ProcessorReceipt { confirmed: boolean; ref?: string }
-/** `noticeId` is `<jobId>:restrict` or `<jobId>:erase`: the processor can de-duplicate a retried instruction. */
-export interface ProcessorNotice { subjectId: string; classId: string; noticeId: string }
-export interface ProcessorNotifier {
-  restrict(recipientId: string, notice: ProcessorNotice & { eraseAfter: string }): Promise<ProcessorReceipt>;
-  erase(recipientId: string, notice: ProcessorNotice): Promise<ProcessorReceipt>;
-}
+/**
+ * The shared processorNotifier (conventions), the two methods 17 calls. `noticeId` is `<jobId>:restrict` or
+ * `<jobId>:erase`, so the processor can de-duplicate a retried instruction. `eraseAfter` is null while the erase date
+ * is unknown (a TBD retention, an unknown last processing): restrict now, erase only on the second instruction.
+ */
+export type ProcessorNotifier = Pick<SharedProcessorNotifier, "restrict" | "erase">;
 export type RequestOutcome = "fulfilled" | "partly_fulfilled" | "refused" | "withdrawn_by_requester";
 export type RequestStatus = "received" | "verifying" | "in_progress" | "on_hold" | "closed";
 /** The actor passed as 31's `ctx`: the erasure service. */
@@ -244,6 +263,8 @@ export interface ClassSummary {
   trigger: Trigger;
   status: JobStatus;
   notBefore: string | null;
+  /** When use stopped. Set for a blocked row too: a doubt blocks the erase step, never the restriction (R06). */
+  restrictedAt: string | null;
   keptReason: KeptReason | null;
   keptBasis: string | null;
   blockedReason: BlockReason | null;

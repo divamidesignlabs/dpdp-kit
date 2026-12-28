@@ -48,7 +48,7 @@ export const SERVER_FIELDS = Object.freeze(["eventId", "at"]);
 /** Optional fields from conventions.md, none holding personal data. */
 export const OPTIONAL_FIELDS = Object.freeze([
   "changedFields", "failureCategory", "priorFailures", "userAgent", "identifierHash", "exportManifestId",
-  "oldRoles", "newRoles", "requestedBy", "rightsRequestId",
+  "oldRoles", "newRoles", "requestedBy", "rightsRequestId", "dataClasses",
 ]);
 /** Events that may carry oldRoles, newRoles and requestedBy (07). */
 export const ROLE_EVENT_TYPES = Object.freeze(["role.assign", "role.revoke"]);
@@ -62,7 +62,7 @@ export const AUDIT_CONFIG_RESOURCE = "audit-config";
 export const FAIL_OPEN_EVENT_TYPES = Object.freeze(["data.read"]);
 
 /** Free-text limits, in UTF-8 bytes (R11). */
-export const LIMITS = Object.freeze({ userAgent: 256, filterValue: 128, filterKeys: 20, changedFields: 100, inlineSubjectIds: 100, roles: 50 });
+export const LIMITS = Object.freeze({ userAgent: 256, filterValue: 128, filterKeys: 20, changedFields: 100, inlineSubjectIds: 100, roles: 50, dataClasses: 50 });
 
 const CALLER_FIELDS = new Set([...CANONICAL_FIELDS.filter((f) => !SERVER_FIELDS.includes(f)), ...OPTIONAL_FIELDS, ...LIST_FIELDS]);
 // Keys that carry a value rather than a reference. Named so the error says why, not just "unknown key" (R08, R09).
@@ -196,6 +196,14 @@ export function buildRecord(event, { requirePurposeId = true, redact = (s) => s,
   if (event.exportManifestId !== undefined) r.exportManifestId = nullableId(event, "exportManifestId");
   // The 31 register id an action serves (17, 18, 19, 03). `requestId` stays the server's HTTP/trace request ID.
   if (event.rightsRequestId !== undefined) r.rightsRequestId = nullableId(event, "rightsRequestId");
+  // The data classes (dataInventory ids) the action touched. 17 derives "last processed" per class from these
+  // (processingLogFromAudit in ../erasure/); conventions.md lists which events count as processing.
+  if (event.dataClasses !== undefined) {
+    const dc = event.dataClasses;
+    if (!Array.isArray(dc) || dc.length > LIMITS.dataClasses || !dc.every(isId))
+      throw invalid(`dataClasses must be a list of at most ${LIMITS.dataClasses} data class ids`);
+    r.dataClasses = [...new Set(dc)];
+  }
   for (const f of ["oldRoles", "newRoles"]) {                                                           // 07 R19
     if (event[f] === undefined) continue;
     const v = event[f];

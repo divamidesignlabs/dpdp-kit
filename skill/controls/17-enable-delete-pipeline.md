@@ -55,7 +55,7 @@ and the date.
 |---|---|---|---|---|
 | D1 | Erasure method | Hard delete / irreversible anonymisation / per-subject key destruction | Hard delete; anonymisation only for named classes with a written re-identification test, because a reversible pseudonym is still personal data. Key destruction counts only if no backup or escrow copy of the key exists | Engineering lead and DPO |
 | D2 | Restricted state | Move to a restricted store / flag in place | A restricted store readable only by a named role, because an in-place flag leaks through every query that forgets the filter | Engineering lead |
-| D3 | Retention ceilings and other laws | End-of-purpose point per class, and any sector law (tax, RBI, IRDAI) that needs longer | None assumed; each is `TBD — owner`, recorded per class in `retentionSchedule` with its legal basis | Counsel and each class owner |
+| D3 | Retention ceilings and other laws | End-of-purpose point per class, and any sector law (tax, RBI, IRDAI) that needs longer | No period is assumed: each class's `retainDays` is `TBD — owner` (not yet decided) until the owner records it in `retentionSchedule` with its legal basis. `null` is a decision ("nothing needs it past the minimum"), not the default. While TBD the class is restricted at once and never erased | Counsel and each class owner |
 | D4 | Backups | Let backups expire and replay erasures after restore / edit backups | Expire on a documented schedule no longer than the ceiling, and replay the erasure list after any restore | Engineering lead |
 | D5 | Processor instruction | One instruction carrying the erase-after date / two instructions (restrict now, erase later) | Two instructions through `processorNotifier`, each confirmed, because a processor cannot be trusted to keep a date for a year | DPO |
 | D6 | Purge safety limit | The count above which a scheduled run stops | Twice the trailing 30-day daily average, or 1,000, whichever is higher (policy) | Engineering lead |
@@ -81,8 +81,8 @@ E examine, I interview (NIST SP 800-53A).
 | ID | Requirement | Level | Basis | Verified by |
 |---|---|---|---|---|
 | R05 | Before erasing a class, the pipeline computes its minimum as one year from the last processing of that class other than the r.8(3) retention itself (D8), even after account deletion. Processing logs: see 15 | MUST | L4, L7 | T04 |
-| R06 | Inside the minimum, all use stops at once and the class moves to the D2 restricted state, used only for the Seventh Schedule purposes | MUST | L4 | T04 |
-| R07 | When the minimum and every hold have passed, the class is erased unless another law needs more; nothing is kept with no end date. An unknown class, unknown last processing or a `TBD` retention keeps the data and alerts until a person decides | MUST | L4, P1 | T05, T06 |
+| R06 | When the trigger means use must stop, all use stops at once and the class moves to the D2 restricted state, used only for the Seventh Schedule purposes. This happens first and is never delayed by doubt: a `TBD` retention, an unknown last processing or a hold delays only the erasure | MUST | L4 | T04, T06 |
+| R07 | When the minimum and every hold have passed, the class is erased unless another law needs more; nothing is kept with no end date. An unknown class, unknown last processing or a `TBD` retention keeps the data (restricted, R06) and alerts until a person decides | MUST | L4, P1 | T05, T06 |
 | R08 | Consent records keep the period set in 02 (never under one year); this pipeline never shortens it (see 02) | MUST | L4 | T09 |
 
 ### 5.3 Holds and processors
@@ -123,6 +123,7 @@ One row per subject, data class and trigger; held by `erasureQueue`. Machine-rea
 | `notBefore` | When restricted | Pipeline | Latest of the minimum, the hold's end and the `retentionSchedule` need |
 | `keptReason`, `keptBasis` | When kept | Pipeline | `minimum` (r.8(3)), `hold` (hold id), `retention` (legal basis), `purpose` |
 | `blockedReason` | When blocked | Pipeline | `unknown_class`, `no_eraser`, `processing_unknown`, `retention_tbd` |
+| `restrictedAt` | Once use stopped | Pipeline | Also set on a row blocked for `processing_unknown` or `retention_tbd`: those block the erase step, not the restriction (R06) |
 | `confirmations` | Per processor | `processorNotifier` | Recipient, step (`restrict` / `erase`), reference, time |
 | `attempts`, `lastError` | Yes | Pipeline | A failed step keeps the row open |
 
@@ -135,7 +136,8 @@ A hold row: `subjectId`, one `classId` from `dataInventory`, `reason` (a referen
 ```mermaid
 stateDiagram-v2
     [*] --> Pending: erasureQueue.request
-    Pending --> Blocked: unknown class, no eraser, unknown processing, TBD retention
+    Pending --> Blocked: unknown class or no eraser
+    Pending --> Blocked: unknown processing or TBD retention (restricted first, R06)
     Blocked --> Pending: a person decides
     Pending --> Restricted: minimum, hold or other law still runs
     Pending --> Erased: every store erased and re-searched, processors confirmed
@@ -156,7 +158,8 @@ A failed step leaves the row where it was, with `lastError`, and the next run re
 3. **Erasers:** one `storeErasers` entry per store with `restrict` (D2), `erase` (D1, every copy and version) and
    `holds` (search again); files, caches and indexes run after the database stores.
 4. **Processing log:** `processingLog.lastProcessedAt(subjectId, classId)` gives the last processing other than the
-   r.8(3) retention itself (D8).
+   r.8(3) retention itself (D8). The utility's `processingLogFromAudit` reads it from 13's records that carry
+   `dataClasses` (which events count: conventions.md, "Processing events").
 5. **Queue:** 03, 04, 05 and 31 call `erasureQueue.request`; a worker runs `runDue()` with time from `clockSource`,
    alerts to `alertSink`, a dry run, and the D6 limit. After a restore, run `replay({ since })` before traffic (D4).
 6. **Processors:** `processorNotifier` restrict and erase instructions, each confirmed (D5).
@@ -171,7 +174,7 @@ A failed step leaves the row where it was, with `lastError`, and the next run re
 import { createErasureQueue, createLegalHoldRegister, createRetentionSchedule } from "../../../dpdp-kit/skill/utilities/erasure/erasure.mjs";
 
 const legalHoldRegister = createLegalHoldRegister({ adapter: holdAdapter, dataInventory, clockSource });
-const retentionSchedule = createRetentionSchedule(retentionRows);           // D3: TBD keeps the class
+const retentionSchedule = createRetentionSchedule(retentionRows);           // D3: TBD restricts and keeps the class
 const erasureQueue = createErasureQueue({
   adapter: queueAdapter, dataInventory, recipientRegister, legalHoldRegister, retentionSchedule, processingLog,
   storeErasers, processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource,
@@ -183,8 +186,9 @@ await erasureQueue.request({ subjectId, classIds: await purposeRegister.classesO
   trigger: "withdrawal", requestId });
 await erasureQueue.runDue();                                                 // worker and daily schedule
 
-// Per class, in order: block on doubt -> keep until max(lastProcessedAt + 1 year, this class's hold, retention need)
-// -> before then: restrict every store, processorNotifier.restrict({ eraseAfter }), data.restrict
+// Per class, in order: keep until max(lastProcessedAt + 1 year, this class's hold, retention need)
+// -> before then, or while that date is unknown (TBD, unknown processing): restrict every store,
+//    processorNotifier.restrict({ eraseAfter }) (null when unknown), data.restrict; an unknown date then blocks the erase
 // -> after: erase database stores, then files; search every store again; processorNotifier.erase; data.erase
 // -> close the 31 row: fulfilled, or partly_fulfilled when kept for a hold, a law or the purpose.
 ```
@@ -198,6 +202,7 @@ await erasureQueue.runDue();                                                 // 
 | `processorNotifier.erase(...)` on the day of the request | The processor must also keep the minimum (Case 2) | R10 |
 | `user.deleted = true` | A flag is not erasure; every query that forgets it leaks | R11 |
 | Unknown class or `TBD` retention treated as "erase" | Data a law may need is gone for good | R07 |
+| `if (retention === "TBD") return;` before restricting | The class stays in ordinary use while the owner decides | R06 |
 | `ON DELETE CASCADE` from `users` to personal-data tables | Erases outside the pipeline: no minimum, hold, audit or processor step | R16 |
 
 ## 9. Verification procedures
@@ -212,7 +217,7 @@ Cases marked "unit" are implemented in `../utilities/erasure/erasure.test.mjs`.
 | T03 | R03 | Request erasure of data held only under s.7(i) | Refused through 31 with the reason and ground | T, end to end |
 | T04 | R05, R06 | Delete a test account with data processed 30 days ago; then call the normal app routes | Restricted, not erased; erasure due exactly one year from that processing (Case 1); routes return none of it | T unit, end to end |
 | T05 | R07, R11 | Move the clock to one day before, then to, the end of the minimum | Nothing due the day before; then erased from every store in `dataInventory`, files after the database, including file versions, caches and the search index | T unit, end to end |
-| T06 | R07 | Run a job for an unknown class, a store with no eraser, a class with no known last processing, and a class with `TBD` retention | Each kept and `blocked`, one alert each, nothing erased; the 31 row goes `on_hold`, not closed | T, unit |
+| T06 | R06, R07 | Run a job for an unknown class, a store with no eraser, a class with no known last processing, and a class with `TBD` retention (with a hold on it too) | Each kept and `blocked`, one alert each, nothing erased; the last two restricted at once in every store, processors told to restrict with no erase date; the 31 row goes `on_hold`, not closed | T, unit |
 | T07 | R09 | Put a hold on one class and run a request; try a hold with no class, no end date or a past end date | That class kept to the hold's end and erased after it; the other classes erased; bad holds refused | T, unit |
 | T08 | R10 | Run a job for a class a processor received, inside the minimum and after it; make the processor not confirm | Restrict instruction now with the erase-after date, erase instruction only when due; both confirmations stored; unconfirmed: alert, job open | T, unit |
 | T09 | R08 | Erase a test person; compare the configured consent retention with 02 D3 | Consent records stay, kept with basis "see 02"; configuration matches | T unit, E |
@@ -239,6 +244,7 @@ Cases marked "unit" are implemented in `../utilities/erasure/erasure.test.mjs`.
 ## 11. Known limitations and decisions for counsel
 
 1. **D8 start of the minimum** is the kit's reading of r.8(3) with s.2(x); the legal owner confirms it.
-2. **D3 retention per class** and each other-law basis are `TBD — owner` until set; the pipeline keeps such classes.
+2. **D3 retention per class** and each other-law basis are `TBD — owner` until set; the pipeline restricts such
+   classes at once and keeps them, unerased, until the owner decides.
 3. **Purpose need (s.12(3))** is answered by the host per class (`purposeNeed`); the utility cannot know an open order.
 4. **Restricted inactivity jobs** cannot be cancelled by `cancelInactivity`; a login after restriction needs a person.

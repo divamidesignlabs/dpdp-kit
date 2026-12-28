@@ -11,8 +11,8 @@ import { createAuditRecorder, createMemoryAdapter as createAuditAdapter } from "
 import { loadRegisters } from "../registers/registers.mjs";
 import { createMemoryAdapter as createRequestAdapter, createRequestRegister } from "../requests/requests.mjs";
 import {
-  ErasureError, addOneYear, createErasureQueue, createLegalHoldRegister, createMemoryHoldAdapter, createMemoryQueueAdapter,
-  createRetentionSchedule, toHttp, validateJob,
+  ErasureError, NOT_PROCESSING_EVENTS, addOneYear, createErasureQueue, createLegalHoldRegister, createMemoryHoldAdapter,
+  createMemoryQueueAdapter, createRetentionSchedule, processingLogFromAudit, toHttp, validateJob,
 } from "./erasure.mjs";
 
 const T0 = new Date("2027-06-01T00:00:00.000Z");
@@ -151,7 +151,7 @@ test("T02 with the real 31 requestRegister: the row moves to in_progress and clo
     processorNotifier: { restrict: async () => ({ confirmed: true }), erase: async () => ({ confirmed: true }) }, notifier: { send: async () => {} },
     auditRecorder, alertSink, clockSource, erasurePurposeId: PURPOSE,
   });
-  const requestId = await requestRegister.open({ type: "erasure", subjectId: "u1", channel: "app" }, { actorId: "u1", actorType: "user" });
+  const requestId = await requestRegister.open({ type: "erasure", subjectId: "u1", channel: "in-app" }, { actorId: "u1", actorType: "user" });
   await requestRegister.verify(requestId, "proof", { actorId: "u1", actorType: "user" });
   await queue.runErasure({ subjectId: "u1", classIds: ["learning.notes", "billing.invoice"], trigger: "request", requestId });
   const row = await requestRegister.get(requestId);
@@ -197,6 +197,11 @@ test("T06 never erase on doubt: unknown class, no eraser, unknown last processin
     ["learning.notes", "blocked", "processing_unknown"], ["contact.email", "blocked", "retention_tbd"],
   ]);
   assert.equal(a.calls.filter((c) => c[0] === "erase").length, 0);
+  // R06: a doubt about *when* to erase never leaves the class in use: restricted at once, erasure waits (R07)
+  assert.deepEqual(a.calls.filter((c) => c[0] === "restrict").map((c) => [c[1], c[3]]),
+    [["postgres-main", "learning.notes"], ["postgres-main", "contact.email"], ["s3-uploads", "contact.email"]]);
+  assert.deepEqual(res.classes.map((c) => c.restrictedAt !== null), [false, false, true, true]);
+  assert.deepEqual(a.records().filter((r) => r.eventType === "data.restrict").map((r) => r.resourceId), ["learning.notes", "contact.email"]);
   assert.equal(a.alerts.filter((x) => x.name === "erasure-needs-decision").length, 4);
   assert.deepEqual(a.requestCalls.at(-1), ["update", "rq-9", "on_hold"]);
   assert.ok(!a.requestCalls.some((c) => c[0] === "close"));
@@ -204,6 +209,49 @@ test("T06 never erase on doubt: unknown class, no eraser, unknown last processin
   assert.equal((await none.queue.runErasure({ subjectId: "u1", classIds: ["contact.email"], trigger: "withdrawal" })).classes[0].blockedReason, "retention_tbd");
   await a.queue.runDue();
   assert.equal(a.alerts.filter((x) => x.name === "erasure-needs-decision").length, 4);   // re-checked, not re-alerted
+  assert.equal(a.calls.filter((c) => c[0] === "restrict").length, 3);                     // restricted once
+});
+
+test("T04 a TBD retention, an unknown last processing or a hold never delays restriction; erasure waits for the decision", async () => {
+  const recipients = [{ id: "mailer", role: "processor", dataClasses: ["contact.email"] }];
+  const a = setup({ recipients, processed: {}, schedule: [{ classId: "contact.email", retainDays: "TBD — counsel", owner: "Counsel" }] });
+  a.seed("u1");
+  await a.legalHoldRegister.place({ subjectId: "u1", classId: "contact.email", reason: "case 42", endsAt: new Date(T0.getTime() + 30 * DAY), placedBy: "dpo-1" });
+  const res = await a.queue.runErasure({ subjectId: "u1", classIds: ["contact.email"], trigger: "withdrawal" });
+  const c = statusOf(res, "contact.email");
+  assert.deepEqual([c.status, c.blockedReason, c.restrictedAt], ["blocked", "processing_unknown", T0.toISOString()]);
+  assert.deepEqual(a.calls.map((x) => x[0]), ["restrict", "restrict"]);
+  assert.deepEqual(a.processorCalls, [["restrict", "mailer", "u1", "contact.email", null]]);   // erase date not known yet
+  // the owner decides: last processing known, retention null. Restricted already: no second restrict, a date now.
+  const b = setup({ recipients, processed: { "contact.email": ago(30) } });
+  b.seed("u1");
+  const first = await b.queue.runErasure({ subjectId: "u1", classIds: ["contact.email"], trigger: "withdrawal" });
+  assert.equal(statusOf(first, "contact.email").status, "restricted");
+  assert.equal(b.processorCalls[0][4], addOneYear(ago(30)).toISOString());
+});
+
+test("T04 processingLogFromAudit: the latest successful event naming the class, not the pipeline's own or request events", async () => {
+  const auditAdapter = createAuditAdapter();
+  let t = new Date("2027-01-01T00:00:00.000Z");
+  const auditRecorder = createAuditRecorder({ adapter: auditAdapter, clockSource: { now: () => t }, alertSink: { raise: async () => {} } });
+  const ev = (eventType, extra = {}) => auditRecorder.write({ eventType, outcome: "success", actorId: "u1", actorType: "user", subjectId: "u1",
+    resourceType: "profile", purposeId: PURPOSE, ...extra });
+  await ev("data.read", { dataClasses: ["contact.email"] });
+  t = new Date("2027-02-01T00:00:00.000Z");
+  await ev("data.update", { dataClasses: ["contact.email", "learning.notes"], changedFields: ["email"] });
+  t = new Date("2027-03-01T00:00:00.000Z");
+  await ev("data.restrict", { dataClasses: ["contact.email"], resourceType: "data-class" });                // the retention itself
+  await ev("request.open", { dataClasses: ["contact.email"], resourceType: "request" });
+  await auditRecorder.write({ eventType: "data.read", outcome: "failure", failureCategory: "store_down", actorId: "u1", actorType: "user",
+    subjectId: "u1", resourceType: "profile", purposeId: PURPOSE, dataClasses: ["contact.email"] });
+  await ev("data.read");                                                                                    // names no class
+  const log = processingLogFromAudit({ recordsFor: async (s) => auditAdapter.records().filter((r) => r.subjectId === s) });
+  assert.equal((await log.lastProcessedAt("u1", "contact.email")).toISOString(), "2027-02-01T00:00:00.000Z");
+  assert.equal(await log.lastProcessedAt("u1", "billing.invoice"), null);
+  const withFallback = processingLogFromAudit({ recordsFor: async () => [], fallback: async () => "2026-05-01T00:00:00.000Z" });
+  assert.equal((await withFallback.lastProcessedAt("u1", "x.y")).toISOString(), "2026-05-01T00:00:00.000Z");
+  assert.ok(NOT_PROCESSING_EVENTS.includes("data.erase"));
+  assert.throws(() => processingLogFromAudit({}), /recordsFor/);
 });
 
 test("T07 a hold on one class keeps that class to the hold's end; other classes are erased", async () => {

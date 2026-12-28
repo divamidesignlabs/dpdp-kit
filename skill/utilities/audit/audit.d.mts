@@ -39,7 +39,7 @@ export declare const LIST_EVENT_TYPES: readonly ("data.list" | "data.export")[];
 export declare const AUDIT_CONFIG_RESOURCE: "audit-config";
 export declare const FAIL_OPEN_EVENT_TYPES: readonly EventType[];
 export declare const LIMITS: Readonly<{
-  userAgent: number; filterValue: number; filterKeys: number; changedFields: number; inlineSubjectIds: number; roles: number;
+  userAgent: number; filterValue: number; filterKeys: number; changedFields: number; inlineSubjectIds: number; roles: number; dataClasses: number;
 }>;
 
 /** What a caller passes to `write`. `eventId` and `at` are not accepted: the recorder sets them. */
@@ -71,6 +71,8 @@ export interface AuditEventInput {
   requestedBy?: string | null;
   /** The 31 requestRegister id the action serves (17, 18, 19, 03). `requestId` is the HTTP/trace request ID. */
   rightsRequestId?: string | null;
+  /** Data class ids (dataInventory) the action touched; 17's processingLogFromAudit reads them. */
+  dataClasses?: readonly string[];
 }
 
 /** A stored record: all twelve canonical fields, plus the optional ones that were given. */
@@ -101,6 +103,7 @@ export interface AuditRecord {
   newRoles?: string[];
   requestedBy?: string | null;
   rightsRequestId?: string | null;
+  dataClasses?: string[];
 }
 
 export interface ExportManifest {

@@ -47,6 +47,13 @@ export const LIMITS = Object.freeze({ idempotencyKey: 128, reasonCode: 64, basis
 export const CONSENT_MANAGER_CHANNEL = "consent-manager";
 /** Channel of a request staff file for a person (18 D7, 03 D6): opened by staff only, checked at `strengths.assisted`. */
 export const ASSISTED_CHANNEL = "assisted";
+/**
+ * D3 default intake channels, and every channel the kit's own utilities open rows on: `in-app` (signed in, and 18's
+ * default), `web-form` (public form), `mailbox` and `email` (the role mailbox of 20), `assisted` (staff for a person),
+ * `self-service` (19's download), `consent-manager` (R06) and `nominee` (R19). Add your own with
+ * `channels: [...INTAKE_CHANNELS, "kiosk"]`.
+ */
+export const INTAKE_CHANNELS = Object.freeze(["in-app", "web-form", "mailbox", "email", ASSISTED_CHANNEL, "self-service", CONSENT_MANAGER_CHANNEL, "nominee"]);
 /** The only fields `open()` reads from its input; anything else (a complaint body, a name) is never stored (R13). */
 export const OPEN_FIELDS = Object.freeze(["type", "subjectId", "channel", "idempotencyKey", "consentManagerId", "nomineeId"]);
 
@@ -68,6 +75,7 @@ const bytes = (s) => Buffer.byteLength(s, "utf8");
  * @property {string} receivedAt  @property {string} dueAt  @property {string|null} closedAt  @property {string} updatedAt
  * @property {string|null} verifiedAt  @property {string|null} verificationMethod  @property {string|null} verificationRef
  * @property {number[]} escalations  indexes of the D5 points already alerted
+ * @property {boolean} provisional  dueAt comes from a provisional period (D1 TBD)
  */
 
 // ---- 2. Errors ------------------------------------------------------------------------------------------------
@@ -97,20 +105,35 @@ const bad = (code, message) => new RequestError(400, code, message);
 
 /**
  * Days per type. `grievance` is D1: required, a whole number of days, at most 90 (r.14(3)). Any other type uses its
- * own entry or, by default (D2), the grievance value. A `TBD — owner` value refuses to start: the kit never picks
- * the period.
+ * own entry or, by default (D2), the grievance value. The kit never picks a period, but it does not stop the desk
+ * while the owner decides: a `TBD — owner` grievance period runs provisionally at the r.14(3) ceiling of 90 days
+ * (and so does every type that follows it by D2). A type whose own entry is TBD has no ceiling in law: that type
+ * alone is refused (`days[type]` is null) until the owner sets it.
  * @param {Record<string, number|string>} deadlines
+ * @returns {{ days: Readonly<Record<string, number|null>>, provisional: readonly string[], refused: readonly string[] }}
  */
 export function resolveDeadlines(deadlines) {
   if (!deadlines || typeof deadlines !== "object") throw new Error("requestRegister needs deadlines: { grievance: days } (D1 of 31)");
+  const tbd = new Set();
   for (const [k, v] of Object.entries(deadlines)) {
     if (!TYPES.includes(k)) throw new Error(`deadlines.${k} is not a request type`);
-    if (typeof v === "string" && TBD.test(v)) throw new Error(`deadlines.${k} is "${v}": the owner must set the response period before the register starts (D1, D2 of 31)`);
-    if (!Number.isInteger(v) || v < 1) throw new Error(`deadlines.${k} must be a whole number of days`);
+    if (typeof v === "string" && TBD.test(v)) { tbd.add(k); continue; }
+    if (!Number.isInteger(v) || v < 1) throw new Error(`deadlines.${k} must be a whole number of days or "TBD — owner"`);
   }
-  if (deadlines.grievance === undefined) throw new Error("deadlines.grievance is not set: the owner decides the grievance period (D1 of 31, TBD — owner)");
+  if (deadlines.grievance === undefined) throw new Error('deadlines.grievance is not set: give the D1 period, or "TBD — owner" while the owner decides (D1 of 31)');
   if (deadlines.grievance > GRIEVANCE_MAX_DAYS) throw new Error(`deadlines.grievance is ${deadlines.grievance} days: r.14(3) allows at most ${GRIEVANCE_MAX_DAYS}`);
-  return Object.freeze(Object.fromEntries(TYPES.map((t) => [t, deadlines[t] ?? deadlines.grievance])));
+  const grievanceTbd = tbd.has("grievance");
+  const grievance = grievanceTbd ? GRIEVANCE_MAX_DAYS : deadlines.grievance;
+  const days = {};
+  const provisional = [];
+  const refused = [];
+  for (const t of TYPES) {
+    if (t !== "grievance" && tbd.has(t)) { days[t] = null; refused.push(t); continue; }
+    const own = t !== "grievance" && deadlines[t] !== undefined;
+    days[t] = own ? deadlines[t] : grievance;
+    if (!own && grievanceTbd) provisional.push(t);
+  }
+  return Object.freeze({ days: Object.freeze(days), provisional: Object.freeze(provisional), refused: Object.freeze(refused) });
 }
 
 /** D5 points: each `{ at, alert, to }`, `at` > 0; one point must be at 1 or later so a late request always alerts (R11). */
@@ -142,6 +165,7 @@ export function newReference() {
  * @property {(tx: any, row: RequestRow) => Promise<RequestRow>} insert
  * @property {(tx: any, row: RequestRow) => Promise<RequestRow>} update  replaces the row with this requestId
  * @property {() => Promise<RequestRow[]>} listOpen  every row whose status is not closed, earliest dueAt first
+ * @property {(subjectId: string) => Promise<RequestRow[]>} listForSubject  every row of one person, newest first
  */
 
 /**
@@ -159,22 +183,30 @@ export function newReference() {
  * @param {{ get(purposeId: string): unknown }} [deps.purposeRegister]  `loadRegisters(...).purposeRegister`: checks purposeId at start
  * @param {Partial<typeof DEFAULT_STRENGTHS>} [deps.strengths]  D4
  * @param {Array<{ at: number, alert: string, to: string }>} [deps.escalation]  D5
- * @param {string[]} [deps.channels]  D3: the intake channels; unset accepts any channel name
+ * @param {string[]} [deps.channels]  D3: the intake channels; default INTAKE_CHANNELS
  * @param {() => string} [deps.idFactory]
  */
 export function createRequestRegister({
   adapter, clockSource, auditRecorder, alertSink, identityVerifier, contactSource, purposeId, serviceActorId, deadlines,
-  nominationStore, purposeRegister, strengths = {}, escalation = DEFAULT_ESCALATION, channels, idFactory = newReference,
+  nominationStore, purposeRegister, strengths = {}, escalation = DEFAULT_ESCALATION, channels = INTAKE_CHANNELS, idFactory = newReference,
 }) {
   if (!adapter || !clockSource || !auditRecorder || !alertSink || !identityVerifier || !contactSource)
     throw new Error("requestRegister needs adapter, clockSource, auditRecorder, alertSink, identityVerifier and contactSource");
   if (!isId(purposeId)) throw new Error("requestRegister needs purposeId: the purposeRegister id for rights requests and grievances");
   if (purposeRegister && !purposeRegister.get(purposeId)) throw new Error(`purpose ${purposeId} is not in purposeRegister`);
   if (!isId(serviceActorId)) throw new Error("requestRegister needs serviceActorId: the desk's own service ID (see 08)");
-  const days = resolveDeadlines(deadlines);                                                              // R04, R09
+  const periods = resolveDeadlines(deadlines);                                                           // R04, R09
+  const days = periods.days;
   const points = resolveEscalation(escalation);                                                          // R11
   const strength = Object.freeze({ ...DEFAULT_STRENGTHS, ...strengths });
-  const channelList = channels ? new Set(channels) : null;
+  if (!Array.isArray(channels) || channels.length === 0 || !channels.every((c) => typeof c === "string" && TOKEN.test(c)))
+    throw new Error("channels must be a non-empty list of short lowercase channel names (D3)");
+  const channelList = new Set(channels);
+  // A provisional or missing period is not hidden: one alert at start, `provisional` on the register and on each row
+  // it dates, so a host that wants to refuse to run in production can (D1, D2).
+  if (periods.provisional.length || periods.refused.length)
+    Promise.resolve().then(() => alertSink.raise("request-period-provisional", { provisional: [...periods.provisional], refused: [...periods.refused] }))
+      .catch(() => {});
 
   function now() {
     const d = clockSource.now();
@@ -186,6 +218,18 @@ export function createRequestRegister({
    * The actor and trace of an audit record, from `auditContext` output only (13). No context, or the anonymous actor
    * of a public route, is the desk's own service: a signed-out filing is recorded by the intake service (R05).
    */
+  /** A person, not a job: the actor types that can file their own request or act as a nominee. */
+  const isPerson = (actor) => actor.actorType === "user" || actor.actorType === "staff";
+
+  /** After the row is stored and verified: hand it to the caller's router (R12). A failure alerts; it never undoes the row. */
+  async function route(onVerified, row, ctx) {
+    if (typeof onVerified !== "function") return;
+    try { await onVerified(row, ctx); } catch (error) {
+      try { await alertSink.raise("request-routing-failed", { requestId: row.requestId, type: row.type, code: typeof error?.code === "string" ? error.code : null }); }
+      catch { /* the row stays verified and open: the desk sees it in listOpen() */ }
+    }
+  }
+
   function actorOf(ctx) {
     const trace = {};
     if (ctx?.requestId != null) trace.requestId = ctx.requestId;
@@ -239,9 +283,12 @@ export function createRequestRegister({
    * stronger D4 level, a caller that has just run that check itself (19's step-up) passes `{ verified: { method, ref } }`,
    * and `method` must be the D4 level for this type. Nobody else may pass it (R08).
    * @param {{ actorId?: string, actorType?: string, requestId?: string|null, sourceAddress?: string|null }} [ctx]  auditContext output
-   * @param {{ verified?: { method: string, ref?: string } }} [options]
+   * The person's own request is the one whose subjectId is the actorId, whatever the actorType (an employee filing
+   * about her own record is staff, and still files for herself; conventions "Self, staff and on-behalf access").
+   * @param {{ verified?: { method: string, ref?: string }, onVerified?: (row: RequestRow, ctx?: object) => any }} [options]
+   *        `onVerified`: called once, after commit, when this call opened a row that is already verified (R12 routing)
    */
-  async function open(input, ctx, { verified } = {}) {
+  async function open(input, ctx, { verified, onVerified } = {}) {
     const f = Object.fromEntries(OPEN_FIELDS.map((k) => [k, input?.[k]]));                               // R13
     if (!TYPES.includes(f.type)) throw bad("bad_type", "type must be one of the conventions request types");   // R02
     if (typeof f.channel !== "string" || !TOKEN.test(f.channel)) throw bad("bad_channel", "channel must be a short lowercase name");
@@ -260,7 +307,7 @@ export function createRequestRegister({
     let nomineeId = null;
     if (f.type === "nominee_action") {                                                                   // R19, R20
       if (!subjectId) throw bad("bad_subject", "a nominee request names the person it is for");
-      if (actor.actorType !== "user" || actor.actorId !== f.nomineeId)
+      if (!isPerson(actor) || actor.actorId !== f.nomineeId)
         throw new RequestError(403, "nominee_mismatch", "the nominee must be the person signed in");
       if (!nominationStore) throw new Error("nominee requests need nominationStore");
       const allowed = (await nominationStore.isActiveNominee(subjectId, f.nomineeId)) === true
@@ -279,13 +326,16 @@ export function createRequestRegister({
       throw new RequestError(403, "assisted_needs_staff", "only staff may file an assisted request");
     }
 
+    if (days[f.type] === null)                                                                          // D2: TBD, no ceiling in law
+      throw new RequestError(503, "period_not_set", "this kind of request cannot be recorded until its response period is set; please raise a grievance");
     const at = now();
     const iso = at.toISOString();
     const row = {
       requestId: String(idFactory()), type: f.type, subjectId, channel: f.channel, consentManagerId, nomineeId, idempotencyKey: key,
       status: "received", outcome: null, reasonCode: null, basis: null, handlerId: null,
-      signedIn: actor.actorType === "user" && subjectId !== null && actor.actorId === subjectId,
+      signedIn: isPerson(actor) && subjectId !== null && actor.actorId === subjectId,
       receivedAt: iso, dueAt: new Date(at.getTime() + days[f.type] * DAY_MS).toISOString(), closedAt: null, updatedAt: iso,   // R09
+      provisional: periods.provisional.includes(f.type),
       verifiedAt: null, verificationMethod: null, verificationRef: null, escalations: [],
     };
     if (!isId(row.requestId)) throw new Error("idFactory must return an opaque ID");
@@ -297,6 +347,7 @@ export function createRequestRegister({
     } else if (row.signedIn && level === "session") {
       Object.assign(row, { verifiedAt: iso, verificationMethod: "session" });
     }
+    let created = false;
     const saved = await adapter.transaction(async (tx) => {
       if (key !== null) {
         const existing = await adapter.findByKey(tx, f.channel, key);
@@ -308,30 +359,34 @@ export function createRequestRegister({
       }
       const stored = await adapter.insert(tx, row);
       await auditRecorder.write(tx, event("request.open", row, actor));                                 // R13
+      created = true;
       return stored;
     });
+    if (created && saved.verifiedAt) await route(onVerified, saved, ctx);
     return saved.requestId;
   }
 
   /**
    * Check the requester through identityVerifier at the D4 strength before anyone acts (R08). The proof is passed on
    * and never stored; only the method and an opaque reference are kept. A signed-out request gets its subjectId here.
-   * A nominee request verifies the nominee.
+   * A nominee request verifies the nominee. `session` (the server session, for a step-up check) is passed to
+   * identityVerifier beside the proof and never stored. `onVerified(row, ctx)` runs once the check passed (R12 routing).
+   * @param {{ session?: unknown, onVerified?: (row: RequestRow, ctx?: object) => any }} [options]
    */
-  async function verify(requestId, proof, ctx) {
+  async function verify(requestId, proof, ctx, { session, onVerified } = {}) {
     const actor = actorOf(ctx);
     const row = await load(requestId);
     if (row.status === "closed") throw new RequestError(409, "request_closed", "this request is closed");
     const target = row.type === "nominee_action" ? row.nomineeId : row.subjectId;
     const level = strengthFor(row);
-    const res = await identityVerifier.verify({ subjectId: target, strength: level, proof });
+    const res = await identityVerifier.verify({ subjectId: target, strength: level, proof, ...(session !== undefined ? { session } : {}) });
     const resolved = res?.subjectId ?? target;
     const ok = res?.verified === true && isId(resolved) && (target === null || resolved === target);
     if (!ok) {
       await recordRefusal("request.update", row, actor, "identity_unverified", "failure");
       throw new RequestError(403, "identity_unverified", "the identity check did not pass");
     }
-    return change(requestId, actor, (fresh) => {
+    const verifiedRow = await change(requestId, actor, (fresh) => {
       if (fresh.subjectId !== null && row.type !== "nominee_action" && fresh.subjectId !== resolved)
         throw new RequestError(403, "identity_unverified", "the identity check did not pass");
       const patch = {
@@ -342,6 +397,8 @@ export function createRequestRegister({
       if (fresh.subjectId === null) { patch.subjectId = resolved; changedFields.push("subjectId"); }
       return { eventType: "request.update", patch, changedFields };
     });
+    await route(onVerified, verifiedRow, ctx);
+    return verifiedRow;
   }
 
   /**
@@ -429,8 +486,12 @@ export function createRequestRegister({
 
   return {
     open, verify, update, close, checkDeadlines,
+    /** Request types whose period is provisional (D1 TBD: the r.14(3) ceiling). Empty once the owner decided. */
+    provisional: periods.provisional,
     /** One row, or null. Authorise the reader first (07): the register does not know who is asking. */
     get: async (requestId) => (isId(requestId) ? adapter.get(requestId) : null),
+    /** Every row of one person, newest first: "my requests", and 03's check that a rightsRequestId is hers. Authorise first (07). */
+    listForSubject: async (subjectId) => (isId(subjectId) ? adapter.listForSubject(subjectId) : []),
     /** Open rows, earliest due first: the desk's work list. */
     listOpen: () => adapter.listOpen(),
     /** Open rows whose due date has passed. */
@@ -440,7 +501,8 @@ export function createRequestRegister({
     /** The data for the acknowledgement: reference number, due date and the contact (R10, R14). */
     async acknowledgement(requestId) {
       const row = await load(requestId);
-      return { requestId: row.requestId, type: row.type, receivedAt: row.receivedAt, dueAt: row.dueAt, contact: await currentContact() };
+      return { requestId: row.requestId, type: row.type, receivedAt: row.receivedAt, dueAt: row.dueAt, provisional: row.provisional === true,
+        contact: await currentContact() };
     },
     /**
      * The data for the reply to a closed request: outcome, reason and basis, the contact (r.9, R14), and for a
@@ -487,6 +549,8 @@ export function createMemoryAdapter() {
       return copy(row);
     },
     listOpen: async () => [...rows.values()].filter((r) => r.status !== "closed").sort((a, b) => a.dueAt.localeCompare(b.dueAt)).map(copy),
+    listForSubject: async (subjectId) => [...rows.values()].filter((r) => r.subjectId === subjectId)
+      .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt)).map(copy),
     /** Test-only: every row. */
     _rows: () => [...rows.values()].map(copy),
   };

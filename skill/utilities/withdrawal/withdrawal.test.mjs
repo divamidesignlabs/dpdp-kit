@@ -10,6 +10,7 @@
 // part of T13 (each real queued or scheduled job calls hasConsent at use).
 
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { test } from "node:test";
 import { createAuditRecorder, createMemoryAdapter as createAuditAdapter, CANONICAL_FIELDS } from "../audit/audit.mjs";
 import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "../access/access.mjs";
@@ -100,7 +101,8 @@ function setup({ guard, notifier = true, failTasks = false, processor = {}, fail
       identityVerifier: { verify: async (input) => ({ verified: false, subjectId: input.subjectId }) },
       contactSource: { current: async () => ({ role: "DPO", name: "DPO", email: "dpo@example.in", isDpo: true }) },
       purposeId: SECURITY, serviceActorId: "rights-desk", deadlines: { grievance: 30 } })
-    : { update: async (id, change, ctx) => { t.requests.push(["update", id, change, ctx.actorId]); },
+    : { get: async (id) => ({ id, subjectId: "u1", type: "withdrawal", status: "verified" }),          // 31's row, as the desk opened it
+      update: async (id, change, ctx) => { t.requests.push(["update", id, change, ctx.actorId]); },
       close: async (id, outcome, _details, ctx) => { t.requests.push(["close", id, outcome, ctx.actorId]); } };
   const deps = { consentStore: t.consentStore, auditRecorder: t.auditRecorder, authorizationGuard: t.authorizationGuard, clockSource,
     recipientRegister: t.registers.recipientRegister, purposeRegister: t.registers.purposeRegister, processorNotifier: t.processorNotifier,
@@ -410,9 +412,62 @@ test("createWithdrawal refuses to start without the D1 period or a binding; toHt
     recipientRegister: t.registers.recipientRegister, purposeRegister: t.registers.purposeRegister, processorNotifier: t.processorNotifier,
     erasureQueue: t.erasureQueue, alertSink: { raise() {} }, adapter: t.adapter };
   assert.throws(() => createWithdrawal(deps, {}), /confirmWithinHours/);
-  assert.throws(() => createWithdrawal({ ...deps, erasureQueue: undefined }, { confirmWithinHours: 24 }), /erasureQueue/);
+  assert.throws(() => createWithdrawal({ ...deps, processorNotifier: undefined }, { confirmWithinHours: 24 }), /processorNotifier/);
   assert.deepEqual(toHttp(new WithdrawalError(409, "nothing_to_withdraw", "x")), { status: 409, body: { error: "nothing_to_withdraw", message: "x" } });
   assert.equal(toHttp(new Error("db password in message")).body.message.includes("password"), false);
+});
+
+test("T14 confirmWithinHours may be left out only when no consent purpose has a processor; dueBy is then null", async () => {
+  const t = setup();
+  const noProcessors = loadRegisters({ ...REGISTERS, recipientRegister: REGISTERS.recipientRegister.filter((r) => r.role !== "processor"),
+    purposeRegister: REGISTERS.purposeRegister.map((p) => ({ ...p, recipients: p.recipients.filter((r) => r === "partner-school") })) });
+  const deps = { consentStore: t.consentStore, auditRecorder: t.auditRecorder, authorizationGuard: t.authorizationGuard, clockSource: { now: () => t.now },
+    recipientRegister: noProcessors.recipientRegister, purposeRegister: t.registers.purposeRegister, processorNotifier: t.processorNotifier,
+    erasureQueue: t.erasureQueue, alertSink: { raise() {} }, adapter: t.adapter };
+  const w = createWithdrawal(deps, {});                                                               // nothing for D1 to time
+  await grant(t, [["course-offers", "email"]]);
+  const res = await w.withdraw(me(), { purposeId: "course-offers", channel: "email" });
+  assert.deepEqual(res.body.processors, { told: 0, confirmed: 0, open: 0 });
+  assert.ok(t.adapter.all().every((x) => x.dueBy === null));
+  assert.throws(() => createWithdrawal({ ...deps, recipientRegister: t.registers.recipientRegister }, {}), /confirmWithinHours/);
+  assert.throws(() => createWithdrawal(deps, { confirmWithinHours: 0 }), /confirmWithinHours/);   // given, it must be valid
+});
+
+test("T21 before 17 is built (no erasureQueue) the hand-over stays open as erasure_not_wired, alerts, and goes once wired", async () => {
+  const t = setup();
+  const deps = { consentStore: t.consentStore, auditRecorder: t.auditRecorder, authorizationGuard: t.authorizationGuard, clockSource: { now: () => t.now },
+    recipientRegister: t.registers.recipientRegister, purposeRegister: t.registers.purposeRegister, processorNotifier: t.processorNotifier,
+    alertSink: { raise: async (name, d) => { t.alerts.push({ name, ...d }); } }, adapter: t.adapter };
+  const before = createWithdrawal(deps, { confirmWithinHours: 72 });
+  await grant(t, [["product-analytics", "any"]]);
+  assert.equal((await before.withdraw(me(), { purposeId: "product-analytics" })).status, 201);   // the withdrawal itself stands
+  const task = t.adapter.all().find((x) => x.kind === "erasure");
+  assert.deepEqual([task.status, task.lastError], ["open", "erasure_not_wired"]);
+  assert.deepEqual(t.alerts.filter((a) => a.name === ALERTS.handover).map((a) => a.kind), ["erasure"]);
+  const after = createWithdrawal({ ...deps, erasureQueue: t.erasureQueue }, { confirmWithinHours: 72 });   // 17 wired: same task table
+  await after.retryOpen({ actorId: "svc-withdrawal", actorType: "service" });
+  assert.deepEqual([t.adapter.all().find((x) => x.kind === "erasure").status, t.erasures.map((e) => e.classIds)], ["done", [["usage.events"]]]);
+});
+
+test("T21 a rightsRequestId must be an open withdrawal row of this person; anything else is refused and nothing is withdrawn", async () => {
+  const t = setup({ realRegister: true });
+  await grant(t, [["course-offers", "email"]]);
+  const me1 = { actorId: "u1", actorType: "user", requestId: "req-1" };
+  const other = await t.requestRegister.open({ type: "withdrawal", subjectId: "u2", channel: "assisted" }, { actorId: "s1", actorType: "staff" });
+  const access = await t.requestRegister.open({ type: "access", subjectId: "u1", channel: "in-app" }, me1);
+  for (const rid of [other, access, "RQ-NOPE"])
+    await assert.rejects(t.w.withdraw(me(), { purposeId: "course-offers", channel: "email" }, { rightsRequestId: rid }),
+      (e) => e.status === 409 && e.code === "bad_rights_request");
+  assert.equal(await t.consentStore.hasConsent("u1", "course-offers", "email"), true);               // nothing withdrawn
+  assert.equal(t.audit("consent.withdraw", "consent").length, 0);
+});
+
+test("T05 the link key is used as the bytes keyBytes counted: a hex secret is decoded, as 26 stores it", async () => {
+  const links = createWithdrawLinks({ secretStore: { read: async () => LINK_KEY }, clockSource: { now: () => new Date("2026-12-28T10:00:00.000Z") } });
+  const token = await links.sign({ subjectId: "u1", purposeId: "course-offers", channel: "email" });
+  const [payload, sig] = token.split(".");
+  assert.equal(sig, createHmac("sha256", Buffer.from(LINK_KEY, "hex")).update(payload).digest("base64url"));
+  assert.notEqual(sig, createHmac("sha256", LINK_KEY).update(payload).digest("base64url"));
 });
 
 test("T21 through the real requestRegister (31): 03 closes the row when nothing goes to 17, and leaves it to 17 otherwise", async () => {

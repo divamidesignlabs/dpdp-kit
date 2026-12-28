@@ -85,12 +85,12 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `noticeRegistry` | Versioned, hash-pinned privacy notices and their languages, and the record that a person was shown one (`markShown`; what counts as shown: 01 R23) (owner 01) |
 | `consentStore` | Runtime, append-only, tamper-evident consent records. Fields: subjectId, purposeId, channel, `state` (granted / denied / withdrawn / expired), noticeVersion, noticeHash, language, source (direct / consentManager), consentManagerId, `proxy` (true when staff or a representative captured it, with the actor in `actorId` and `actorType`), at, prevHash and rowHash (keyed chain), and for 32 `guardianSubjectId`, `verificationMethod`, `verificationRef`, `verifiedBy`. Full specification: 02 §6. Owner 02 |
 | `recipientRegister` | Register: processors and other fiduciaries that receive data: what, why, country, contract with security clauses. Owner 27 |
-| `disclosureLog` | Runtime: one row per actual disclosure of a person's data to a recipient (subjectId, recipientId, purposeId, data classes, at, `lawfulRequest` flag for s.11(2), `suppressed` flag for r.23(2)). Written by the purpose check at sharing time (04); read by 19 |
+| `disclosureLog` | Runtime: one row per actual disclosure of a person's data to a recipient (subjectId, recipientId, purposeId, data classes, at, `lawfulRequest` flag for s.11(2), `suppressed` flag for r.23(2)). Written by the purpose check at sharing time (04); read by 18 (which recipients to tell of a correction) and 19. One row shape for both: `DisclosureRow` in `utilities/shared-bindings.d.mts`, with `dataClasses` |
 | `subjectProfile` | Runtime: per-person attributes the controls need: `preferredLanguage` (01), `isChild`, `guardedAdult`, `guardianSubjectId` (32) |
 | `retentionSchedule` | Register: retention per data class (owner 17) and per log type (owner 15): legal minimum, ceiling, owner |
 | `erasureQueue` | Hand-over to 17: an erasure job per subject, data class and trigger. 17 applies holds and the r.8(3) minimum, and closes the 31 row a job carries |
 | `legalHoldRegister` | Runtime: holds per subject and ONE data class that block erasure, with reason and end date (owner 17) |
-| `processingLog` | When a person's data class was last processed, other than the r.8(3) retention itself: the start of the r.8(3) year (owner 17, D8) |
+| `processingLog` | When a person's data class was last processed, other than the r.8(3) retention itself: the start of the r.8(3) year (owner 17, D8). Can be read from the audit trail with 17's `processingLogFromAudit`, from events that carry `dataClasses` (see "Processing events" below) |
 | `storeErasers` | One restrict / erase / holds helper per store in `dataInventory`, database stores first (owner 17) |
 | `requestRegister` | Runtime: one row per rights request or grievance (owner 31) |
 | `nominationStore` | Runtime: nominees per person and the reviewed proof of death or incapacity (owner 31, s.14) |
@@ -100,7 +100,7 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `correctionStore` | Runtime: corrected values in every inventory copy, pending reviews, append-only encrypted history, propagation results (owner 18) |
 | `notifier` | Sends email, SMS or in-app messages through a registered channel, in `subjectProfile.preferredLanguage` |
 | `guardianVerifier` | Checks a parent (r.10) or lawful guardian (r.11) before consent is recorded (owner 32; 02 uses it) |
-| `processorNotifier` | Tells processors to stop processing, restrict, erase or correct, and returns their confirmation (03, 17, 18) |
+| `processorNotifier` | Tells processors to stop processing, restrict, erase or correct, and returns their confirmation (03, 17, 18). One object, typed once as `ProcessorNotifier` in `utilities/shared-bindings.d.mts`; each utility uses only its methods. `correct` goes to every recipient of the class, other fiduciaries too |
 | `authorizationGuard` | Server-side permission and scope check (owner 07) |
 | `permissionCatalogue` | Register: versioned permission catalogue and role matrix (owner 07) |
 | `roleStore` | Runtime: role assignments and approval requests, read live (owner 07) |
@@ -156,10 +156,16 @@ Use these exact signatures so the same call reads the same everywhere:
   `groundFor(subjectId, purposeId)` when loading the registers (see 27).
 - `disclosureLog.record(row)`, `.forSubject(subjectId)`.
 - `subjectProfile.get(subjectId)`.
-- `requestRegister.open(input, ctx?, { verified? }?)` returns a `requestId`; `input` is `{ type, subjectId, channel,
-  idempotencyKey?, consentManagerId?, nomineeId? }`. `{ verified: { method, ref? } }` only from a caller that has just
-  run the D4 check itself for the person's own request (19's step-up). Then `.verify(requestId, proof, ctx?)` (calls
-  `identityVerifier` at the row's D4 strength; never stores the proof), `.update(requestId, { status?, handlerId? },
+- `requestRegister.open(input, ctx?, { verified?, onVerified? }?)` returns a `requestId`; `input` is `{ type, subjectId,
+  channel, idempotencyKey?, consentManagerId?, nomineeId? }`. `channel` is one of the D3 intake channels, by default
+  `INTAKE_CHANNELS`: `in-app`, `web-form`, `mailbox`, `email`, `assisted`, `self-service`, `consent-manager`,
+  `nominee`. A request is the person's own, verified by the session, when `ctx.actorId === subjectId`, whatever the
+  `actorType`. `{ verified: { method, ref? } }` only from a caller that has just run the D4 check itself for the
+  person's own request (19's step-up). Then `.verify(requestId, proof, ctx?, { session?, onVerified? }?)` (calls
+  `identityVerifier` at the row's D4 strength with the proof and `session`; never stores either). `onVerified(row,
+  ctx)` is the desk's router (31 R12): it runs once a row is verified and sends it to 17, 18, 19 or 03 (routing table
+  in `utilities/requests/README.md`); controls that open their own rows do not pass it. Also `.listForSubject(subjectId)`
+  and `.provisional` (types whose period is the provisional r.14(3) ceiling while D1 is `TBD`), `.update(requestId, { status?, handlerId? },
   ctx?)` and `.close(requestId, outcome, { reasonCode, basis }?, ctx?)`. `refused` and `partly_fulfilled` need
   `reasonCode` and `basis`; `in_progress`, `fulfilled` and `partly_fulfilled` need a verified requester. Every caller
   passes `ctx` (`auditContext` output, or the job's) on every call. Also `.acknowledgement(requestId)`,
@@ -175,27 +181,34 @@ Use these exact signatures so the same call reads the same everywhere:
 - `legalHoldRegister.place({ subjectId, classId, reason, endsAt, placedBy })`, `.activeFor(subjectId, classId, at?)`,
   `.release(holdId, { by })`; a hold covers one data class (owner 17).
 - `processorNotifier.stop(recipientId, { subjectId, purposeId, channel, noticeId })` (03),
-  `.restrict(recipientId, { subjectId, classId, eraseAfter, noticeId })` and `.erase(recipientId, { subjectId, classId,
-  noticeId })` (17), `.correct(recipientId, { subjectId, classIds, fields, requestId, noticeId })` (18; the host sends
+  `.restrict(recipientId, { subjectId, classId, eraseAfter, noticeId })` (`eraseAfter` null when erasure is not yet
+  due-dated: a TBD retention or an unknown last processing; restrict now, erase only on a later notice) and
+  `.erase(recipientId, { subjectId, classId, noticeId })` (17), `.correct(recipientId, { subjectId, classIds, fields, requestId, noticeId })` (18; the host sends
   the current values). Each returns `{ confirmed, ref? }`: "not confirmed" is `confirmed: false`, never a throw; a
   throw is a transport error. `noticeId` makes a repeat idempotent.
 - `rateLimiter.consume(policyName, key)` returns `{ allowed, retryAfterSeconds? }`. The caller refuses with 429 when
   `allowed === false`; a thrown error with status 429 also refuses (owner 12).
 - `notifier.send(subjectId, templateId, data, { channels? })`.
 - `contactSource.current()` returns `{ role, name, email, phone?, address?, isDpo }`; `email` is required, and every
-  copy (notice, acknowledgement, reply, export) takes only these fields (owner 20).
+  copy (notice, acknowledgement, reply, export) takes only these fields (owner 20). **Migrating from batch 1:** a host
+  that bound a `{ name, email }` contact for 01 or 02 adds `role` and `isDpo` (and `phone`/`address` if published);
+  tests that compared the old object compare the full shape.
 - `noticeRegistry.current(language)` and `.get(version, language)` return `{ version, hash, language, publishedAt,
-  document }`; `.markShown(session, { version, hash })` records `notice.shown` and returns `{ shownNoticeVersion,
+  document, languages, provisional }`; the notice reads retention periods from 17's `retentionSchedule` (one source); `.markShown(session, { version, hash })` records `notice.shown` and returns `{ shownNoticeVersion,
   shownNoticeHash, shownNoticeLanguage }` for the session (what counts as shown: 01 R23); `.publish(actor, contents,
-  ctx?)`, `.sendNotice(ctx, subjectId, reason)`, `.changesSince(version, language)`, `.proofFor(consentRecord)`,
+  ctx?, { allowProvisional? }?)`, `.importVersion(actor, { version, publishedAt, documents }, ctx?)` (a pre-kit notice), `.sendNotice(ctx, subjectId, reason)`, `.changesSince(version, language)`, `.proofFor(consentRecord)`,
   `.checkCoverage()` (owner 01).
 - Withdrawal (03): `withdrawal.withdraw(session, { purposeId, channel? }, { rightsRequestId?, verifiedIdentity? }?)`,
-  `.withdrawAll(session, ctx?)`, `.retryOpen(jobCtx)`, `.confirmStop(noticeId, { ref? }, jobCtx)`.
-- Correction (18): `corrections.submit(session, { changes, reason?, evidenceRefs? }, { rightsRequestId?, channel?,
-  proof? }?)`, `.review(session, requestId, decision)`, `.history(session, subjectId)`, `.propagate(subjectId, fields,
-  { requestId?, batchId? })`. Staff acting for a person open the 31 row on the `assisted` channel and 31 verifies it.
-- Access and download (19): `exportBuilder.exportMine(session)` (self-service: opens the 31 row), `.exportFor(session,
-  subjectId, requestId)` (routed from 31), `.redeem(session, token)`, `.purgeExpired()`.
+  `.withdrawAll(session, ctx?)`, `.retryOpen(jobCtx)`, `.confirmStop(noticeId, { ref? }, jobCtx)`. A `rightsRequestId`
+  must be the person's open `withdrawal` row (409 otherwise).
+- Correction (18): `corrections.submit(session, { changes, reason?, evidenceRefs?, proof? }, { rightsRequestId?,
+  channel?, proof? }?)` (body `proof`: the D3 codes; ctx `proof`: what staff checked, D7), `.review(session, requestId,
+  decision)`, `.history(session, subjectId)`, `.pendingReviews(session)`, `.retryPropagations()`, `.propagate(subjectId,
+  fields, { requestId?, batchId?, recipientIds? })`. Staff acting for a person open the 31 row on the `assisted`
+  channel and 31 verifies it; other requests default to the `in-app` channel.
+- Access and download (19): `exportBuilder.exportMine(session, { proof? }?)` (self-service: opens the 31 row on the
+  `self-service` channel), `.exportFor(session, subjectId, requestId, { proof? }?)` (routed from 31), `.redeem(session,
+  token)`, `.purgeExpired()`. `proof` is the step-up the route collected. A 4xx from 31 passes through unchanged.
 - `secretStore.read(name)`; `assertRequiredSecrets(secretStore, inventory)` at start-up; `secretStore.useSecret(name,
   fn)` refetches once on an auth failure; `secretStore.checkRotation(lastRotated)` raises `secret-rotation-due`; an inventory entry with
   `rotationDays: null` and a `noRotationReason` is skipped (owner 26).
@@ -252,6 +265,8 @@ A control may add optional fields that hold no personal data:
 - `userAgent`;
 - `identifierHash`, from `identifierHasher`;
 - `exportManifestId`, a reference to the stored list of subjectIds an export or bulk read returned;
+- `dataClasses`: the data class ids (from `dataInventory`) an event processed, at most 50; ids, never values. It feeds
+  17's `processingLog` (see "Processing events");
 - `rightsRequestId`: the 31 register id an action serves (17, 18, 19, 03). `requestId` is always the server's HTTP or
   trace request ID from `auditContext`; on `request.*` events 31 also puts the register id in `resourceId`
   (`resourceType: "request"`);
@@ -280,6 +295,13 @@ Never put names, emails, phone numbers, tokens, passwords, OTPs or field values 
 
 Failures use the base type with `outcome: failure` and a `failureCategory` (14). For example, a failed sign-in is
 `auth.signin` with failure `bad_credential`.
+
+**Processing events (for 17's `processingLog`).** An event counts as processing a data class when its `outcome` is
+`success` and it carries that class in `dataClasses`: use, update, disclosure or export of the data. These never
+count, because they are the retention or rights handling itself and would restart the r.8(3) year: `data.restrict`,
+`data.erase`, `request.open`, `request.update`, `request.close` (17's `NOT_PROCESSING_EVENTS`). The host adds
+`dataClasses` where it processes a class (a sign-in that reads `contact.email`, a send to a processor); an event
+without it says nothing about any class.
 
 ## Self, staff and on-behalf access (owner 07)
 

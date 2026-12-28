@@ -19,7 +19,10 @@ export const KEPT_REASONS = Object.freeze(["minimum", "hold", "retention", "purp
 export const PARTIAL_REASONS = Object.freeze(["hold", "retention", "purpose"]);
 /** `reasonCode` of a `partly_fulfilled` close, per kept reason (31 needs a reason and basis). */
 export const REQUEST_REASON_CODES = Object.freeze({ hold: "kept_under_hold", retention: "kept_for_law", purpose: "kept_for_purpose" });
-/** Never erase on doubt: each of these keeps the class and alerts (R07). */
+/**
+ * Never erase on doubt: each of these keeps the class and alerts (R07). The last two are doubts about *when* to erase:
+ * the class is restricted at once all the same (R06). The first two mean the pipeline cannot act on a store at all.
+ */
 export const BLOCK_REASONS = Object.freeze(["unknown_class", "no_eraser", "processing_unknown", "retention_tbd"]);
 /** Store order: database stores first; files, caches and indexes only after every database step succeeded (R15). */
 export const STAGES = Object.freeze(["database", "after-database"]);
@@ -28,6 +31,12 @@ export const DEFAULT_SAFETY_LIMIT = 1000;                                       
 /** resourceType of every data.restrict / data.erase record; resourceId is the data class. */
 export const ERASURE_RESOURCE = "data-class";
 export const TBD_PATTERN = /^TBD — \S/;
+/**
+ * Audit events that are not processing of a data class for the r.8(3) year (D8): this pipeline's own restrict and
+ * erase (the retention itself), and the register's request events (recording a request is not using the data).
+ * Every other successful event that names the class in `dataClasses` counts (conventions.md, "Processing events").
+ */
+export const NOT_PROCESSING_EVENTS = Object.freeze(["data.restrict", "data.erase", "request.open", "request.update", "request.close"]);
 
 const OPAQUE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const isId = (v) => typeof v === "string" && OPAQUE_ID.test(v);
@@ -134,6 +143,32 @@ export function createRetentionSchedule(entries, { purposeNeed } = {}) {
   });
 }
 
+/**
+ * A reference `processingLog` read from 13's audit records: the latest `at` of a successful event whose
+ * `dataClasses` names the class, other than NOT_PROCESSING_EVENTS. `recordsFor(subjectId)` returns the person's
+ * records (in SQL: `SELECT event_type, outcome, at, data_classes FROM audit_records WHERE subject_id = $1`, or push
+ * the whole rule into one `max(at)` query, see README.md). `fallback(subjectId, classId)` answers for a class no record
+ * names (for example the account's creation date); without it the answer is null, and 17 restricts but does not erase.
+ * @param {{ recordsFor: (subjectId: string) => any, fallback?: (subjectId: string, classId: string) => any }} deps
+ */
+export function processingLogFromAudit({ recordsFor, fallback } = {}) {
+  if (typeof recordsFor !== "function") throw new Error("processingLogFromAudit needs recordsFor(subjectId): the person's audit records");
+  return Object.freeze({
+    async lastProcessedAt(subjectId, classId) {
+      let latest = null;
+      for (const r of (await recordsFor(subjectId)) ?? []) {
+        if (r?.subjectId !== undefined && r.subjectId !== subjectId) continue;
+        if (r?.outcome !== "success" || NOT_PROCESSING_EVENTS.includes(r.eventType)) continue;
+        if (!Array.isArray(r.dataClasses) || !r.dataClasses.includes(classId)) continue;
+        const at = toDate(r.at);
+        if (at && (!latest || at > latest)) latest = at;
+      }
+      if (latest) return latest;
+      return fallback ? toDate(await fallback(subjectId, classId)) : null;
+    },
+  });
+}
+
 // ---- 4. legalHoldRegister (R09) --------------------------------------------------------------------------------
 
 /**
@@ -193,7 +228,8 @@ export function createMemoryHoldAdapter() {
  * @param {Record<string, { stage?: "database"|"after-database", restrict: Function, erase: Function, holds: Function }>} deps.storeErasers
  *        one per store name in dataInventory
  * @param {{ restrict: Function, erase: Function }} deps.processorNotifier  `restrict(recipientId, { subjectId, classId,
- *        eraseAfter, noticeId })`, `erase(recipientId, { subjectId, classId, noticeId })`; each returns `{ confirmed, ref? }`
+ *        eraseAfter, noticeId })` (eraseAfter null while the date is unknown), `erase(recipientId, { subjectId, classId,
+ *        noticeId })`; each returns `{ confirmed, ref? }`
  * @param {{ update: Function, close: Function }} deps.requestRegister  31: `update(requestId, { status }, ctx)`,
  *        `close(requestId, outcome, { reasonCode?, basis? }, ctx)`
  * @param {{ send(subjectId: string, templateId: string, data: object, options?: object): any }} deps.notifier
@@ -276,27 +312,36 @@ export function createErasureQueue(deps, options = {}) {
     }
 
     const last = toDate(await processingLog.lastProcessedAt(row.subjectId, row.classId));         // D8
-    if (!last) return block(row, "processing_unknown");
     const hold = await legalHoldRegister.activeFor(row.subjectId, row.classId, now);                 // R09: this class only
-    const need = await retentionSchedule.needFor(row.subjectId, row.classId, { trigger: row.trigger, lastProcessedAt: last, now });
-    if (need && !(toDate(need.until))) return block(row, "retention_tbd");
+    const need = last ? await retentionSchedule.needFor(row.subjectId, row.classId, { trigger: row.trigger, lastProcessedAt: last, now }) : null;
+    // R07: a doubt (when was it last processed? how long must it be kept?) blocks the erase step only. R06: use
+    // stops at once all the same, so a doubt never leaves the class in ordinary use.
+    const doubt = !last ? "processing_unknown" : need && !toDate(need.until) ? "retention_tbd" : null;
 
-    let keep = { until: addOneYear(last), reason: "minimum", basis: "r.8(3)" };                     // R05
-    const holdEnd = toDate(hold?.endsAt);
-    if (holdEnd && later(holdEnd, keep.until) === holdEnd) keep = { until: holdEnd, reason: "hold", basis: hold.id };
-    const needEnd = toDate(need?.until);
-    if (needEnd && later(needEnd, keep.until) === needEnd) keep = { until: needEnd, reason: need.reason, basis: need.basis ?? null };
+    let keep = null;
+    if (!doubt) {
+      keep = { until: addOneYear(last), reason: "minimum", basis: "r.8(3)" };                        // R05
+      const holdEnd = toDate(hold?.endsAt);
+      if (holdEnd && later(holdEnd, keep.until) === holdEnd) keep = { until: holdEnd, reason: "hold", basis: hold.id };
+      const needEnd = toDate(need?.until);
+      if (needEnd && later(needEnd, keep.until) === needEnd) keep = { until: needEnd, reason: need.reason, basis: need.basis ?? null };
+    }
 
-    const base = { keptReason: keep.reason, keptBasis: keep.basis, blockedReason: null, updatedAt: iso(now) };
+    const restricting = doubt !== null || keep.until > now;
     try {
-      if (keep.until > now) {                                                                        // R06: restrict now
-        if (row.restrictedAt) return adapter.update(row.id, { ...base, status: "restricted", notBefore: iso(keep.until) });
-        for (const r of stores) await storeErasers[r.store.name].restrict(row.subjectId, row.classId, r);
-        const confirmations = await tellProcessors(row, "restrict", iso(keep.until));
-        await audit(row, "data.restrict", "success");
-        return adapter.update(row.id, { ...base, status: "restricted", notBefore: iso(keep.until), restrictedAt: iso(now),
-          confirmations: [...(row.confirmations ?? []), ...confirmations], lastError: null });
+      if (restricting) {                                                                             // R06: restrict now
+        let restricted = {};
+        if (!row.restrictedAt) {
+          for (const r of stores) await storeErasers[r.store.name].restrict(row.subjectId, row.classId, r);
+          const confirmations = await tellProcessors(row, "restrict", doubt ? null : iso(keep.until));
+          await audit(row, "data.restrict", "success");
+          restricted = { restrictedAt: iso(now), confirmations: [...(row.confirmations ?? []), ...confirmations], lastError: null };
+        }
+        if (doubt) return block(await adapter.update(row.id, { ...restricted, keptReason: null, keptBasis: null, updatedAt: iso(now) }), doubt);
+        return adapter.update(row.id, { ...restricted, keptReason: keep.reason, keptBasis: keep.basis, blockedReason: null,
+          status: "restricted", notBefore: iso(keep.until), updatedAt: iso(now) });
       }
+      const base = { blockedReason: null, updatedAt: iso(now) };
       for (const r of stores) {                                                                      // R11, R15
         try { await storeErasers[r.store.name].erase(row.subjectId, row.classId, r); } catch { throw stepError("store_failed", r.store.name); }
       }
@@ -310,7 +355,7 @@ export function createErasureQueue(deps, options = {}) {
       const category = error.category ?? "step_failed";
       const attempts = (row.attempts ?? 0) + 1;
       await alert("erasure-step-failed", { jobId: row.id, classId: row.classId, category, store: error.store ?? null, attempts });
-      try { await audit(row, keep.until > now ? "data.restrict" : "data.erase", "failure", category); } catch { /* recorder alerts itself */ }
+      try { await audit(row, restricting ? "data.restrict" : "data.erase", "failure", category); } catch { /* recorder alerts itself */ }
       return adapter.update(row.id, { attempts, lastError: category, updatedAt: iso(now) });           // stays open, retried
     }
   }
@@ -341,7 +386,7 @@ export function createErasureQueue(deps, options = {}) {
   }
 
   const summary = (r) => ({ jobId: r.id, classId: r.classId, trigger: r.trigger, status: r.status, notBefore: r.notBefore ?? null,
-    keptReason: r.keptReason ?? null, keptBasis: r.keptBasis ?? null, blockedReason: r.blockedReason ?? null, lastError: r.lastError ?? null });
+    restrictedAt: r.restrictedAt ?? null, keptReason: r.keptReason ?? null, keptBasis: r.keptBasis ?? null, blockedReason: r.blockedReason ?? null, lastError: r.lastError ?? null });
 
   async function request(job) {                                                                      // R01
     const j = validateJob(job);

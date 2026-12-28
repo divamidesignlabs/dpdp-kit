@@ -69,13 +69,19 @@ const refuse = (status, code, message) => new CorrectionError(status, code, mess
 // ---- 3. Field rules (correctionFieldRules: D1, D2, D4, D5, D6) ------------------------------------------------
 
 /**
- * Validate and freeze `correctionFieldRules` against `dataInventory` (27). Every field the inventory lists must have a
- * rule, so no personal data can be refused for lack of a route (R04); a rule for a field the inventory does not list
- * is refused, so the allow-list stays the inventory's (R09).
+ * Validate and freeze `correctionFieldRules` against `dataInventory` (27). Every field of a correctable class must have
+ * a rule. Every other inventory field gets an automatic rule: review, not editable here, corrected by its source owner,
+ * so no personal data can be refused for lack of a route (R04). A rule for a field the inventory does not list is
+ * refused, so the allow-list stays the inventory's (R09).
+ * @param options `correctableClasses`: the classes whose every field needs a written rule (default: the classes the
+ *   rules name). `defaultKeyId`: the secretStore key for automatic rules (default: the rules' key, when they use one).
+ *   `sourceOwners`: `{ [classId]: owner }` for automatic rules. A field name that is not an identifier (a log line, a
+ *   free-text description) is allowed in a class that is not correctable; it gets no rule and cannot be requested by name.
  */
-export function loadFieldRules(rules, dataInventory) {
+export function loadFieldRules(rules, dataInventory, options = {}) {
   const bad = (msg) => { throw new Error(`correctionFieldRules: ${msg}`); };
   if (!isPlain(rules)) bad("must be an object of field name to rule");
+  if (!isPlain(options)) bad("options must be an object");
   const classes = new Set(dataInventory.classes());
   const out = new Map();
   for (const [field, r] of Object.entries(rules)) {
@@ -100,8 +106,30 @@ export function loadFieldRules(rules, dataInventory) {
       signIn: r.signIn === true, evidence: r.evidence === true, sourceOwner: r.sourceOwner ?? null, maxBytes, stores: Object.freeze(stores),
     }));
   }
-  const missing = unique(dataInventory.list().flatMap((row) => row.fields.filter((f) => out.get(f)?.classId !== row.class).map((f) => `${row.class}/${f}`)));
+  const named = new Set([...out.values()].map((r) => r.classId));
+  const correctable = new Set(options.correctableClasses ?? named);
+  for (const c of correctable) if (!classes.has(c)) bad(`correctableClasses: ${c} is not in dataInventory`);
+  const missing = unique(dataInventory.list().filter((row) => correctable.has(row.class))
+    .flatMap((row) => row.fields.filter((f) => out.get(f)?.classId !== row.class).map((f) => `${row.class}/${f}`)));
   if (missing.length) bad(`dataInventory fields with no rule (route them to review, D2): ${missing.join(", ")}`);
+  // Automatic rules for every other class: review, editable false, so the reviewer records a correction made at the source.
+  const auto = dataInventory.list().filter((row) => !correctable.has(row.class))
+    .flatMap((row) => row.fields.filter((f) => FIELD.test(f) && !out.has(f)).map((f) => [f, row.class]));
+  if (auto.length) {
+    const ruleKeys = unique([...out.values()].map((r) => r.keyId));
+    const keyId = options.defaultKeyId ?? (ruleKeys.length === 1 ? ruleKeys[0] : undefined);
+    if (typeof keyId !== "string" || !OPAQUE.test(keyId)) bad("options.defaultKeyId must name a secretStore key for the automatic rules (D6)");
+    const owners = options.sourceOwners ?? {};
+    for (const [field, classId] of auto) {
+      if (out.has(field)) continue;                     // the same name in two classes: the first class routes it
+      const stores = unique(dataInventory.byClass(classId).filter((row) => row.fields.includes(field)).map((row) => row.store.name));
+      out.set(field, Object.freeze({
+        field, classId, route: "review", validate: (v) => v, keyId, reviewersNeeded: 1, editable: false, signIn: false, evidence: false,
+        sourceOwner: typeof owners[classId] === "string" ? owners[classId] : null, maxBytes: LIMITS.valueBytes, stores: Object.freeze(stores),
+        automatic: true,
+      }));
+    }
+  }
   return Object.freeze({ get: (field) => out.get(field) ?? null, fields: () => [...out.keys()] });
 }
 
@@ -205,11 +233,16 @@ export function createCorrections(deps, options = {}) {
     contactSource, clockSource, secretStore, alertSink, rateLimiter, recipientRegister, disclosureLog, processorNotifier,
     identityVerifier, erasureQueue,
   } = deps ?? {};
-  const { purposeId, allowAssisted = true, historyValues = "encrypted", propagateTo = "all", evidenceClassId } = options;
+  const { purposeId, allowAssisted = true, historyValues = "encrypted", propagateTo = "all", evidenceClassId,
+    channel: defaultChannel = "in-app", resourceType = "correction" } = options;
+  const directPurposeId = options.directPurposeId ?? purposeId;
   const required = { correctionFieldRules: rules, correctionStore: store, authorizationGuard: guard, auditRecorder, requestRegister,
     notifier, contactSource, clockSource, secretStore, alertSink, rateLimiter };
   for (const [name, v] of Object.entries(required)) if (!v) throw new Error(`corrections needs ${name}`);
   if (typeof purposeId !== "string" || !OPAQUE.test(purposeId)) throw new Error("corrections needs options.purposeId: the purposeRegister id rights requests are handled under");
+  if (typeof directPurposeId !== "string" || !OPAQUE.test(directPurposeId)) throw new Error("options.directPurposeId must be a purposeRegister id");
+  if (typeof resourceType !== "string" || !TOKEN.test(resourceType)) throw new Error("options.resourceType must be a short lowercase token");
+  if (typeof defaultChannel !== "string" || !TOKEN.test(defaultChannel)) throw new Error("options.channel must be one of 31's D3 intake channels");
   if (!["encrypted", "none"].includes(historyValues)) throw new Error("historyValues must be encrypted or none (D6)");
   if (!["all", "internal"].includes(propagateTo)) throw new Error("propagateTo must be all or internal (D8)");
   if (propagateTo === "all" && (!recipientRegister || !processorNotifier)) throw new Error("D8 'all' needs recipientRegister and processorNotifier");
@@ -234,21 +267,31 @@ export function createCorrections(deps, options = {}) {
   const requireSession = (s, needSubject) => {
     if (!s?.actorId || (needSubject && !s.subjectId)) throw refuse(401, "unauthenticated", "sign in first");
   };
-  /** D3: identityVerifier.verify at `contact-change`; it must confirm this person. The proof is passed on, never stored. */
+  /**
+   * D3: identityVerifier.verify at `contact-change`; it must confirm this person. `proof` is `{ field, value, codes,
+   * requestId?, sourceAddress? }`: `codes` is the body's `proof` (the codes sent to the current and the new contact),
+   * passed on as given and never stored.
+   */
   const verifyContactChange = async (subjectId, proof) => {
     const res = await identityVerifier.verify({ subjectId, strength: VERIFY_METHODS.contactChange, proof });
     if (res?.verified !== true || (res.subjectId ?? subjectId) !== subjectId) throw refuse(403, "verification_required", "confirm identity first");
   };
   const audit = (tx, e) => auditRecorder.write(tx, { purposeId, ...e });
 
-  /** Value, every inventory copy, history and the data.update event in the caller's transaction (R11, R12, R13). */
+  /**
+   * Value, every inventory copy, history and the data.update event in the caller's transaction (R11, R12, R13). A field
+   * the app cannot edit (D2, `editable: false`) is corrected at the source by its owner: it gets a history entry, and
+   * no write and no data.update field here. Returns the fields corrected at the source.
+   */
   async function writeChanges(tx, { subjectId, requestId, items, requesterId, requesterType, reviewerIds, reason, actorId, actorType, trace }) {
     const at = now();
     const k = historyValues === "encrypted" ? await keys(items.map((i) => rules.get(i.field).keyId)) : null;
+    const atSource = [];
     for (const it of items) {
       const rule = rules.get(it.field);
       const old = await store.readValue(tx, subjectId, it.field);
-      for (const name of rule.stores) await store.writeValue(tx, { store: name, subjectId, field: it.field, value: it.value });
+      if (rule.editable) for (const name of rule.stores) await store.writeValue(tx, { store: name, subjectId, field: it.field, value: it.value });
+      else atSource.push(it.field);
       const aad = aadOf(subjectId, it.field, requestId, at);
       await store.appendHistory(tx, {
         requestId, subjectId, field: it.field, kind: isEmpty(old) ? "complete" : it.kind,
@@ -256,9 +299,13 @@ export function createCorrections(deps, options = {}) {
         keyId: k ? rule.keyId : null, reason, requesterId, requesterType, reviewerIds, at,
       });
     }
-    await audit(tx, { eventType: "data.update", outcome: "success", actorId, actorType, subjectId, resourceType: "correction",
-      ...(requestId ? { resourceId: requestId, rightsRequestId: requestId } : {}),                        // the 31 row it serves
-      changedFields: items.map((i) => i.field), ...trace });                                             // names, never values
+    const written = items.map((i) => i.field).filter((f) => !atSource.includes(f));
+    if (written.length)
+      await audit(tx, { eventType: "data.update", outcome: "success", actorId, actorType, subjectId, resourceType,
+        purposeId: requestId ? purposeId : directPurposeId,                                               // a plain edit: its own purpose
+        ...(requestId ? { resourceId: requestId, rightsRequestId: requestId } : {}),                      // the 31 row it serves
+        changedFields: written, ...trace });                                                              // names, never values
+    return atSource;
   }
 
   /**
@@ -266,14 +313,15 @@ export function createCorrections(deps, options = {}) {
    * bound, otherwise every recipient registered for the class. `processorNotifier.correct` gets field names and class
    * ids; the host sends the current values. Each result is recorded with its `noticeId`; a failure alerts, and the
    * host's retry job calls `propagate` again with the recorded fields and `batchId`, so the recipient sees the same
-   * `noticeId` and can ignore a repeat.
+   * `noticeId` and can ignore a repeat (`retryPropagations` does this for every failed row, one recipient at a time).
    */
-  async function propagate(subjectId, fields, { requestId = null, batchId = requestId ?? randomUUID() } = {}) {
+  async function propagate(subjectId, fields, { requestId = null, batchId = requestId ?? randomUUID(), recipientIds: only } = {}) {
     if (propagateTo !== "all") return [];
     const classIds = unique(fields.map((f) => rules.get(f).classId));
-    const recipientIds = disclosureLog
-      ? unique((await disclosureLog.forSubject(subjectId)).filter((r) => (r.classIds ?? []).some((c) => classIds.includes(c))).map((r) => r.recipientId))
+    const found = disclosureLog
+      ? unique((await disclosureLog.forSubject(subjectId)).filter((r) => (r.dataClasses ?? []).some((c) => classIds.includes(c))).map((r) => r.recipientId))
       : unique(classIds.flatMap((c) => recipientRegister.list({ dataClasses: c }).map((r) => r.id)));
+    const recipientIds = only ? found.filter((r) => only.includes(r)) : found;
     const results = [];
     for (const recipientId of recipientIds) {
       const recipient = recipientRegister.get(recipientId);
@@ -308,7 +356,9 @@ export function createCorrections(deps, options = {}) {
    * A person (or staff for them, D7) asks to correct, complete or update fields. Direct fields are applied now;
    * review fields become one pending request (R04: never refused at intake).
    * @param session the server-side session; `subjectId` is the person whose data changes, never from the body
-   * @param body `{ changes: [{ field, value, kind? }], reason?, evidenceRefs? }`; nothing else is read
+   * @param body `{ changes: [{ field, value, kind? }], reason?, evidenceRefs?, proof? }`; nothing else is read. `proof`:
+   *             the D3 codes for a sign-in detail, passed to identityVerifier and never stored
+   * `ctx.channel` must be one of 31's D3 intake channels (default `options.channel`, "in-app").
    * @param ctx `{ rightsRequestId?, channel?, proof? }`: the requestId when 31 already opened the row; for staff acting
    *            for the person (D7), the identity proof they collected, which 31's requestRegister.verify checks at the
    *            `assisted` strength and never stores
@@ -328,12 +378,12 @@ export function createCorrections(deps, options = {}) {
     }
     const changes = parseChanges(body, rules);                                                            // R09
     for (const c of changes)                                                                              // R07, D3
-      if (rules.get(c.field).signIn) await verifyContactChange(subjectId, { field: c.field, value: c.value, ...trace });
+      if (rules.get(c.field).signIn) await verifyContactChange(subjectId, { field: c.field, value: c.value, codes: body?.proof ?? null, ...trace });
     const evidence = evidenceRefs(body?.evidenceRefs);
     if (changes.some((c) => rules.get(c.field).evidence) && !evidence.length) throw refuse(400, "evidence_required", "this change needs a supporting document");
     const given = ctx.rightsRequestId ?? null;
     if (given !== null && (typeof given !== "string" || !OPAQUE.test(given))) throw refuse(400, "bad_request_id", "unknown request reference");
-    const channel = assisted ? ASSISTED_CHANNEL : typeof ctx.channel === "string" && TOKEN.test(ctx.channel) ? ctx.channel : "web";
+    const channel = assisted ? ASSISTED_CHANNEL : typeof ctx.channel === "string" && TOKEN.test(ctx.channel) ? ctx.channel : defaultChannel;
 
     const direct = changes.filter((c) => rules.get(c.field).route === "direct");
     const review = changes.filter((c) => rules.get(c.field).route === "review");
@@ -397,16 +447,17 @@ export function createCorrections(deps, options = {}) {
       const declined = {};
       for (const r of reviews) for (const [f, c] of Object.entries(r.declineFields)) declined[f] ??= c;    // applied only if every reviewer approved it
       const toApply = p.changes.filter((c) => !declined[c.field]);
+      let atSource = [];
       if (toApply.length) {
         const k = await keys(toApply.map((c) => c.keyId));
         const items = toApply.map((c) => ({ field: c.field, kind: c.kind, value: open(k.get(c.keyId), c.value, aadOf(p.subjectId, c.field, requestId)) }));
-        await writeChanges(tx, { subjectId: p.subjectId, requestId, items, requesterId: p.requesterId, requesterType: p.requesterType,
+        atSource = await writeChanges(tx, { subjectId: p.subjectId, requestId, items, requesterId: p.requesterId, requesterType: p.requesterType,
           reviewerIds: approvers, reason: p.reason, actorId: reviewerId, actorType, trace });
       }
       const status = !toApply.length ? "declined" : toApply.length < fields.length ? "partly_applied" : "applied";
       await store.updatePending(tx, requestId, { reviews, status, decidedAt: now() });
       const notes = reviews.map((r) => r.note).filter(Boolean);
-      return { waiting: false, p, status, applied: toApply.map((c) => c.field),
+      return { waiting: false, p, status, applied: toApply.map((c) => c.field), atSource,
         declined: Object.entries(declined).map(([field, reasonCode]) => ({ field, reasonCode, note: notes.at(-1) ?? null })) };
     });
 
@@ -421,10 +472,11 @@ export function createCorrections(deps, options = {}) {
     const propagation = result.applied.length ? await propagate(result.p.subjectId, result.applied, { requestId }) : [];
     const template = { applied: TEMPLATES.done, partly_applied: TEMPLATES.partly, declined: TEMPLATES.declined }[result.status];
     await notifier.send(result.p.subjectId, template, {                                                  // R14, R15
-      reference: requestId, outcome, fields: result.applied, declined: result.declined, contact: await contactSource.current() });
+      reference: requestId, outcome, fields: result.applied, atSource: result.atSource, declined: result.declined, contact: await contactSource.current() });
     if (result.p.evidenceRefs.length)            // R17, D5: 17 erases uploads. No requestId: this request is closed, 17 must not close it again
       await erasureQueue.request({ subjectId: result.p.subjectId, classIds: [evidenceClassId], trigger: EVIDENCE_TRIGGER });
-    return { status: 200, body: { reference: requestId, outcome, applied: result.applied, declined: result.declined, propagation } };
+    // atSource: approved fields the source owner corrects (D2); the app recorded the decision and wrote nothing.
+    return { status: 200, body: { reference: requestId, outcome, applied: result.applied, atSource: result.atSource, declined: result.declined, propagation } };
   }
 
   /**
@@ -454,7 +506,34 @@ export function createCorrections(deps, options = {}) {
     return out;
   }
 
-  return { submit, review, history, propagate };
+  /**
+   * The review queue (18-k): pending requests, oldest first, for the reviewer role. Field names, requester, reason and
+   * reviews so far; never the proposed values, which stay sealed until `review` applies them.
+   */
+  async function pendingReviews(session) {
+    requireSession(session, false);
+    await guard.require(actorOf(session), PERMISSIONS.review, undefined, { ...traceOf(session), purposeId });
+    return (await store.listPending()).map((p) => ({
+      requestId: p.requestId, subjectId: p.subjectId, requesterId: p.requesterId, requesterType: p.requesterType, reason: p.reason,
+      evidenceRefs: p.evidenceRefs, reviewersNeeded: p.reviewersNeeded, reviewerIds: p.reviews.map((r) => r.reviewerId), at: p.at,
+      fields: p.changes.map((c) => ({ field: c.field, kind: c.kind, sourceOwner: rules.get(c.field)?.sourceOwner ?? null })),
+    }));
+  }
+
+  /**
+   * The retry job (R13): sends each still-failed propagation again, to that recipient only, with its recorded
+   * `batchId`, so the recipient sees the same `noticeId`. Run it on a schedule; each attempt is recorded again.
+   */
+  async function retryPropagations() {
+    const out = [];
+    for (const row of await store.failedPropagations()) {
+      const [r] = await propagate(row.subjectId, row.fields, { requestId: row.requestId, batchId: row.batchId, recipientIds: [row.recipientId] });
+      out.push({ noticeId: row.noticeId, recipientId: row.recipientId, status: r?.status ?? "failed" });
+    }
+    return out;
+  }
+
+  return { submit, review, history, propagate, pendingReviews, retryPropagations };
 }
 
 // ---- 7. In-memory correctionStore -------------------------------------------------------------------------------
@@ -497,7 +576,15 @@ export function createMemoryCorrectionStore({ primary = "main", values = {}, fai
       state.history.push(freeze({ id: state.nextId++, ...entry }));
     },
     history: async (subjectId) => state.history.filter((h) => h.subjectId === subjectId).map(copy),
+    /** Status "pending", oldest first. */
+    listPending: async () => [...state.pending.values()].filter((p) => p.status === "pending").sort((a, b) => a.at.localeCompare(b.at)).map(copy),
     async recordPropagation(row) { propagations.push(freeze(row)); },
+    /** The latest record of each noticeId, where that record failed. */
+    failedPropagations: async () => {
+      const latest = new Map();
+      for (const p of propagations) latest.set(p.noticeId, p);
+      return [...latest.values()].filter((p) => p.status === "failed").map(copy);
+    },
     /** Test helpers. */
     value: (store, subjectId, field) => state.values[store]?.[subjectId]?.[field] ?? null,
     propagations: () => propagations.map(copy),

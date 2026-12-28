@@ -2,6 +2,11 @@
 // Keep in step with corrections.mjs. corrections.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
+import type { DisclosureLog, DisclosureRow, ProcessorNotifier as SharedProcessorNotifier, ProcessorReceipt, CorrectNotice } from "../shared-bindings.mjs";
+export type { DisclosureLog, DisclosureRow, ProcessorReceipt, CorrectNotice };
+/** The shared processorNotifier (conventions): 18 calls only `correct`, which goes to every recipient of the class. */
+export type ProcessorNotifier = Pick<SharedProcessorNotifier, "correct">;
+
 export type Route = "direct" | "review";
 export type Kind = "correct" | "complete" | "update";
 export type DeclineReason = "data_accurate" | "data_complete" | "data_current";
@@ -73,6 +78,8 @@ export interface FieldRule {
   readonly maxBytes: number;
   /** Every `dataInventory` store that holds the field (D8 internal copies). */
   readonly stores: readonly string[];
+  /** true for a rule `loadFieldRules` made for a class that is not correctable (review, not editable here). */
+  readonly automatic?: true;
 }
 export interface FieldRules {
   get(field: string): FieldRule | null;
@@ -84,7 +91,19 @@ export interface InventoryLookup {
   byClass(classId: string): readonly { readonly class: string; readonly fields: readonly string[]; readonly store: { readonly name: string } }[];
   list(): readonly { readonly class: string; readonly fields: readonly string[] }[];
 }
-export declare function loadFieldRules(rules: Record<string, FieldRuleInput>, dataInventory: InventoryLookup): FieldRules;
+export interface FieldRuleOptions {
+  /** Classes whose every inventory field needs a written rule. Default: the classes the rules name. */
+  correctableClasses?: readonly string[];
+  /** secretStore key for the automatic rules. Default: the rules' key, when they all use one. */
+  defaultKeyId?: string;
+  /** Who corrects each non-correctable class at its source, for the automatic rules. */
+  sourceOwners?: Record<string, string>;
+}
+/**
+ * Every other inventory field gets an automatic rule (review, editable false). A field name that is not an identifier
+ * is allowed in a class that is not correctable: it gets no rule.
+ */
+export declare function loadFieldRules(rules: Record<string, FieldRuleInput>, dataInventory: InventoryLookup, options?: FieldRuleOptions): FieldRules;
 
 export declare function parseChanges(body: unknown, fieldRules: FieldRules): { field: string; value: CorrectionValue; kind: "correct" | "update" }[];
 export interface Decision {
@@ -175,7 +194,11 @@ export interface CorrectionStore<Tx = unknown> {
   /** INSERT only: history is append-only. */
   appendHistory(tx: Tx, entry: HistoryEntryInput): Promise<unknown>;
   history(subjectId: string): Promise<HistoryEntry[]>;
+  /** Requests with status "pending", oldest first (the review queue). */
+  listPending(): Promise<PendingCorrection[]>;
   recordPropagation(row: PropagationRecord): Promise<unknown>;
+  /** For each noticeId, its latest record, where that record failed (the retry job). */
+  failedPropagations(): Promise<PropagationRecord[]>;
 }
 
 export interface MemoryCorrectionStore extends CorrectionStore<object> {
@@ -198,7 +221,8 @@ export interface CorrectionAuditEvent {
   actorId: string;
   actorType: ActorType;
   subjectId: string;
-  resourceType: "correction";
+  /** options.resourceType, default "correction". */
+  resourceType: string;
   resourceId?: string;
   purposeId: string;
   changedFields?: readonly string[];
@@ -235,8 +259,6 @@ export interface IdentityVerifier {
     verified: boolean; subjectId?: string; method?: string; ref?: string;
   }>;
 }
-/** The shared processorNotifier receipt: never thrown for "not confirmed". */
-export interface ProcessorReceipt { confirmed: boolean; ref?: string }
 export type ErasureTrigger = "withdrawal" | "purpose_end" | "objection" | "field_removed" | "request" | "inactivity";
 
 export interface CorrectionDeps<Tx = unknown> {
@@ -264,15 +286,14 @@ export interface CorrectionDeps<Tx = unknown> {
   rateLimiter: RateLimiter;
   /** `loadRegisters(...).recipientRegister` (27). Needed for D8 "all". */
   recipientRegister?: RecipientLookup;
-  /** Narrows D8 to recipients this person's data actually went to (04). */
-  disclosureLog?: { forSubject(subjectId: string): Promise<readonly { recipientId: string; classIds?: readonly string[] }[]> };
+  /** Narrows D8 to recipients this person's data actually went to (04): the shared DisclosureRow, `dataClasses` read. */
+  disclosureLog?: DisclosureLog;
   /**
-   * Needed for D8 "all". `{ confirmed: false }` (or a thrown transport error) is recorded as failed and alerts; the
-   * host sends the current values of `fields`. `noticeId` makes a repeat idempotent.
+   * Needed for D8 "all": the shared processorNotifier, `correct` only. It goes to every recipient of the class, other
+   * fiduciaries as well as processors (s.8(3)). `{ confirmed: false }` (or a thrown transport error) is recorded as
+   * failed and alerts; the host sends the current values of `fields`. `noticeId` makes a repeat idempotent.
    */
-  processorNotifier?: {
-    correct(recipientId: string, notice: { subjectId: string; classIds: string[]; fields: string[]; requestId: string | null; noticeId: string }): Promise<ProcessorReceipt>;
-  };
+  processorNotifier?: ProcessorNotifier;
   /** Needed for D3 (`strength: "contact-change"`). D7 goes through `requestRegister.verify` instead. */
   identityVerifier?: IdentityVerifier;
   /** Needed for D5 evidence: `trigger: "purpose_end"`, no requestId (the request is already closed). */
@@ -290,6 +311,12 @@ export interface CorrectionOptions {
   propagateTo?: "all" | "internal";
   /** D5: the data class of evidence uploads, handed to erasureQueue once decided. */
   evidenceClassId?: string;
+  /** The 31 D3 intake channel a request opened here gets when `ctx.channel` is absent. Default "in-app". */
+  channel?: string;
+  /** The data.update record's resourceType. Default "correction". */
+  resourceType?: string;
+  /** purposeId of a direct edit made outside a rights request (no 31 row). Default `purposeId`. */
+  directPurposeId?: string;
 }
 
 /** The server-side session; `requestId` and `sourceAddress` from `auditContext.fromRequest(req)` (13). */
@@ -305,6 +332,8 @@ export interface SubmitBody {
   changes: { field: string; value: CorrectionValue; kind?: "correct" | "update" }[];
   reason?: string;
   evidenceRefs?: string[];
+  /** D3: the codes sent to the current and the new contact, passed to identityVerifier as `proof.codes`; never stored. */
+  proof?: unknown;
 }
 export interface ReviewBody {
   decision: "approve" | "decline";
@@ -323,10 +352,26 @@ export interface Corrections {
   }>;
   review(session: CorrectionSession, requestId: string, body: ReviewBody | unknown): Promise<
     | { status: 202; body: { reference: string; state: "awaiting_second_review" } }
-    | { status: 200; body: { reference: string; outcome: Outcome; applied: string[]; declined: Declined[]; propagation: PropagationResult } }
+    | { status: 200; body: { reference: string; outcome: Outcome; applied: string[]; atSource: string[]; declined: Declined[]; propagation: PropagationResult } }
   >;
   history(session: CorrectionSession, subjectId: string): Promise<ReadableHistoryEntry[]>;
-  /** A retry passes the recorded `requestId` and `batchId`. */
-  propagate(subjectId: string, fields: string[], options?: { requestId?: string | null; batchId?: string }): Promise<PropagationResult>;
+  /** A retry passes the recorded `requestId` and `batchId`; `recipientIds` limits it to those recipients. */
+  propagate(subjectId: string, fields: string[], options?: { requestId?: string | null; batchId?: string; recipientIds?: string[] }): Promise<PropagationResult>;
+  /** The review queue, for the reviewer role. Never the proposed values. */
+  pendingReviews(session: CorrectionSession): Promise<PendingReview[]>;
+  /** Resend every still-failed propagation to its recipient, same noticeId. */
+  retryPropagations(): Promise<{ noticeId: string; recipientId: string; status: "confirmed" | "failed" }[]>;
+}
+export interface PendingReview {
+  requestId: string;
+  subjectId: string;
+  requesterId: string;
+  requesterType: ActorType;
+  reason: string | null;
+  evidenceRefs: string[];
+  reviewersNeeded: 1 | 2;
+  reviewerIds: string[];
+  at: string;
+  fields: { field: string; kind: "correct" | "update"; sourceOwner: string | null }[];
 }
 export declare function createCorrections<Tx = unknown>(deps: CorrectionDeps<Tx>, options: CorrectionOptions): Corrections;

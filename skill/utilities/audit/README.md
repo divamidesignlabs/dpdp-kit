@@ -38,6 +38,9 @@ Each line is enforced in `audit.mjs` and proved by the test named in brackets.
   `role.assign` and `role.revoke` only (07). `oldValue`, `newEmail` and other value-like keys are still refused (T07).
 - `rightsRequestId` (an opaque ID) is the 31 `requestRegister` id an action serves (17, 18, 19, 03). `requestId` is
   always the server's HTTP/trace request ID from `auditContext`; the two are never swapped (T07).
+- `dataClasses` (a list of at most `LIMITS.dataClasses` data class ids from `dataInventory`) names the classes an
+  action touched. 17's `processingLogFromAudit` reads it to find when a class was last processed; conventions.md,
+  "Processing events", lists which events count (T07).
 - A `config.change` with `resourceType: "audit-config"` raises `audit-config-changed` (T06).
 - `data.list` and `data.export` must carry `filter`, `rowCount`, and `subjectIds` or an `exportManifestId` (D1).
   Filter keys are kept; values are kept only for keys listed in `nonPersonalFilterKeys`, the rest are `[withheld]`.
@@ -257,7 +260,7 @@ CREATE TABLE audit_records (
   at TIMESTAMPTZ(3) NOT NULL,
   changed_fields JSONB, failure_category TEXT, prior_failures INTEGER, user_agent TEXT, identifier_hash TEXT,
   export_manifest_id TEXT, filter JSONB, row_count INTEGER, subject_ids JSONB,
-  old_roles JSONB, new_roles JSONB, requested_by TEXT, rights_request_id TEXT,
+  old_roles JSONB, new_roles JSONB, requested_by TEXT, rights_request_id TEXT, data_classes JSONB,
   CHECK ((actor_type = 'system') = (actor_id = 'unattributed')),
   CHECK (actor_id <> 'anonymous' OR actor_type = 'user')
 );
@@ -298,7 +301,7 @@ CREATE TABLE IF NOT EXISTS audit_records (
   actor_type TEXT NOT NULL CHECK (actor_type IN ('user', 'staff', 'service', 'system')),
   subject_id TEXT, resource_type TEXT NOT NULL, resource_id TEXT, purpose_id TEXT, request_id TEXT,
   source_address TEXT, at TEXT NOT NULL, rights_request_id TEXT,
-  details TEXT,                                                     -- details: JSON of the other optional fields
+  details TEXT,                                                     -- details: JSON of the other optional fields (dataClasses too)
   CHECK ((actor_type = 'system') = (actor_id = 'unattributed')),
   CHECK (actor_id <> 'anonymous' OR actor_type = 'user')
 );

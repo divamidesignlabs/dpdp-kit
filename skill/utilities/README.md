@@ -37,7 +37,10 @@ Do not edit a utility inside a host project's `dpdp-kit/` submodule. Fix it in t
    - `<subject>.test.mjs`: the tests;
    - `README.md`: how to wire it (import path, bindings, SQL, driver notes).
    Add another file only when a reviewer cannot follow the code without it. Kit-level checks that bind several
-   utilities together live in this folder (`integration.test.mjs`, `integration.check.mts`).
+   utilities together live in this folder (`integration.test.mjs`, `integration.check.mts`), with
+   `shared-bindings.d.mts`: types only, the binding shapes several utilities share (`ProcessorNotifier`,
+   `DisclosureRow`), which their `.d.mts` files import and re-export. No `.mjs` imports anything at run time. Copying
+   a utility that uses it into a project? Copy `shared-bindings.d.mts` beside its folder.
 2. **Plain JavaScript, no dependencies.** Node 18 or later and the standard library only. `.mjs` makes it an ES module
    in any project. After changing the code or its types, run the type check in the utility's README (a `tsc
    --strict` run on the `.d.mts` and a check that every export is declared).
@@ -65,8 +68,10 @@ const authorizationGuard = createAuthorizationGuard({ catalogue, roleStore, scop
   clockSource, securityPurposeId: "security-monitoring" });                          // 07; the purpose is in the register
 const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, sessionStore, clockSource,
   securityPurposeId: "security-monitoring" });
-const noticeRegistry = createNoticeRegistry({ adapter: noticeAdapter, ...registers, contactSource, authorizationGuard,
-  auditRecorder, alertSink, clockSource, notifier }, { noticePurposeId, links });   // 01
+const retentionSchedule = createRetentionSchedule(retentionScheduleFile);           // 17: one source of periods
+const noticeRegistry = createNoticeRegistry({ adapter: noticeAdapter, purposeRegister: registers.purposeRegister,
+  recipientRegister: registers.recipientRegister, retentionSchedule, contactSource, authorizationGuard,
+  auditRecorder, alertSink, clockSource, notifier }, { noticePurposeId, links });   // 01: states 17's periods
 const consentStore = createConsentStore({ adapter: consentAdapter, secretStore, alertSink, clockSource });   // 02
 const consent = createConsentCapture({ consentStore, noticeRegistry, authorizationGuard, auditRecorder, clockSource,
   purposeRegister: registers.purposeRegister });
@@ -81,7 +86,8 @@ const withdrawal = createWithdrawal({ consentStore, auditRecorder, authorization
   erasureQueue, requestRegister, notifier, adapter: withdrawalAdapter }, { confirmWithinHours: D1_HOURS });   // 03
 const corrections = createCorrections({ correctionFieldRules, correctionStore, authorizationGuard, auditRecorder,
   requestRegister, notifier, contactSource, clockSource, secretStore, alertSink, rateLimiter, processorNotifier,
-  identityVerifier, erasureQueue, recipientRegister: registers.recipientRegister }, { purposeId: rightsPurposeId });   // 18
+  identityVerifier, erasureQueue, disclosureLog, recipientRegister: registers.recipientRegister },
+  { purposeId: rightsPurposeId });                                                  // 18
 const exportBuilder = createAccessExport({ identityVerifier, authorizationGuard, rateLimiter, requestRegister,
   auditRecorder, clockSource, alertSink, ...registers, disclosureLog, contactSource, storeReaders },
   { purposeId: rightsPurposeId });                                                  // 19
@@ -94,15 +100,20 @@ The host bindings these share have one shape each (`reference/conventions.md`, "
 `identityVerifier.verify({ subjectId, strength, proof?, session? })` → `{ verified, subjectId?, method?, ref? }`;
 `rateLimiter.consume(policyName, key)` → `{ allowed, retryAfterSeconds? }`; `processorNotifier.stop / restrict / erase /
 correct(recipientId, { ..., noticeId })` → `{ confirmed, ref? }`; `contactSource.current()` → `{ role, name, email,
-phone?, address?, isDpo }`. 31's `requestRegister` is called with `ctx` on every call; an audit record's `requestId` is
+phone?, address?, isDpo }`. Type `processorNotifier` and `disclosureLog` once with `ProcessorNotifier` and
+`DisclosureLog` from `shared-bindings.d.mts` and pass the same objects to 03, 17, 18 and 19. A request opened by any
+utility uses one of 31's default `INTAKE_CHANNELS` (18: `in-app`, 19: `self-service`, staff: `assisted`), and the desk
+routes verified requests with `onVerified` (`requests/README.md`, "Routing"). 31's `requestRegister` is called with `ctx` on every call; an audit record's `requestId` is
 the HTTP request ID, and `rightsRequestId` names the 31 row an action serves.
 
 - `integration.test.mjs` wires all eleven this way with in-memory adapters and proves the contracts fit: every event
   carries a `purposeId`, role changes carry old and new roles, an on-behalf read is refused when the audit store is
   down, and lists are audited by the caller with `rowCount`. For batch 2: the real notice registry's `markShown`
   feeds consent capture; a withdrawal through the desk goes to the real erasure queue, whose `runErasure` closes the
-  31 row; a self-service download and a staff-assisted, reviewed correction each verify and close a real 31 row; and
-  refusals carry a reason and basis.
+  31 row; a self-service download and a staff-assisted, reviewed correction each verify and close a real 31 row;
+  refusals carry a reason and basis; staff download their own data self-service with a step-up proof; a 31 refusal
+  reaches the export caller unchanged; the notice states 17's retention periods; a verified erasure request is routed
+  to 17 by `onVerified`; and one disclosure log feeds 18 and 19, with 18's sealed history withheld from 19's file.
 - `integration.check.mts` is the same wiring in strict TypeScript, with no cast. After changing any `.d.mts`, run:
 
 ```bash

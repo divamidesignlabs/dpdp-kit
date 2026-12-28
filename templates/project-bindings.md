@@ -73,7 +73,7 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `noticeRegistry`, `purposeRegister`, `dataInventory`, `recipientRegister`, `retentionSchedule`, `subjectProfile`, `contactSource`, `notifier`, `authorizationGuard`, `auditRecorder`, `auditContext`, `alertSink`, `clockSource`
+Shared: `noticeRegistry`, `purposeRegister`, `recipientRegister`, `retentionSchedule`, `subjectProfile`, `contactSource`, `notifier`, `authorizationGuard`, `auditRecorder`, `auditContext`, `alertSink`, `clockSource`
 
 
 Decisions:

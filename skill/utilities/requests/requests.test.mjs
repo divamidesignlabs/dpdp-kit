@@ -1,8 +1,9 @@
 // Control 31 verification cases (section 9) that a unit test can prove. Each name starts with its T-ID.
 // Run: node --test skill/utilities/requests/requests.test.mjs
 // Every test writes through the REAL auditRecorder (../audit/) with its default options, so a field it would
-// refuse fails here. Host-tested: T02 (each D3 channel end to end), T04 (published means, identifier and period),
-// T08 (rate limit from 12), T14 (routing to 19, 18, 17 and 03), T20 (nominee add, change, revoke in nominationStore).
+// refuse fails here. Host-tested: T02 (each D3 channel end to end; the channel list is unit-tested), T04 (published
+// means, identifier and period), T08 (rate limit from 12), T14 (routing to 19, 18, 17 and 03 end to end; the onVerified
+// hand-off is unit-tested), T20 (nominee add, change, revoke in nominationStore).
 // The host also renders the T16 and T18 replies and decides the s.7 ground for T19.
 
 import assert from "node:assert/strict";
@@ -10,7 +11,7 @@ import { test } from "node:test";
 import { createAuditContext, createAuditRecorder, createMemoryAdapter as createAuditAdapter } from "../audit/audit.mjs";
 import { loadRegisters } from "../registers/registers.mjs";
 import {
-  ASSISTED_CHANNEL, DEFAULT_ESCALATION, createMemoryAdapter, createRequestRegister, newReference, resolveDeadlines, toHttp,
+  ASSISTED_CHANNEL, DEFAULT_ESCALATION, INTAKE_CHANNELS, createMemoryAdapter, createRequestRegister, newReference, resolveDeadlines, toHttp,
 } from "./requests.mjs";
 
 const PURPOSE = "rights-requests";
@@ -20,7 +21,7 @@ const T0 = Date.parse("2026-12-01T00:00:00.000Z");
 const DAY = 24 * 60 * 60 * 1000;
 const PROOF = { otp: "481516-proof-value" };
 
-function setup({ deadlines = { grievance: 30, access: 20 }, nominees = {}, contact = CONTACT, verifyResult } = {}) {
+function setup({ deadlines = { grievance: 30, access: 20 }, nominees = {}, contact = CONTACT, verifyResult, channels } = {}) {
   const alerts = [];
   const verifierCalls = [];
   let t = T0;
@@ -42,7 +43,7 @@ function setup({ deadlines = { grievance: 30, access: 20 }, nominees = {}, conta
   };
   const register = createRequestRegister({
     adapter, clockSource, auditRecorder, alertSink, identityVerifier, nominationStore, deadlines,
-    contactSource: { current: async () => contact }, purposeId: PURPOSE, serviceActorId: DESK,
+    contactSource: { current: async () => contact }, purposeId: PURPOSE, serviceActorId: DESK, ...(channels ? { channels } : {}),
   });
   const records = (type) => auditAdapter.records().filter((r) => !type || r.eventType === type);
   return { register, adapter, auditAdapter, alerts, verifierCalls, records, setTime: (ms) => { t = ms; } };
@@ -84,10 +85,10 @@ test("T03 only conventions types, statuses and outcomes; moves follow the lifecy
   assert.deepEqual([row.status, row.outcome], ["closed", "withdrawn_by_requester"]);
 });
 
-test("T05 the grievance period is required, at most 90 days, never TBD, and is the value the register uses", async () => {
+test("T05 the grievance period is required, at most 90 days, and is the value the register uses", async () => {
   assert.throws(() => resolveDeadlines({}), /grievance is not set/);
-  assert.throws(() => resolveDeadlines({ grievance: "TBD — owner" }), /owner must set/);
   assert.throws(() => resolveDeadlines({ grievance: 91 }), /r\.14\(3\) allows at most 90/);
+  assert.throws(() => resolveDeadlines({ grievance: "TBD" }), /whole number of days/);          // not the TBD — owner form
   assert.throws(() => resolveDeadlines({ grievance: 30, appeal: 10 }), /not a request type/);
   assert.throws(() => setup({ deadlines: { grievance: 120 } }), /at most 90/);
   const d = setup({ deadlines: { grievance: 90, access: 20 } });
@@ -97,6 +98,41 @@ test("T05 the grievance period is required, at most 90 days, never TBD, and is t
   const id = await d.register.open({ type: "grievance", subjectId: "u1", channel: "in-app" }, self("u1"));
   const row = await d.register.get(id);
   assert.equal(Date.parse(row.dueAt) - Date.parse(row.receivedAt), d.register.periods().grievance * DAY);
+});
+
+test("T05 a TBD grievance period runs provisionally at the r.14(3) ceiling, marked and alerted; a TBD type of its own is refused", async () => {
+  const d = setup({ deadlines: { grievance: "TBD — DPO", access: 20, erasure: "TBD — counsel" } });
+  assert.deepEqual([d.register.periods().grievance, d.register.periods().correction, d.register.periods().access, d.register.periods().erasure],
+    [90, 90, 20, null]);
+  assert.deepEqual([...d.register.provisional].sort(), ["correction", "grievance", "nomination", "nominee_action", "objection", "withdrawal"]);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(d.alerts, [{ name: "request-period-provisional", provisional: [...d.register.provisional], refused: ["erasure"] }]);
+  const g = await d.register.open({ type: "grievance", subjectId: "u1", channel: "in-app" }, self("u1"));
+  const row = await d.register.get(g);
+  assert.equal(row.provisional, true);
+  assert.equal(Date.parse(row.dueAt) - Date.parse(row.receivedAt), 90 * DAY);
+  assert.equal((await d.register.acknowledgement(g)).provisional, true);
+  const a = await d.register.open({ type: "access", subjectId: "u1", channel: "in-app" }, self("u1"));
+  assert.equal((await d.register.get(a)).provisional, false);                                  // its own decided period
+  await rejectsWith(d.register.open({ type: "erasure", subjectId: "u1", channel: "in-app" }, self("u1")), 503, "period_not_set");
+  assert.equal(d.adapter._rows().length, 2);
+  const decided = setup();
+  assert.deepEqual(decided.register.provisional, []);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(decided.alerts, []);
+});
+
+test("T02 only D3 channels open a row; the default list holds every channel the kit's utilities use", async () => {
+  const d = setup();
+  for (const channel of INTAKE_CHANNELS) {
+    const input = { type: "grievance", subjectId: "u1", channel, ...(channel === "consent-manager" ? { consentManagerId: "cm-1" } : {}) };
+    await d.register.open(input, channel === ASSISTED_CHANNEL ? staff("s1") : job);
+  }
+  assert.equal(d.adapter._rows().length, INTAKE_CHANNELS.length);
+  await rejectsWith(d.register.open({ type: "grievance", subjectId: "u1", channel: "fax" }, job), 400, "unknown_channel");
+  const kiosk = setup({ channels: [...INTAKE_CHANNELS, "kiosk"] });
+  await kiosk.register.open({ type: "grievance", subjectId: "u1", channel: "kiosk" }, job);
+  assert.throws(() => setup({ channels: [] }), /channels/);
 });
 
 test("T06 a signed-out person files a grievance, gets a reference, and the identity check binds the subject", async () => {
@@ -141,10 +177,10 @@ test("T09 erasure needs a step-up check before anyone acts; the proof is never s
   // signed in, own request: the session is the D4 check for a correction; a step-up made by the caller counts only at that level
   const c = await d.register.open({ type: "correction", subjectId: "u1", channel: "in-app" }, self("u1"));
   assert.equal((await d.register.get(c)).verificationMethod, "session");
-  const staffFiled = await d.register.open({ type: "correction", subjectId: "u1", channel: "phone" }, staff("s1"));
+  const staffFiled = await d.register.open({ type: "correction", subjectId: "u1", channel: "email" }, staff("s1"));
   assert.equal((await d.register.get(staffFiled)).verifiedAt, null);     // staff-assisted: OTP to the person (D4)
   await rejectsWith(d.register.open({ type: "erasure", subjectId: "u1", channel: "in-app" }, self("u1"), { verified: { method: "session" } }), 403, "identity_unverified");
-  await rejectsWith(d.register.open({ type: "erasure", subjectId: "u1", channel: "phone" }, staff("s1"), { verified: { method: "otp" } }), 403, "identity_unverified");
+  await rejectsWith(d.register.open({ type: "erasure", subjectId: "u1", channel: "email" }, staff("s1"), { verified: { method: "otp" } }), 403, "identity_unverified");
   const pre = await d.register.open({ type: "erasure", subjectId: "u1", channel: "self-service" }, self("u1"), { verified: { method: "step-up", ref: "su-1" } });
   await d.register.close(pre, "fulfilled", {}, self("u1"));
   assert.equal((await d.register.get(pre)).verificationRef, "su-1");
@@ -156,6 +192,18 @@ test("T09 erasure needs a step-up check before anyone acts; the proof is never s
   await d.register.close(assisted, "fulfilled", {}, staff("r1"));
   await rejectsWith(d.register.open({ type: "correction", subjectId: "u1", channel: ASSISTED_CHANNEL }, self("u1")), 403, "assisted_needs_staff");
   await rejectsWith(d.register.open({ type: "correction", channel: ASSISTED_CHANNEL }, staff("s1")), 400, "bad_subject");
+  // an employee filing about her own record is staff and still files for herself: own request, session-verified
+  const ownStaff = await d.register.open({ type: "correction", subjectId: "s1", channel: "in-app" }, staff("s1"));
+  const own = await d.register.get(ownStaff);
+  assert.deepEqual([own.signedIn, own.verificationMethod], [true, "session"]);
+  const ownStep = await d.register.open({ type: "access", subjectId: "s1", channel: "self-service" }, staff("s1"), { verified: { method: "step-up" } });
+  assert.equal((await d.register.get(ownStep)).verificationMethod, "step-up");
+  // the server session reaches identityVerifier with the proof, for a step-up; neither is stored
+  const stepped = await d.register.open({ type: "erasure", subjectId: "u1", channel: "in-app" }, self("u1"));
+  const session = { actorId: "u1", stepUpAt: "2026-12-01T00:00:00.000Z" };
+  await d.register.verify(stepped, PROOF, self("u1"), { session });
+  assert.equal(d.verifierCalls.at(-1).session, session);
+  assert.ok(!JSON.stringify([d.adapter._rows(), d.records()]).includes("stepUpAt"));
   // a verifier that confirms a different person does not verify this request
   const other = setup({ verifyResult: () => ({ verified: true, subjectId: "u2" }) });
   const id2 = await other.register.open({ type: "access", subjectId: "u1", channel: "in-app" }, self("u1"));
@@ -215,6 +263,34 @@ test("T13 the owning control updates and closes the same row by its requestId", 
   assert.deepEqual(d.records().map((r) => [r.eventType, r.actorId]), [
     ["request.open", "u1"], ["request.update", "u1"], ["request.update", "erasure-worker"], ["request.close", "erasure-worker"]]);
   await assert.rejects(d.register.close(id, "fulfilled", job), TypeError);   // context passed where details belong
+});
+
+test("T14 onVerified hands a verified row to the router once, after commit; a failed route alerts and keeps the row", async () => {
+  const d = setup();
+  const routed = [];
+  const onVerified = async (row, ctx) => { routed.push([row.requestId, row.type, row.verificationMethod, ctx.actorId]); };
+  const corr = await d.register.open({ type: "correction", subjectId: "u1", channel: "in-app", idempotencyKey: "k-1" }, self("u1"), { onVerified });
+  await d.register.open({ type: "correction", subjectId: "u1", channel: "in-app", idempotencyKey: "k-1" }, self("u1"), { onVerified });   // repeat
+  const er = await d.register.open({ type: "erasure", subjectId: "u1", channel: "in-app" }, self("u1"), { onVerified });              // step-up: not yet
+  assert.deepEqual(routed, [[corr, "correction", "session", "u1"]]);
+  await rejectsWith(d.register.verify(er, { otp: "wrong" }, self("u1"), { onVerified }), 403);
+  await d.register.verify(er, PROOF, self("u1"), { onVerified });
+  assert.deepEqual(routed.at(-1), [er, "erasure", "step-up", "u1"]);
+  assert.equal(routed.length, 2);
+  const failing = async () => { throw Object.assign(new Error("17 down"), { code: "erasure_unavailable" }); };
+  const g = await d.register.open({ type: "grievance", subjectId: "u2", channel: "in-app" }, self("u2"), { onVerified: failing });
+  assert.equal((await d.register.get(g)).verificationMethod, "session");
+  assert.deepEqual(d.alerts, [{ name: "request-routing-failed", requestId: g, type: "grievance", code: "erasure_unavailable" }]);
+});
+
+test("T10 listForSubject returns one person's rows, newest first", async () => {
+  const d = setup();
+  const a = await d.register.open({ type: "access", subjectId: "u1", channel: "in-app" }, self("u1"));
+  await d.register.open({ type: "access", subjectId: "u2", channel: "in-app" }, self("u2"));
+  d.setTime(T0 + DAY);
+  const b = await d.register.open({ type: "grievance", subjectId: "u1", channel: "in-app" }, self("u1"));
+  assert.deepEqual((await d.register.listForSubject("u1")).map((r) => r.requestId), [b, a]);
+  assert.deepEqual(await d.register.listForSubject("not an id"), []);
 });
 
 test("T15 every change writes request.open, .update or .close with canonical fields, in the same transaction", async () => {

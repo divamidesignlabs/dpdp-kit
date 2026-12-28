@@ -5,7 +5,7 @@ Plain JavaScript, no dependencies, Node 18 or later.
 
 | File | What it is |
 |---|---|
-| `erasure.mjs` | `erasureQueue` (request, job runner, scheduled run, replay), `legalHoldRegister`, the data-class side of `retentionSchedule`, in-memory adapters |
+| `erasure.mjs` | `erasureQueue` (request, job runner, scheduled run, replay), `legalHoldRegister`, the data-class side of `retentionSchedule`, `processingLogFromAudit`, in-memory adapters |
 | `erasure.d.mts` | TypeScript types for `erasure.mjs`: no `allowJs` and no hand-written types needed |
 | `erasure.test.mjs` | One test per verification case a unit test can prove, named by T-ID |
 | `README.md` | This page |
@@ -20,17 +20,19 @@ four fields are read.
 
 For each class, the runner (`runErasure(job)` now, or `runDue()` on a schedule) does this, in order:
 
-1. **Never erase on doubt (R07).** The row is `blocked` and `erasure-needs-decision` is raised when the class is not
-   in `dataInventory`, a store has no eraser, `processingLog` cannot say when it was last processed, or
-   `retentionSchedule` has no row or a `TBD — owner` for it. A blocked request goes `on_hold` in 31. Blocked rows are
-   checked again on every run.
+1. **Never erase on doubt (R07), never keep using on doubt (R06).** The row is `blocked` and `erasure-needs-decision`
+   is raised when the class is not in `dataInventory`, a store has no eraser, `processingLog` cannot say when it was
+   last processed, or `retentionSchedule` has no row or a `TBD — owner` for it. The last two are doubts about *when*
+   to erase, not about whether use stops: the class is **restricted at once** (step 4, with `eraseAfter: null` to
+   processors) and only the erase step waits. A class with no inventory row or no eraser cannot be acted on and is only
+   blocked. A blocked request goes `on_hold` in 31. Blocked rows are checked again on every run.
 2. **Inactivity (R18).** The first run sends `notifier.send(subjectId, "inactivity-erasure-warning", { eraseAfter })`
    once per person, and nothing is erased until 48 hours later. `cancelInactivity(subjectId)` on a login, contact or
    use of rights cancels it.
 3. **How long to keep (R05, R09).** Keep until the latest of: one year from the last processing (r.8(3), D8); the
    end of an active hold on **this** class; the date `retentionSchedule.needFor` returns for another law or the
    specified purpose.
-4. **Inside that date (R06):** every store's `restrict`, then `processorNotifier.restrict(..., { eraseAfter })` for
+4. **Inside that date, or while it is unknown (R06):** every store's `restrict`, then `processorNotifier.restrict(..., { eraseAfter })` for
    each processor that received the class, then `data.restrict`. The row is `restricted` with `notBefore`,
    `keptReason` (`minimum`, `hold`, `retention`, `purpose`) and `keptBasis`.
 5. **After it (R11, R15):** every store's `erase`, database stores first and `stage: "after-database"` stores (files,
@@ -49,7 +51,11 @@ D6 limit (default: the higher of 1,000 and twice the 30-day daily average). A dr
 changes nothing.
 
 `replay({ since })` runs after a backup restore (D4). It erases again every class erased since the backup was taken,
-checks every store, and writes `data.erase`. Run it before the restored database takes traffic.
+checks every store, and writes `data.erase`. Run it before the restored database takes traffic. **The erasure list
+must come from outside the backup:** if `erasure_jobs` lives in the database you restore, the restored copy predates
+the erasures and lists none of them. Keep the queue tables in a database that is not restored with the personal
+data, or copy each erased row (`id, subject_id, class_id, erased_at`) to an append-only store outside it, and point
+the queue adapter's `erasedSince` at that copy for the replay.
 
 ## Wire it up
 
@@ -84,7 +90,15 @@ await erasureQueue.runDue();
 
 `erasurePurposeId` must be a purpose in `purposeRegister` (for example kind `legal`, ground `s.7(…)` for the law
 relied on). It is the `purposeId` of every `data.restrict` and `data.erase` record; the factory refuses to start if
-it is missing.
+it is missing. **01 interaction:** a new purpose in `purposeRegister` is part of the privacy notice, so 01's
+`publish` asks for its text (`purposes.<id>.purpose` and `.uses`) and its data classes, and the release check fails
+until you republish. Add the purpose and its notice text in the same change, for example "Keeping your data for the
+minimum time the law requires, then erasing it".
+
+**Who calls `request`:** 03 for a withdrawal (it resolves the classes itself); 31's verify route for an erasure
+request, through its `onVerified` router (`../requests/README.md`, "Routing"), with `trigger: "request"`, the
+`requestId`, and the classes of the person's consent and s.7(a) purposes from `purposeRegister.classesOnlyFor`;
+04 for a purpose end or objection; 05 when a field is removed; your inactivity job (D7).
 
 | Binding | Called as |
 |---|---|
@@ -92,9 +106,9 @@ it is missing.
 | `recipientRegister` | `list({ role: "processor", dataClasses: classId })`. `loadRegisters(...).recipientRegister` fits as it is |
 | `legalHoldRegister` | `activeFor(subjectId, classId, at)`. Use `createLegalHoldRegister` |
 | `retentionSchedule` | `needFor(subjectId, classId, { trigger, lastProcessedAt, now })`. Use `createRetentionSchedule` |
-| `processingLog` | `lastProcessedAt(subjectId, classId)`: last processing of that class other than the r.8(3) retention itself (D8), or `null` |
+| `processingLog` | `lastProcessedAt(subjectId, classId)`: last processing of that class other than the r.8(3) retention itself (D8), or `null`. `processingLogFromAudit` below builds one from the audit records |
 | `storeErasers` | `{ [storeName]: { stage?, restrict, erase, holds } }`, one per store in `dataInventory`. Each method idempotent |
-| `processorNotifier` | `restrict(recipientId, { subjectId, classId, eraseAfter, noticeId })` and `erase(recipientId, { subjectId, classId, noticeId })`, each returning `{ confirmed, ref? }`. `noticeId` is `<jobId>:restrict` or `<jobId>:erase`, so a retried instruction can be de-duplicated |
+| `processorNotifier` | `restrict(recipientId, { subjectId, classId, eraseAfter, noticeId })` and `erase(recipientId, { subjectId, classId, noticeId })`, each returning `{ confirmed, ref? }`. `eraseAfter` is `null` while the erase date is unknown. `noticeId` is `<jobId>:restrict` or `<jobId>:erase`, so a retried instruction can be de-duplicated. The one shared `ProcessorNotifier` type (`../shared-bindings.d.mts`, re-exported here) also carries 03's `stop` and 18's `correct`: write one object and pass it to all three |
 | `requestRegister` | `update(requestId, { status }, ctx)` and `close(requestId, outcome, { reasonCode, basis }, ctx)`, with `ctx` the erasure service. The 31 utility's register fits as it is. A refused call raises `erasure-request-update-failed`, leaves the row unclosed, and is tried again when one of the request's classes runs again; until then the desk closes it by hand |
 | `notifier` | `send(subjectId, "inactivity-erasure-warning", { eraseAfter })` |
 | `auditRecorder` | `write(event)`. The 13 recorder with its defaults fits as it is. Each `data.restrict` / `data.erase` names the 31 row it serves in `rightsRequestId` (`requestId` is an HTTP trace ID; a job has none) |
@@ -111,12 +125,43 @@ it is missing.
 ]
 ```
 
-`retainDays` counts from the last processing. A number needs a `basis`. A class with no row, or a TBD, is kept and
-blocked. Log retention rows belong to 15.
+`retainDays` counts from the last processing. A number needs a `basis`. `null` is a decision: no law or control needs
+the class past the r.8(3) minimum. `"TBD — owner"` means the period is not decided yet (D3's default): the class is
+restricted at once and kept, never erased, until the owner sets it. A class with no row counts as TBD. Log retention
+rows belong to 15. 01's notice reads its retention text from this same schedule (`retentionSchedule.get(classId)`):
+there is one source of periods, keyed by data class.
+
+### processingLog from the audit trail (D8)
+
+`processingLogFromAudit({ recordsFor, fallback? })` is a reference `processingLog`: the latest `at` of a successful
+audit record (13) whose `dataClasses` names the class, ignoring `NOT_PROCESSING_EVENTS` (this pipeline's own
+`data.restrict` / `data.erase`, which are the retention itself, and `request.*`). Pass `dataClasses` on the events
+that use a class (reads, updates, exports, disclosures; conventions.md "Processing events"). `fallback(subjectId,
+classId)` answers for a class no record names, for example the account's creation date; without it the answer is
+`null` and the class is restricted but never erased.
+
+```js
+const processingLog = processingLogFromAudit({
+  recordsFor: (subjectId) => auditDb.all(
+    "SELECT event_type AS eventType, outcome, at, subject_id AS subjectId, data_classes AS dataClasses FROM audit_records WHERE subject_id = ?",
+    subjectId).map((r) => ({ ...r, dataClasses: JSON.parse(r.dataClasses ?? "null") })),
+  fallback: (subjectId) => accounts.createdAt(subjectId),
+});
+// Or in one PostgreSQL query: SELECT max(at) FROM audit_records WHERE subject_id = $1 AND outcome = 'success'
+//   AND data_classes ? $2 AND event_type NOT IN ('data.restrict','data.erase','request.open','request.update','request.close')
+```
 
 **storeErasers.** `restrict` moves the rows to the restricted store or role (D2). `erase` does the D1 method in every
 copy: all object versions, cache keys, search documents, analytics and exports. `holds` searches the store again for
 this person's data of this class, so a soft-delete flag is found as a leftover.
+
+**One row, several classes.** An eraser is per store, called per class with the inventory row (`row.fields` lists
+that class's columns). When one table row holds several classes (a `users` row with name, email and phone), erase or
+restrict only that class's columns: copy the values to the restricted store, then set each column to `NULL`, or, for
+a `NOT NULL` or `UNIQUE` column, to a placeholder that holds no personal data and is unique per row (for example
+`erased-<jobId>` or `restricted-<opaque id>@erased.invalid`). The row stays as a pseudonymous key for the classes
+still held; `holds` treats a placeholder as gone. Delete the row itself only with its last class. Readers that show
+the person's data (19) must skip placeholders and restricted columns, not show them as current values.
 
 ## Transactions
 
@@ -176,8 +221,39 @@ CREATE TABLE legal_holds (
 CREATE INDEX legal_holds_lookup ON legal_holds (subject_id, class_id);
 ```
 
-Times are ISO-8601 UTC text, so `not_before <= $1` compares as the utility does. In SQLite, store `request_ids` and
-`confirmations` as JSON text and use `json_each` in `forRequest`.
+Times are ISO-8601 UTC text, so `not_before <= $1` compares as the utility does.
+
+**SQLite** (better-sqlite3 or `node:sqlite`). `insertIfAbsent` needs no `ON CONFLICT` target: on the serial queue
+(see "Transactions"), `SELECT` the open row for (subject, class, trigger) and `INSERT` only when there is none; the
+partial unique index still refuses a second open row.
+
+```sql
+CREATE TABLE IF NOT EXISTS erasure_jobs (
+  id TEXT PRIMARY KEY, subject_id TEXT NOT NULL, class_id TEXT NOT NULL,
+  trigger TEXT NOT NULL CHECK (trigger IN ('withdrawal','purpose_end','objection','field_removed','request','inactivity')),
+  request_ids TEXT NOT NULL DEFAULT '[]',                                  -- JSON array
+  status TEXT NOT NULL CHECK (status IN ('pending','restricted','blocked','erased','cancelled')),
+  not_before TEXT, kept_reason TEXT CHECK (kept_reason IN ('minimum','hold','retention','purpose')), kept_basis TEXT,
+  blocked_reason TEXT, restricted_at TEXT, warned_at TEXT, erased_at TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, confirmations TEXT NOT NULL DEFAULT '[]',   -- JSON array
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS erasure_jobs_open ON erasure_jobs (subject_id, class_id, trigger)
+  WHERE status IN ('pending','restricted','blocked');
+CREATE INDEX IF NOT EXISTS erasure_jobs_due ON erasure_jobs (status, not_before);
+CREATE TABLE IF NOT EXISTS erasure_request_outcomes (
+  request_id TEXT PRIMARY KEY, outcome TEXT NOT NULL CHECK (outcome IN ('fulfilled','partly_fulfilled'))
+);
+CREATE TABLE IF NOT EXISTS legal_holds (
+  id TEXT PRIMARY KEY, subject_id TEXT NOT NULL, class_id TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK (length(CAST(reason AS BLOB)) BETWEEN 1 AND 200),       -- bytes, as octet_length
+  ends_at TEXT NOT NULL, placed_by TEXT NOT NULL, placed_at TEXT NOT NULL, released_at TEXT, released_by TEXT
+);
+CREATE INDEX IF NOT EXISTS legal_holds_lookup ON legal_holds (subject_id, class_id);
+```
+
+`forRequest(requestId)`: `SELECT * FROM erasure_jobs WHERE EXISTS (SELECT 1 FROM json_each(erasure_jobs.request_ids)
+WHERE value = ?)`. Parse `request_ids` and `confirmations` with `JSON.parse` in the adapter.
 
 Only the pipeline's database role may `DELETE` from personal-data tables; no `ON DELETE CASCADE` reaches them (R16,
 T14 in the host).
@@ -202,6 +278,6 @@ To check the wiring, compile a file that passes `createAuditRecorder(...)`, `loa
 
 Port `erasure.mjs` and every test in `erasure.test.mjs`, keeping each T-ID in the test name.
 
-Not included, and tested in the host: the 31 refusal for data held only on another ground (T03), app routes
+Not included, and tested in the host: routing a verified 31 erasure request here (31's `onVerified`), the 31 refusal for data held only on another ground (T03), app routes
 returning nothing for restricted data (T04), real store deletes in file versions, caches and indexes (T05), a real
 backup restore (T12), the grep for cascades and hand-run deletes (T14), and processor contracts.

@@ -73,9 +73,8 @@ const links = createWithdrawLinks({ secretStore, clockSource });     // D5, key 
 const send = (res, fn) => fn().then(({ status, body }) => res.status(status).json(body),
   (error) => { const { status, body } = toHttp(error); res.status(status).json(body); });
 const sessionOf = (req) => {
-  const { requestId, sourceAddress } = auditContext.fromRequest(req);        // 13
-  const { subjectId, actorId, actorType } = req.session;                    // server session, never the body
-  return { subjectId, actorId, actorType, requestId, sourceAddress };
+  const { actorId, actorType, requestId, sourceAddress } = auditContext.fromRequest(req);   // 13: the server session
+  return { subjectId: actorId, actorId, actorType, requestId, sourceAddress };              // own route: never the body
 };
 
 // Beside every grant and in privacy settings: same screen, same sign-in, one button (R01, R02).
@@ -87,10 +86,14 @@ app.get("/api/consents/history", (req, res) => send(res, async () => ({ status: 
 
 // Assisted channel (D6): staff session, identity checked first. Shape of the result: see "Bindings".
 app.post("/api/staff/subjects/:subjectId/consents/withdraw", (req, res) => send(res, async () => {
-  const verifiedIdentity = await identityVerifier.verify({ subjectId: req.params.subjectId, strength: "assisted",
-    proof: req.body.verification });                                       // { verified, subjectId }; the proof is never stored
-  return withdrawal.withdraw({ ...sessionOf(req), subjectId: req.params.subjectId }, req.body, { verifiedIdentity });
+  const session = { ...sessionOf(req), subjectId: req.params.subjectId };
+  // checkedBy is the signed-in staff member from the session, never a body field: staff cannot claim another checked
+  const proof = { ...req.body.verification, checkedBy: session.actorId };
+  const verifiedIdentity = await identityVerifier.verify({ subjectId: session.subjectId, strength: "assisted", proof });
+  return withdrawal.withdraw(session, req.body, { verifiedIdentity });       // the proof is never stored
 }));
+// Through the rights desk (31): pass the row. It must be this person's open "withdrawal" row (409 otherwise).
+//   withdrawal.withdrawAll(session, { rightsRequestId: row.requestId })     -- see ../requests/README.md "Routing"
 
 // Link in a message (D5): GET shows the page, never withdraws. The page's confirm button POSTs the token.
 app.post("/api/consents/withdraw-by-link", (req, res) => send(res, async () => {
@@ -116,19 +119,20 @@ moment of use (R13). That check, not this utility, is what makes the app stop.
 |---|---|
 | `consentStore` | `latest`, `hasConsent`, `history`, `appendAll(rows, { onAppended })`. `createConsentStore(...)` (02) as it is |
 | `auditRecorder` | `write(tx, event)` inside the transaction; `write(event)` for processor notices. The 13 recorder with its defaults |
-| `authorizationGuard` | `require(actorId, "consent:write" \| "consent:read", subjectId, { requestId, sourceAddress })`. The 07 guard. Add both permissions to the catalogue with `self: true, event: null`; give `consent:write` only to the D6 staff role. Who counts as a child's guardian is the host guard's rule (32) |
+| `authorizationGuard` | `require(actorId, "consent:write" \| "consent:read", subjectId, { requestId, sourceAddress })`. The 07 guard. Add both permissions to the catalogue with `self: true, event: null`; give `consent:write` only to the D6 staff role. 02's assisted capture checks the same permission, so that role may also record a grant for a person when 02's `allowAssisted` is on: decide both together, or keep 02's `allowAssisted` off. Who counts as a child's guardian is the host guard's rule (32) |
 | `purposeRegister` | `get(id)`, `list()`, `classesOnlyFor(subjectId, purposeId)`. `loadRegisters(..., { groundFor })` (27); `groundFor` should read `consentStore.hasConsent` for consent purposes |
 | `recipientRegister` | `list({ role: "processor", purposeIds: purposeId })`. From `loadRegisters` (27) |
-| `processorNotifier` | `stop(recipientId, { subjectId, purposeId, channel, noticeId })` returns `{ confirmed, ref? }`; it never throws for "not confirmed", only for a transport error. Send `noticeId` on, so the processor can ignore a repeat and confirm later through `confirmStop`. The same object can carry 17's `restrict` and `erase` |
-| `erasureQueue` | `request({ subjectId, classIds, trigger: "withdrawal", requestId? })` returns `{ jobIds, created }` (17). The 17 utility fits as it is; `jobIds` is stored on the task. Any other answer is a failed hand-over: it alerts and is retried |
+| `processorNotifier` | The shared `ProcessorNotifier` (`../shared-bindings.d.mts`); 03 calls only `stop(recipientId, { subjectId, purposeId, channel, noticeId })`, which returns `{ confirmed, ref? }`; it never throws for "not confirmed", only for a transport error. Send `noticeId` on, so the processor can ignore a repeat and confirm later through `confirmStop`. One object typed as the shared `ProcessorNotifier` serves 03, 17 and 18. Only processors are told: a recipient that is another fiduciary answers for its own processing (control 03, R15) |
+| `erasureQueue` (17) | `request({ subjectId, classIds, trigger: "withdrawal", requestId? })` returns `{ jobIds, created }`. The 17 utility fits as it is; `jobIds` is stored on the task. Any other answer is a failed hand-over: it alerts and is retried. **Before 17 is built**, leave it out: each erasure hand-over stays open with `lastError: "erasure_not_wired"` and raises `withdrawal-handover-failed` on every retry, so the gap is visible; the consent is withdrawn and processors told as usual. Once 17 is wired, the next `retryOpen` hands every open task over. Do not pass a stub that pretends to succeed |
 | `notifier` (optional) | `send(subjectId, "consent-withdrawn-confirmation", { items, continues })`. Leave it out for D4 "on screen only" |
-| `requestRegister` (optional) | `update(requestId, { status: "in_progress" }, actor)`, `close(requestId, "fulfilled", {}, actor)`, where `actor` is the withdrawing session's actor or the job actor. The 31 utility fits as it is. Used only when `ctx.rightsRequestId` is given; `close` only when no erasure job carries the request |
-| `identityVerifier` | Called by your route, not by this utility: `verify({ subjectId, strength: "assisted", proof })` (the shared contract). Pass its result as `ctx.verifiedIdentity = { verified: true, subjectId }` |
+| `requestRegister` (optional) | `get(requestId)`, `update(requestId, { status: "in_progress" }, actor)`, `close(requestId, "fulfilled", {}, actor)`, where `actor` is the withdrawing session's actor or the job actor. The 31 utility fits as it is. Needed when `ctx.rightsRequestId` is given: `get` must show this person's open `withdrawal` row, or the call is refused with 409 `bad_rights_request` before anything changes; `close` only when no erasure job carries the request |
+| `identityVerifier` | Called by your route, not by this utility: `verify({ subjectId, strength: "assisted", proof })` (the shared contract). Pass its result as `ctx.verifiedIdentity`: `{ verified: true, subjectId? }`. A `subjectId` it returns must be the route's person; when it returns none, the check is taken as about the person you asked for |
 | `alertSink` | `raise("processor-stop-unconfirmed", { noticeId, recipientId, purposeId, attempts, overdue })`, `raise("withdrawal-handover-failed", { taskId, kind, attempts })` |
-| `secretStore` | `read("withdraw-link-hmac-key")` for links: at least 32 random bytes (`openssl rand -hex 32`) |
+| `secretStore` | `read("withdraw-link-hmac-key")` for links: at least 32 random bytes (`openssl rand -hex 32`). A hex string is decoded and its bytes are the HMAC key, as `keyBytes` counts them. Add the key to 26's `secretInventory` (`kind: "hmac-key"`, `minBytes: 32`, `encoding: "hex"`); a test suite of 26 that lists the required secrets then needs this one too |
 | `clockSource` | `now()` returns a `Date` |
 
-Options: `confirmWithinHours` (D1, **required**: s.6(6) sets no number), `allowAssisted` (D6, default `true`),
+Options: `confirmWithinHours` (D1: s.6(6) sets no number, so it is **required** as soon as any consent purpose has a
+processor in `recipientRegister`; with none, leave it out and processor `dueBy` stays null), `allowAssisted` (D6, default `true`),
 `confirmationTemplate`, `idFactory`. `createWithdrawLinks` takes `ttlHours` (default 720, 30 days, policy).
 
 ## Transactions
@@ -176,11 +180,32 @@ REVOKE ALL ON withdrawal_tasks FROM PUBLIC;
 GRANT SELECT, INSERT, UPDATE ON withdrawal_tasks TO app_rw;     -- no DELETE: the rows are the processor evidence
 ```
 
+SQLite (better-sqlite3 or `node:sqlite`):
+
+```sql
+CREATE TABLE IF NOT EXISTS withdrawal_tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('processor', 'erasure', 'confirmation')),
+  subject_id TEXT NOT NULL, purpose_id TEXT, channel TEXT, recipient_id TEXT, rights_request_id TEXT,
+  items TEXT,                                                    -- JSON text
+  status TEXT NOT NULL CHECK (status IN ('open', 'done')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, due_by TEXT, last_attempt_at TEXT, last_error TEXT, done_at TEXT, ref TEXT,
+  CHECK (kind <> 'processor' OR recipient_id IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS withdrawal_tasks_open ON withdrawal_tasks (status, id) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS withdrawal_tasks_batch ON withdrawal_tasks (batch_id);
+CREATE TRIGGER IF NOT EXISTS withdrawal_tasks_kept BEFORE DELETE ON withdrawal_tasks
+  BEGIN SELECT RAISE(ABORT, 'withdrawal tasks are processor evidence'); END;
+```
+
 Keep the rows for the consent records' retention period (02 D3). They are the stored processor confirmations (R15).
 
 ## TypeScript
 
-`withdrawal.d.mts` gives full types. The real `createConsentStore`, `createAuditRecorder`, `createAuthorizationGuard`
+`withdrawal.d.mts` gives full types. `ProcessorNotifier` is `Pick<>` of the shared type in `../shared-bindings.d.mts`
+(copy that file beside this folder when copying the utility). The real `createConsentStore`, `createAuditRecorder`, `createAuthorizationGuard`
 and `loadRegisters` results fit the binding types with no cast. The task adapter is generic over your transaction
 type (`TaskAdapter<MyTx>`). Requires `"moduleResolution": "node16"`, `"nodenext"` or `"bundler"`.
 

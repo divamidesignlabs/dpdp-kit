@@ -13,6 +13,7 @@ export declare const ROUTES: readonly RouteName[];
 export declare const SEND_REASONS: readonly SendReason[];
 export declare const CONTACT_FIELDS: readonly (keyof NoticeContact)[];
 export declare const CONTENT_FIELDS: readonly (keyof NoticeContent)[];
+export declare const RETENTION_TEXT_KEYS: readonly (keyof RetentionFrames)[];
 export declare const PUBLISH_PERMISSION: "notice:publish";
 
 export declare function normaliseLanguage(tag: unknown): string | null;
@@ -31,15 +32,26 @@ export declare function toHttp(error: unknown): { status: number; body: { error:
 export declare function canonicalJson(value: unknown): string;
 export declare function hashDocument(document: NoticeDocument): string;
 
+/**
+ * A class's retention fact, from `retentionSchedule.get(classId)` (17). `provisional`: the period is TBD and the notice
+ * says who is deciding it (publish with allowProvisional).
+ */
+export interface RetentionFact {
+  readonly retainDays: number | null;
+  readonly basis: string | null;
+  readonly provisional?: true;
+  readonly decidedBy?: string;
+}
 /** The structural part of a notice: what D5 "facts" compares and the release check diffs against the registers. */
 export interface NoticeFacts {
-  readonly purposes: readonly {
+  readonly purposes?: readonly {
     readonly id: string;
     readonly ground: string;
-    readonly data: readonly { readonly classId: string; readonly retention: readonly { readonly retentionClass: string }[] }[];
+    /** `retention` is null with D2 "omit". */
+    readonly data: readonly { readonly classId: string; readonly retention: RetentionFact | null }[];
     readonly recipients: readonly { readonly id: string; readonly role: string; readonly country: string; readonly label?: string }[];
   }[];
-  readonly routes: Readonly<Record<RouteName, { readonly href: string }>>;
+  readonly routes?: Readonly<Record<RouteName, { readonly href: string }>>;
 }
 export declare function factKeys(doc: NoticeFacts, options?: { named?: boolean }): string[];
 
@@ -52,14 +64,24 @@ export interface NoticeContent {
   purposes: Readonly<Record<string, { purpose: string; uses: string }>>;
   /** Per data class id: the item as people know it (r.3(b)(i)). */
   dataClasses: Readonly<Record<string, string>>;
-  /** Per retentionClass (from dataInventory, a retentionSchedule class): the period or event (D2). Not used with retention "omit". */
-  retention?: Readonly<Record<string, string>>;
+  /** D2 sentence frames; the periods come from retentionSchedule (17). Not used with retention "omit". */
+  retention?: RetentionFrames;
   /** Per recipient id: the category (D3 "categories"). Not used with recipients "named". */
   recipients?: Readonly<Record<string, string>>;
   /** Link text and any other means (email, phone) for each route (r.3(c)). */
   routes: Readonly<Record<RouteName, string>>;
   /** "What changed": required on a material change (D5, R17). */
   changeSummary?: string;
+}
+
+/** Retention sentences per language. Only the frames the registers need are required. */
+export interface RetentionFrames {
+  /** For a number of days: must contain `{days}`, may contain `{basis}`. */
+  days?: string;
+  /** For `retainDays: null` (nothing needs it past the r.8(3) minimum). */
+  none?: string;
+  /** For a TBD period published with allowProvisional: must contain `{decidedBy}`. */
+  provisional?: string;
 }
 
 /** The contact block of 20 (conventions `contactSource.current()`): `{ role, name, email, phone?, address?, isDpo }`. */
@@ -89,7 +111,8 @@ export interface NoticeDocument {
     readonly data: readonly {
       readonly classId: string;
       readonly label: string;
-      readonly retention: readonly { readonly retentionClass: string; readonly text: string }[];
+      /** null with D2 "omit". `text` is the language's frame filled with the period. */
+      readonly retention: (RetentionFact & { readonly text: string }) | null;
     }[];
     readonly recipients: readonly { readonly id: string; readonly role: string; readonly country: string; readonly label: string }[];
   }[];
@@ -98,13 +121,31 @@ export interface NoticeDocument {
   readonly contact: Readonly<NoticeContact>;
 }
 
+/** A notice published before the kit, stored by importVersion. */
+export interface LegacyDocument {
+  readonly version: string;
+  readonly language: string;
+  readonly publishedAt: string;
+  readonly legacy: true;
+  /** The full text as it was shown. */
+  readonly text: string;
+}
 export interface StoredNotice {
   readonly version: string;
   readonly seq: number;
   readonly publishedAt: string;
   readonly material: boolean;
   readonly publishedBy: string;
-  readonly variants: Readonly<Record<string, { readonly document: NoticeDocument; readonly hash: string }>>;
+  /** Published with a TBD retention period (allowProvisional). */
+  readonly provisional?: boolean;
+  /** Imported by importVersion. */
+  readonly legacy?: boolean;
+  readonly variants: Readonly<Record<string, {
+    readonly document: NoticeDocument | LegacyDocument;
+    readonly hash: string;
+    /** For an imported notice: the hash the old consent records cite. */
+    readonly legacyHash?: string;
+  }>>;
 }
 
 /** Storage adapter: insert only, no update or delete (R18). `Tx` is your driver's transaction type. */
@@ -129,7 +170,14 @@ export interface LoadedNotice {
   /** The language actually served. */
   language: string;
   publishedAt: string;
-  document: NoticeDocument;
+  /** The notice itself, contact block included (`document.contact`); a LegacyDocument only for an imported notice. */
+  document: NoticeDocument | LegacyDocument;
+  /** Every language this version has: for the client's language picker. */
+  languages: string[];
+  /** Published with a TBD retention period. */
+  provisional: boolean;
+  /** An imported pre-kit notice. */
+  legacy?: true;
   /** The language asked for, when it was not available and the fallback was served (D4). */
   fallbackFrom?: string;
   /** true when fallbackFrom is English or an Eighth Schedule language: a translation is owed (R13). */
@@ -161,13 +209,17 @@ export interface ClockSource { now(): Date }
 export interface NoticePurpose { readonly id: string; readonly ground: string; readonly dataClasses: readonly string[] }
 export interface NoticeRecipient { readonly id: string; readonly name: string; readonly role: string; readonly country: string }
 type MaybePromise<T> = T | Promise<T>;
+/** The data-class rows of retentionSchedule. 17's `createRetentionSchedule(...)` fits as it is. */
+export interface RetentionScheduleLookup {
+  get(classId: string): MaybePromise<{ readonly retainDays: number | null | string; readonly basis?: string | null } | undefined>;
+}
 
 export interface NoticeDeps<Tx = unknown> {
   adapter: NoticeAdapter<Tx>;
   purposeRegister: { get(purposeId: string): unknown; list(): MaybePromise<readonly NoticePurpose[]> };
   recipientRegister: { list(filter: { purposeIds: string }): MaybePromise<readonly NoticeRecipient[]> };
-  dataInventory: { byClass(classId: string): MaybePromise<readonly { readonly retentionClass: string }[]> };
-  /** Control 20. Only CONTACT_FIELDS are copied; `email` is required. */
+  /** Required with D2 "include": the periods, keyed by data class (the same schedule 17 erases by). */
+  retentionSchedule?: RetentionScheduleLookup;
   /** Control 20. Only CONTACT_FIELDS are copied; a contact with no `email` cannot be published. */
   contactSource: { current(): MaybePromise<NoticeContact> };
   /** `require` throws when refused; its result's actorId and actorType (the 07 Decision) label the publish event. */
@@ -177,7 +229,10 @@ export interface NoticeDeps<Tx = unknown> {
   auditRecorder: AuditWriter<Tx>;
   alertSink: AlertSink;
   clockSource: ClockSource;
-  /** Needed by sendNotice only. Sends in the person's subjectProfile.preferredLanguage. */
+  /**
+   * Needed by sendNotice only. The registry has no subjectProfile: your notifier looks up the person's
+   * `preferredLanguage` itself and sends that language's variant.
+   */
   notifier?: { send(subjectId: string, templateId: string, data: { version: string; publishedAt: string; link: string; reason: SendReason },
     options?: { channels?: readonly string[] }): unknown };
 }
@@ -222,20 +277,32 @@ export interface SenderContext {
   requestId?: string | null;
   sourceAddress?: string | null;
 }
-export interface PublishResult { version: string; publishedAt: string; material: boolean; hashes: Record<string, string> }
+export interface PublishResult { version: string; publishedAt: string; material: boolean; provisional: boolean; hashes: Record<string, string> }
+export interface LegacyImport {
+  /** The old notice's id, as old consent records cite it. */
+  version: string;
+  publishedAt: string | Date;
+  /** Per language: the full text shown, and the hash old consent records cite. */
+  documents: Readonly<Record<string, { text: string; hash?: string }>>;
+}
 export interface NoticeChange { version: string; publishedAt: string; language: string; changeSummary: string | null }
 
 export interface NoticeRegistry {
   current(language?: string | null): Promise<LoadedNotice>;
   get(version: string, language?: string | null): Promise<LoadedNotice>;
   markShown(session: ShownSession, shown: { version: string; hash: string }): Promise<ShownFields>;
+  /** `allowProvisional`: publish with TBD retention periods, each said to be decided by its owner (D2). */
   publish(actor: string, contents: Readonly<Record<string, NoticeContent>>,
-    ctx?: { requestId?: string; sourceAddress?: string | null }): Promise<PublishResult>;
+    ctx?: { requestId?: string; sourceAddress?: string | null }, options?: { allowProvisional?: boolean }): Promise<PublishResult>;
+  /** Store a pre-kit notice before the first publish, so its consent records keep their proof and its id is not reused. */
+  importVersion(actor: string, legacy: LegacyImport, ctx?: { requestId?: string; sourceAddress?: string | null }): Promise<{
+    version: string; seq: number; publishedAt: string; languages: string[];
+  }>;
   sendNotice(ctx: SenderContext, subjectId: string, reason: SendReason): Promise<{ version: string; sent: true }>;
   changesSince(version: string | null, language?: string | null): Promise<NoticeChange[]>;
   proofFor(record: { noticeVersion: string; noticeHash: string; language: string }): Promise<LoadedNotice>;
-  checkCoverage(): Promise<{ ok: boolean; version: string | null; problems: string[] }>;
-  versions(): Promise<{ version: string; publishedAt: string; material: boolean; languages: string[] }[]>;
+  checkCoverage(): Promise<{ ok: boolean; version: string | null; problems: string[]; provisional: boolean }>;
+  versions(): Promise<{ version: string; publishedAt: string; material: boolean; languages: string[]; provisional: boolean; legacy: boolean }[]>;
 }
 
 export declare function createNoticeRegistry<Tx = unknown>(deps: NoticeDeps<Tx>, options: NoticeOptions): NoticeRegistry;

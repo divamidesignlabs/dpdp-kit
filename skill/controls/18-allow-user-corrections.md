@@ -55,13 +55,13 @@ and the date.
 | ID | Question | Options | Default and reason | Decided by |
 |---|---|---|---|---|
 | D1 | Route per field | At once / by reviewed request | Profile fields at once; identity, contact and any field used in a decision about the person by request, because s.8(3) puts accuracy of decision data on the fiduciary | Product owner and DPO |
-| D2 | Fields the app cannot edit directly (held by a source system, derived, or verified from a document) | Route to the source owner / recalculate / record a dispute note | Route to a reviewer who corrects at the source or recalculates, and if the data is accurate, declines with a reason; never refuse at intake | Product owner |
+| D2 | Fields the app cannot edit directly (held by a source system, derived, or verified from a document) | Route to the source owner / recalculate / record a dispute note | Route to a reviewer who has the source owner correct it at the source or recalculate (the app records the approved decision and history and writes nothing itself), and if the data is accurate, declines with a reason; never refuse at intake. Only correctable classes need a written rule per field; every other inventory field gets an automatic review rule with its source owner | Product owner |
 | D3 | Sign-in and recovery details | Code to the current and the new contact / current password plus code to the new contact | Code to both, because a stolen session must not be able to move the account (see 06) | Security lead |
 | D4 | Review | One reviewer / two reviewers for named fields | One reviewer other than the requester, and two distinct reviewers for fields used in decisions about the person (policy) | DPO |
 | D5 | Evidence | Document required for named fields / never | Only for fields verified from a document; the upload is erased through 17 once decided | DPO |
 | D6 | History content | Old and new values encrypted with a key ID / field names and times only | Encrypted values with a key ID, because a dispute needs the old value | DPO and security lead |
 | D7 | Staff acting for the person | Allowed with identity check and reason / not allowed | Allowed after 31's `requestRegister.verify` confirms the person through `identityVerifier` at strength `assisted`, on a request row opened on the `assisted` channel, with the reason recorded; a nominee acts only on death or incapacity (see 31) | DPO |
-| D8 | Who receives corrections | Every copy and recipient / internal copies only | Every store in `dataInventory` and every recipient in `recipientRegister` that received the field, because s.8(3) covers disclosed data | DPO |
+| D8 | Who receives corrections | Every copy and recipient / internal copies only | Every store in `dataInventory` and every recipient in `recipientRegister` that received the field, other fiduciaries as well as processors, because s.8(3) covers disclosed data | DPO |
 
 ## 5. Requirements
 
@@ -153,8 +153,10 @@ stateDiagram-v2
 
 1. **Inspect** the project. Report every route that changes personal data, where copies live (search, warehouse,
    caches), who receives data, and any existing history. Resolve the bindings and ask D1–D8.
-2. **Field rules:** from `dataInventory`, write `correctionFieldRules`: route, validation, reviewers needed, source
-   owner, evidence, key ID per field (D1, D2, D4, D5, D6). `loadFieldRules` refuses a gap at start-up.
+2. **Field rules:** from `dataInventory`, write `correctionFieldRules` for the classes a person corrects here: route,
+   validation, reviewers needed, source owner, evidence, key ID per field (D1, D2, D4, D5, D6). `loadFieldRules`
+   refuses a gap in those classes at start-up, and gives every other inventory field an automatic review rule
+   (`editable: false`) with its source owner, so nothing is refused at intake.
 3. **Intake:** take the `requestId` from 31, or, if 18 is the intake point, `rateLimiter.consume("rights-request",
    subjectId)` (refuse with 429 when `allowed` is false) and `requestRegister.open({ type: "correction", subjectId,
    channel }, ctx)` once; receipt through `notifier` with `contactSource`.
@@ -177,7 +179,7 @@ JavaScript or TypeScript projects can use `../utilities/corrections/` directly; 
 // Illustrative: wiring the reference utility. Path from server/src/dpdp/ (see ../utilities/corrections/README.md).
 import { createCorrections, loadFieldRules, toHttp } from "../../../dpdp-kit/skill/utilities/corrections/corrections.mjs";
 
-const correctionFieldRules = loadFieldRules(fieldRules, dataInventory);   // every inventory field has a route (R04)
+const correctionFieldRules = loadFieldRules(fieldRules, dataInventory, { sourceOwners });   // every inventory field has a route (R04)
 const corrections = createCorrections({ correctionFieldRules, correctionStore, authorizationGuard, auditRecorder,
   requestRegister, notifier, contactSource, clockSource, secretStore, alertSink, rateLimiter, recipientRegister,
   disclosureLog, processorNotifier, identityVerifier, erasureQueue }, { purposeId: "rights-requests" });
@@ -218,12 +220,12 @@ Cases marked "unit" are implemented in `../utilities/corrections/corrections.tes
 |---|---|---|---|---|
 | T01 | R01 | Submit a correction, a completion (fill an empty field) and an update | Each is applied and tracked; history kinds `correct`, `complete`, `update` with old and new values | T, unit |
 | T02 | R02 | Open the published privacy or help page | It shows how to request a correction and which identifier to give | E |
-| T03 | R03, R04 | Request a change to a source-held or derived field; decline with no reason code, with an unlisted one, then with `data_accurate` and a note | Enters review (202), not a refusal; both bad declines 400; the decline closes `refused` and the notice carries the reason and note | T, unit |
+| T03 | R03, R04 | Request a change to a source-held or derived field; decline with no reason code, with an unlisted one, then with `data_accurate` and a note | Enters review (202), not a refusal; both bad declines 400; the decline closes `refused` and the notice carries the reason and note; an approval is recorded as corrected at the source (`atSource`), with history and no write | T, unit |
 | T04 | R05 | As person A, submit a correction for person B's ID and for a missing ID; send another `subjectId` in the body | Both 404 with the same body; the body's ID is ignored | T, unit |
 | T05 | R06 | Staff submit for a person with the identity check failing, with no reason, then with both; a user submits for another person | Refused, the row left open and unverified; 400; then 31 verifies the row at strength `assisted` and the change is applied with `actorType` staff and both IDs in the audit event and the reason in history; the user gets 404 | T, unit |
 | T06 | R07 | Change an email without the codes to the current and new contacts, then with them | Refused, no request opened; then accepted with the new value verified | T, unit |
 | T07 | R08 | Submit requests past the limit set in 12 (default 5 per day) | The extra one gets 429; no row opened | T, unit |
-| T08 | R04, R09 | Send an unlisted field, an invalid, empty, oversized or object value, a duplicate field; load rules missing an inventory field | Each 400 and nothing stored; rule loading fails naming the field | T, unit |
+| T08 | R04, R09 | Send an unlisted field, an invalid, empty, oversized or object value, a duplicate field; load rules missing an inventory field | Each 400 and nothing stored; rule loading fails naming the field of a correctable class; a field of any other class gets an automatic review rule | T, unit |
 | T09 | R09 | List every route that writes a correctable field | Each goes through the same checks; no second edit route | E |
 | T10 | R10 | Approve your own request; approve as the person; approve a D4 field once, again as the same reviewer, then as a second reviewer | 403, 403; stays in review (`in_progress`), 403, then applied with both reviewer IDs | T, unit |
 | T11 | R11 | Apply a reviewed correction and read the stored history row | Request ID, field, kind, encrypted old and new values, key ID, reason, requester, reviewers and time present; no plain value in the row | T, unit |
@@ -232,7 +234,7 @@ Cases marked "unit" are implemented in `../utilities/corrections/corrections.tes
 | T14 | R11 | Read history as the person, as staff without the reviewer role, then as a reviewer | 403, 403; then decrypted entries and a `data.read` audit event | T, unit |
 | T15 | R11 | Give a history row a key ID that is missing, and move an encrypted value to another row | Each value shows as unreadable, not blank; `correction-history-undecryptable` alert per row | T, unit |
 | T16 | R12 | Run direct, reviewed and declined changes; search every audit event for the values | None found; every event has a `purposeId`; `data.update` lists field names | T, unit |
-| T17 | R13 | Approve a correction; make one recipient fail; repeat with a `disclosureLog` and with D8 internal only | Every inventory copy and each receiving recipient gets it, confirmations recorded; a `{ confirmed: false }` or a transport failure is recorded and alerts, and the retry sends the same `noticeId`; only logged recipients; none for internal | T, unit and end to end |
+| T17 | R13 | Approve a correction; make one recipient fail; repeat with a `disclosureLog` and with D8 internal only | Every inventory copy and each receiving recipient gets it, confirmations recorded; a `{ confirmed: false }` or a transport failure is recorded and alerts, and the retry (`retryPropagations`) sends the same `noticeId` to the failed recipient only; only logged recipients; none for internal | T, unit and end to end |
 | T18 | R14, R15 | Submit a reviewed request, decide it partly, and make a direct change | Receipt with reference, partly-done and done notices, each with the `contactSource` contact and declined reasons | T, unit |
 | T19 | R16 | Run requests with and without a 31 `requestId` | Exactly one register row per request, opened once; conventions statuses; outcome `fulfilled`, `partly_fulfilled` or `refused` | T, unit |
 | T20 | R17 | Submit a D5 field without evidence, then with an upload, and decide it | 400; then the upload is queued for erasure with trigger `purpose_end` and no request ID (the request is already closed) | T, unit |

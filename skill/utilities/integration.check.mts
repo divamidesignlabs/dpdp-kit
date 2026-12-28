@@ -15,6 +15,7 @@ import {
 import { createMemoryAdapter as withdrawalMemory, createWithdrawal } from "./withdrawal/withdrawal.mjs";
 import { createCorrections, createMemoryCorrectionStore, loadFieldRules } from "./corrections/corrections.mjs";
 import { createAccessExport } from "./export/export.mjs";
+import type { DisclosureLog, ProcessorNotifier } from "./shared-bindings.mjs";
 
 declare const registerFiles: { dataInventory: unknown; purposeRegister: unknown; recipientRegister: unknown };
 declare const permissionsJson: Parameters<typeof loadCatalogue>[0];
@@ -74,18 +75,23 @@ const identityVerifier = {
     ({ verified: input.proof === "ok", subjectId: input.subjectId ?? undefined, method: input.strength, ref: "v-1" }),
 };
 const rateLimiter = { consume: async (_policy: string, _key: string) => ({ allowed: true, retryAfterSeconds: 0 }) };
-const processorNotifier = {
-  stop: async (_r: string, _n: { subjectId: string; purposeId: string; channel: string; noticeId: string }) => ({ confirmed: true }),
-  restrict: async (_r: string, _n: { subjectId: string; classId: string; eraseAfter: string; noticeId: string }) => ({ confirmed: true }),
-  erase: async (_r: string, _n: { subjectId: string; classId: string; noticeId: string }) => ({ confirmed: true, ref: "e-1" }),
-  correct: async (_r: string, _n: { subjectId: string; classIds: string[]; fields: string[]; requestId: string | null; noticeId: string }) =>
-    ({ confirmed: false }),
+// One object of the shared type (28): 03, 17 and 18 each take it as it is.
+const processorNotifier: ProcessorNotifier = {
+  stop: async (_r, _n) => ({ confirmed: true }),
+  restrict: async (_r, n) => ({ confirmed: n.eraseAfter !== null }),      // eraseAfter null: a TBD retention, restrict only
+  erase: async (_r, _n) => ({ confirmed: true, ref: "e-1" }),
+  correct: async (_r, _n) => ({ confirmed: false }),
+};
+// One disclosureLog of the shared type (46): 18 and 19 each take it as it is.
+const disclosureLog: DisclosureLog = {
+  forSubject: async (subjectId) => [{ subjectId, recipientId: "mailer", purposeId: "course-offers", dataClasses: ["contact.email"], at: "2026-12-01T00:00:00Z" }],
 };
 const notifier = { send: async (_s: string, _t: string, _d: Record<string, unknown>) => {} };
 
+const retentionSchedule = createRetentionSchedule([{ classId: "marketing.prefs", retainDays: null, owner: "DPO" }]);   // 17 and 01 share it
 const noticeRegistry = createNoticeRegistry({
   adapter: noticeMemory(), purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
-  dataInventory: registers.dataInventory, contactSource, authorizationGuard, auditRecorder, alertSink, clockSource, notifier,
+  retentionSchedule, contactSource, authorizationGuard, auditRecorder, alertSink, clockSource, notifier,
 }, { noticePurposeId: "privacy-duties", links: { notice: "/privacy", withdraw: "/w", rights: "/r", grievance: "/g", board: "https://board.example.in" } });
 const consentWithNotice = createConsentCapture({                         // the real registry, not a stub
   consentStore, authorizationGuard, auditRecorder, clockSource, purposeRegister: registers.purposeRegister, noticeRegistry,
@@ -100,7 +106,7 @@ const requestRegister = createRequestRegister({
 const erasureQueue = createErasureQueue({
   adapter: createMemoryQueueAdapter(), dataInventory: registers.dataInventory, recipientRegister: registers.recipientRegister,
   legalHoldRegister: createLegalHoldRegister({ adapter: createMemoryHoldAdapter(), dataInventory: registers.dataInventory, clockSource }),
-  retentionSchedule: createRetentionSchedule([{ classId: "marketing.prefs", retainDays: null, owner: "DPO" }]),
+  retentionSchedule,
   processingLog: { lastProcessedAt: async (_s: string, _c: string) => null },
   storeErasers: { "postgres-main": { restrict: async () => {}, erase: async () => {}, holds: async () => false } },
   processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource, erasurePurposeId: "privacy-duties",
@@ -110,6 +116,9 @@ const withdrawal = createWithdrawal({
   consentStore, auditRecorder, authorizationGuard, clockSource, recipientRegister: registers.recipientRegister, processorNotifier, erasureQueue,
   purposeRegister: registers.purposeRegister, alertSink, adapter: withdrawalMemory(), requestRegister, notifier,
 }, { confirmWithinHours: 72 });
+// 03 before 17 (03-b) and with no processor (03-a): both optional now.
+void createWithdrawal({ consentStore, auditRecorder, authorizationGuard, clockSource, recipientRegister: registers.recipientRegister,
+  processorNotifier, purposeRegister: registers.purposeRegister, alertSink, adapter: withdrawalMemory() });
 void withdrawal.withdraw({ subjectId: "u1", actorId: ctx.actorId, actorType: "user", requestId: ctx.requestId, sourceAddress: ctx.sourceAddress },
   { purposeId: "course-offers" }, { rightsRequestId: "RQ-1" });
 
@@ -117,16 +126,29 @@ declare const fieldRules: Parameters<typeof loadFieldRules>[0];
 const corrections = createCorrections({
   correctionFieldRules: loadFieldRules(fieldRules, registers.dataInventory), correctionStore: createMemoryCorrectionStore(), authorizationGuard,
   auditRecorder, requestRegister, notifier, contactSource, clockSource, secretStore, alertSink, rateLimiter,
-  recipientRegister: registers.recipientRegister, processorNotifier, identityVerifier, erasureQueue,
+  recipientRegister: registers.recipientRegister, processorNotifier, identityVerifier, erasureQueue, disclosureLog,
 }, { purposeId: "privacy-duties" });
 void corrections.submit({ subjectId: "u1", actorId: "s1", actorType: "staff", requestId: ctx.requestId }, { changes: [] }, { proof: "ok" });
+void corrections.submit({ subjectId: "u1", actorId: "u1", actorType: "user" },                      // D3 codes in the body (44)
+  { changes: [{ field: "email", value: "a@b.in" }], proof: { current: "111111", next: "222222" } });
+void corrections.pendingReviews({ actorId: "r1", actorType: "staff" }).then((q) => q.map((p) => p.fields.map((f) => f.sourceOwner)));
+void corrections.retryPropagations();
+void loadFieldRules(fieldRules, registers.dataInventory, { sourceOwners: { "audit.records": "security lead" }, defaultKeyId: "k" });
 
 const exporter = createAccessExport({
   identityVerifier, authorizationGuard, rateLimiter, requestRegister, auditRecorder, clockSource, alertSink,
   dataInventory: registers.dataInventory, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
-  disclosureLog: { forSubject: async (_s: string) => [] }, contactSource, storeReaders: { "postgres-main": async () => [] },
+  disclosureLog, contactSource, storeReaders: { "postgres-main": async () => [] },
 }, { purposeId: "privacy-duties" });
 void exporter.exportMine({ actorId: ctx.actorId, actorType: "user", requestId: ctx.requestId, sourceAddress: ctx.sourceAddress });
+void exporter.exportMine({ actorId: "s1", actorType: "staff" }, { proof: "pw" });            // staff, own data (7); step-up proof (44)
+void exporter.exportFor({ actorId: "d1", actorType: "staff" }, "u1", "RQ-1", { proof: "pw" });
+// 31 routes a verified request (29); the session reaches identityVerifier (44).
+void requestRegister.verify("RQ-1", "id-checked", { actorId: "s1", actorType: "staff" }, {
+  session: { stepUpAt: "2026-12-28T10:00:00Z" },
+  onVerified: async (row) => { if (row.type === "erasure" && row.subjectId) await erasureQueue.request({ subjectId: row.subjectId, classIds: ["marketing.prefs"], trigger: "request", requestId: row.requestId }); },
+});
+void requestRegister.open({ type: "erasure", subjectId: "u1", channel: "in-app" }, { actorId: "u1", actorType: "user" }, { onVerified: async () => {} });
 void requestRegister.close("RQ-1", "refused", { reasonCode: "ground_not_covered", basis: "s.11(1)" }, ctx);
 
 // The retired shapes no longer fit (each line must fail to compile).

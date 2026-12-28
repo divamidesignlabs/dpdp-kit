@@ -12,6 +12,7 @@ import { createAuditRecorder, createMemoryAdapter as createAuditAdapter } from "
 import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "../access/access.mjs";
 import { createConsentCapture, createConsentStore, createMemoryAdapter as createConsentAdapter } from "../consent/consent.mjs";
 import { loadRegisters } from "../registers/registers.mjs";
+import { createRetentionSchedule } from "../erasure/erasure.mjs";
 import {
   EIGHTH_SCHEDULE_LANGUAGES, NoticeError, ROUTES, canonicalJson, createMemoryAdapter, createNoticeRegistry, hashDocument,
   isLegalLanguage, safeHref, toHttp,
@@ -65,7 +66,8 @@ function content(lang, over = {}) {
     },
     dataClasses: { "contact.email": t("Email address"), "learning.notes": t("Your notes"), "account.id": t("Account number"),
       "contact.phone": t("Phone number") },
-    retention: { account: t("Until 1 year after you close your account"), "learning-record": t("Until you delete them") },
+    retention: { days: t("Kept {days} days after we last use it ({basis})"), none: t("Erased when no longer needed, after any legal minimum"),
+      provisional: t("The period is being decided by {decidedBy}") },
     recipients: { "mail-provider": t("Email delivery service in India") },
     routes: { withdraw: t("Change or withdraw consent"), rights: t("Access, correct or erase your data"),
       grievance: t("Raise a grievance"), board: t("Complain to the Data Protection Board of India") },
@@ -74,7 +76,14 @@ function content(lang, over = {}) {
 }
 const both = (over = {}) => ({ en: content("en", over), hi: content("hi", over) });
 
-function setup({ files = registerFiles(), adapter = createMemoryAdapter(), options = {}, contact } = {}) {
+const SCHEDULE = [
+  { classId: "contact.email", retainDays: null, owner: "DPO" },
+  { classId: "learning.notes", retainDays: 365, basis: "course records policy", owner: "Academic lead" },
+  { classId: "account.id", retainDays: null, owner: "DPO" },
+  { classId: "contact.phone", retainDays: null, owner: "DPO" },
+];
+
+function setup({ files = registerFiles(), adapter = createMemoryAdapter(), options = {}, contact, schedule = SCHEDULE } = {}) {
   const alerts = [];
   const sent = [];
   const clockSource = { now: () => new Date("2026-12-28T10:00:00.000Z") };
@@ -89,8 +98,8 @@ function setup({ files = registerFiles(), adapter = createMemoryAdapter(), optio
   const contactRef = { value: contact ?? { role: "DPO", name: "Data Protection Officer", email: "dpo@example.in", isDpo: true, internalNote: "x" } };
   const notifier = { fail: false, send: async (...args) => { if (notifier.fail) throw new Error("smtp down"); sent.push(args); } };
   const noticeRegistry = createNoticeRegistry({
-    adapter, ...registers, contactSource: { current: async () => contactRef.value }, authorizationGuard, auditRecorder,
-    alertSink, clockSource, notifier,
+    adapter, ...registers, retentionSchedule: createRetentionSchedule(schedule), contactSource: { current: async () => contactRef.value },
+    authorizationGuard, auditRecorder, alertSink, clockSource, notifier,
   }, { noticePurposeId: PROOF, links: LINKS, languages: ["en", "hi"], channels: ["email", "inapp"], ...options });
   const consentStore = createConsentStore({ adapter: createConsentAdapter(), secretStore: { read: async () => "ab".repeat(32) }, alertSink, clockSource });
   const consent = createConsentCapture({ consentStore, noticeRegistry, purposeRegister: registers.purposeRegister, authorizationGuard,
@@ -127,7 +136,7 @@ test("T02 every data class of every purpose is itemised; a data class added to t
   const d = (await a.noticeRegistry.current("en")).document;
   for (const p of a.registers.purposeRegister.list())
     assert.deepEqual(d.purposes.find((x) => x.id === p.id).data.map((x) => x.classId), [...p.dataClasses]);
-  assert.deepEqual(await a.noticeRegistry.checkCoverage(), { ok: true, version: "1", problems: [] });
+  assert.deepEqual(await a.noticeRegistry.checkCoverage(), { ok: true, version: "1", problems: [], provisional: false });
   const later = setup({ adapter, files: registerFiles({ extraClass: true }) });       // register changed, notice not
   const check = await later.noticeRegistry.checkCoverage();
   assert.equal(check.ok, false);
@@ -175,12 +184,27 @@ test("T05 the contact is contactSource's, allow-listed; a change there fails the
   await rejectsWith(a.noticeRegistry.publish("ed1", both()), 400, "notice_incomplete");
 });
 
-test("T06 recipients come from recipientRegister and retention is keyed by each class's retentionClass", async () => {
-  const a = setup();
+test("T06 recipients come from recipientRegister and retention from 17's retentionSchedule, keyed by data class", async () => {
+  const adapter = createMemoryAdapter();
+  const a = setup({ adapter });
   await a.noticeRegistry.publish("ed1", both());
-  const offers = (await a.noticeRegistry.current("en")).document.purposes.find((p) => p.id === "course-offers");
+  const doc = (await a.noticeRegistry.current("en")).document;
+  const offers = doc.purposes.find((p) => p.id === "course-offers");
   assert.deepEqual(offers.recipients, [{ id: "mail-provider", role: "processor", country: "IN", label: "Email delivery service in India [en]" }]);
-  assert.deepEqual(offers.data[0].retention, [{ retentionClass: "account", text: "Until 1 year after you close your account [en]" }]);
+  assert.deepEqual(offers.data[0].retention, { retainDays: null, basis: null, text: "Erased when no longer needed, after any legal minimum [en]" });
+  const notes = doc.purposes.find((p) => p.id === "learner-support").data.find((d) => d.classId === "learning.notes");
+  assert.equal(notes.retention.text, "Kept 365 days after we last use it (course records policy) [en]");
+  // one source: a period changed in the schedule (17) fails the release check until the notice is republished
+  const changed = setup({ adapter, schedule: SCHEDULE.map((r) => (r.classId === "learning.notes" ? { ...r, retainDays: 730 } : r)) });
+  const check = await changed.noticeRegistry.checkCoverage();
+  assert.ok(check.problems.includes("missing retention:learner-support:learning.notes:730"), check.problems.join("; "));
+  // no row for a class, or a frame without its placeholder, refuses the publish
+  const noRow = await setup({ schedule: SCHEDULE.filter((r) => r.classId !== "account.id") }).noticeRegistry.publish("ed1", both()).catch((e) => e);
+  assert.ok(noRow.problems.includes("data class account.id: no retentionSchedule row (see 17)"), noRow.problems.join("; "));
+  const badFrame = both();
+  badFrame.hi.retention = { ...badFrame.hi.retention, days: "Kept for a while" };
+  const fe = await setup().noticeRegistry.publish("ed1", badFrame).catch((e) => e);
+  assert.deepEqual(fe.problems, ["hi: retention.days is missing or lacks {days}"]);
   const named = setup({ options: { recipients: "named", retention: "omit" } });
   const c = both();
   delete c.en.recipients;
@@ -188,11 +212,51 @@ test("T06 recipients come from recipientRegister and retention is keyed by each 
   await named.noticeRegistry.publish("ed1", c);
   const p = (await named.noticeRegistry.current("en")).document.purposes.find((x) => x.id === "course-offers");
   assert.equal(p.recipients[0].label, "Example Mail Pvt Ltd");                     // D3 named: the register's name
-  assert.deepEqual(p.data[0].retention, []);                                       // D2 omit
+  assert.equal(p.data[0].retention, null);                                          // D2 omit
   const missing = both();
-  delete missing.en.retention["learning-record"];
+  delete missing.en.retention.none;
   const err = await setup().noticeRegistry.publish("ed1", missing).catch((e) => e);
-  assert.deepEqual(err.problems, ["en: retention.learning-record is missing"]);
+  assert.deepEqual(err.problems, ["en: retention.none is missing"]);
+});
+
+test("T06 a TBD retention period is refused unless allowProvisional; then the notice says who decides and the version is flagged", async () => {
+  const tbd = SCHEDULE.map((r) => (r.classId === "learning.notes" ? { ...r, retainDays: "TBD — counsel" } : r));
+  const a = setup({ schedule: tbd });
+  const err = await a.noticeRegistry.publish("ed1", both()).catch((e) => e);
+  assert.equal(err.code, "notice_incomplete");
+  assert.ok(err.problems[0].startsWith("data class learning.notes: retention period is TBD"), err.problems.join("; "));
+  assert.deepEqual(await a.noticeRegistry.versions(), []);
+  const res = await a.noticeRegistry.publish("ed1", both(), {}, { allowProvisional: true });
+  assert.equal(res.provisional, true);
+  const cur = await a.noticeRegistry.current("hi");
+  assert.equal(cur.provisional, true);
+  assert.deepEqual(cur.languages, ["en", "hi"]);                                              // for the client's language picker
+  const notes = cur.document.purposes.find((p) => p.id === "learner-support").data.find((d) => d.classId === "learning.notes");
+  assert.deepEqual(notes.retention, { retainDays: null, basis: null, provisional: true, decidedBy: "counsel", text: "The period is being decided by counsel [hi]" });
+  assert.deepEqual((await a.noticeRegistry.versions()).map((v) => v.provisional), [true]);
+  assert.deepEqual(await a.noticeRegistry.checkCoverage(), { ok: true, version: "1", problems: [], provisional: true });
+  const decided = setup();
+  assert.equal((await decided.noticeRegistry.publish("ed1", both(), {}, { allowProvisional: true })).provisional, false);
+});
+
+test("T15 a notice published before the kit is imported: its consent records keep their proof and its id is never reused", async () => {
+  const a = setup();
+  const old = await a.noticeRegistry.importVersion("ed1", { version: "3", publishedAt: "2025-01-10T00:00:00.000Z",
+    documents: { en: { text: "Our old privacy notice ...", hash: "old-system-hash-abc" } } });
+  assert.deepEqual([old.version, old.seq], ["3", 3]);
+  const legacyRecord = { noticeVersion: "3", noticeHash: "old-system-hash-abc", language: "en" };
+  assert.equal((await a.noticeRegistry.proofFor(legacyRecord)).legacy, true);                 // no tamper alert
+  await rejectsWith(a.noticeRegistry.proofFor({ ...legacyRecord, noticeHash: "forged" }), 500, "notice_integrity");
+  await rejectsWith(a.noticeRegistry.importVersion("ed1", { version: "3", publishedAt: "2025-02-01T00:00:00.000Z", documents: { en: { text: "x" } } }), 409, "version_exists");
+  await rejectsWith(a.noticeRegistry.importVersion("x1", { version: "2", publishedAt: "2025-01-01T00:00:00.000Z", documents: { en: { text: "x" } } }), 403);
+  const err = await a.noticeRegistry.publish("ed1", both()).catch((e) => e);                // moving from it is a material change
+  assert.equal(err.code, "change_summary_missing");
+  const res = await a.noticeRegistry.publish("ed1", both({ changeSummary: "New notice built from our registers" }));
+  assert.deepEqual([res.version, res.material], ["4", true]);                                 // never "1", "2" or "3" again
+  assert.deepEqual((await a.noticeRegistry.changesSince("3", "en")).map((c) => c.version), ["4"]);
+  await rejectsWith(a.noticeRegistry.importVersion("ed1", { version: "1", publishedAt: "2024-01-01T00:00:00.000Z", documents: { en: { text: "x" } } }), 409, "kit_versions_exist");
+  assert.equal(a.records("notice.published").length, 2);
+  assert.deepEqual(a.alerts.filter((x) => x.name === "notice-tampered").map((x) => x.reason), ["consent_hash_mismatch"]);
 });
 
 test("T07 a recipient the registers no longer have is reported stale by the release check", async () => {

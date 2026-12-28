@@ -184,6 +184,17 @@ test("T07 rightsRequestId carries the 31 register id beside the trace requestId;
   assert.equal(d.records().length, 1);
 });
 
+test("T07 dataClasses carries data class ids for 17's processing log; values in it are refused", async () => {
+  const d = setup();
+  const ctx = d.context.fromRequest(req());
+  await d.audit.write(base(ctx, { eventType: "data.read", dataClasses: ["contact.email", "contact.email", "learning.notes"] }));
+  assert.deepEqual(d.records()[0].dataClasses, ["contact.email", "learning.notes"]);
+  await rejectsInvalid(d.audit.write(base(ctx, { dataClasses: ["asha@example.in"] })), /data class ids/);
+  await rejectsInvalid(d.audit.write(base(ctx, { dataClasses: "contact.email" })), /data class ids/);
+  await rejectsInvalid(d.audit.write(base(ctx, { dataClasses: Array.from({ length: LIMITS.dataClasses + 1 }, (_, i) => `c.${i}`) })), /data class ids/);
+  assert.equal(d.records().length, 1);
+});
+
 test("T08 an eventType outside the closed list is refused", async () => {
   const d = setup();
   const ctx = d.context.fromRequest(req());

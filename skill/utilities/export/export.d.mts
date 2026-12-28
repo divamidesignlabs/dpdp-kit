@@ -2,6 +2,10 @@
 // Keep in step with export.mjs. export.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
+import type { DisclosureLog, DisclosureRow } from "../shared-bindings.mjs";
+/** The shared disclosureLog shapes (../shared-bindings.d.mts): the same rows 18 reads. */
+export type { DisclosureLog, DisclosureRow };
+
 export type Scope = "all" | "consent-and-s7a";
 export type RecordStatus = "active" | "restricted" | "soft_deleted" | "retained" | "legal_hold";
 export type ActorType = "user" | "staff" | "service" | "system";
@@ -17,6 +21,8 @@ export declare const MAX_LINK_TTL_MINUTES: 1440;
 export declare const CONTACT_FIELDS: readonly (keyof Contact)[];
 export declare const STEP_UP: "step-up";
 export declare const SELF_SERVICE_CHANNEL: "self-service";
+/** Stands in the file for a sealed, reviewer-only value (18 R11); `manifest.withheld` names the field. */
+export declare const WITHHELD: Readonly<{ withheld: "reviewer-only" }>;
 
 export declare class ExportError extends Error {
   constructor(status: number, code: string, message: string);
@@ -27,6 +33,10 @@ export declare function toHttp(error: unknown): { status: number; body: { error:
 export declare function neutraliseCell(value: unknown): string;
 export declare function toCsv(rows: readonly (readonly unknown[])[]): string;
 export declare function looksLikeCiphertext(value: unknown): boolean;
+/** The kit's sealed format `v1:<base64url>` (18). */
+export declare function isSealedValue(value: unknown): boolean;
+/** SECRET_FIELD_PATTERN on the column part of the name, split into words. */
+export declare function isSecretField(field: string): boolean;
 export declare function exportableFields(fields: readonly string[], exclude?: readonly string[]): string[];
 export declare function hashToken(token: string): string;
 
@@ -51,25 +61,20 @@ export interface PurposeRegisterLike { readonly version?: string | null; get(pur
 export interface RecipientLike { readonly id: string; readonly name: string; readonly role: string; readonly country: string }
 export interface RecipientRegisterLike { readonly version?: string | null; get(recipientId: string): RecipientLike | undefined }
 
-/** One `disclosureLog` row (04 writes it). */
-export interface DisclosureRow {
-  subjectId: string;
-  recipientId: string;
-  purposeId: string;
-  dataClasses?: readonly string[];
-  /** ISO-8601 UTC. */
-  at: string;
-  /** s.11(2): a written request from a fiduciary authorised by law. Never shown. */
-  lawfulRequest?: boolean;
-  /** r.23(2): a government direction not to tell the person. Never shown. */
-  suppressed?: boolean;
-}
-export interface DisclosureLog { forSubject(subjectId: string): Promise<readonly DisclosureRow[]> | readonly DisclosureRow[] }
 
 /** What a store reader returns per record: the row's values and, if restricted, its status (R10). */
 export interface StoreRecord { data: Record<string, unknown>; status?: RecordStatus }
 /** One per store in dataInventory: reads only `fields` for this person, decrypted through the data layer (R11). */
 export type StoreReader = (subjectId: string, fields: readonly string[]) => Promise<readonly StoreRecord[]> | readonly StoreRecord[];
+/**
+ * A StoreReader for a store with many tables; its inventory fields are `table.column`. `tables`: the person's id
+ * column per table, `null` for a table not keyed by person. Names are checked identifiers; quote them in your SQL.
+ */
+export declare function multiTableReader(options: {
+  tables: Record<string, string | null>;
+  select(table: string, columns: readonly string[], subjectColumn: string, subjectId: string): Promise<readonly Record<string, unknown>[]> | readonly Record<string, unknown>[];
+  status?: (table: string, row: Record<string, unknown>) => RecordStatus;
+}): StoreReader;
 
 /** The contact block of 20 (conventions `contactSource.current()`). `email` is required. */
 export interface Contact { role: string; name: string; email: string; phone?: string; address?: string; isDpo: boolean }
@@ -102,7 +107,7 @@ export interface PersonalDataPart {
   store: string;
   /** Field name to data class. */
   fieldClasses: Record<string, string>;
-  records: { status: RecordStatus; values: Record<string, ExportValue> }[];
+  records: { status: RecordStatus; values: Record<string, ExportValue | typeof WITHHELD> }[];
 }
 export interface ProcessingRow {
   dataClass: string;
@@ -133,6 +138,8 @@ export interface ExportManifest {
   personalData: { store: string; fields: string[]; records: number }[];
   processingRows: number;
   recipients: number;
+  /** `store.field` of each sealed value withheld (18 R11). Names only. */
+  withheld: string[];
 }
 export interface AccessSummary {
   personalData: PersonalDataPart[];
@@ -213,8 +220,9 @@ export interface RequestActorContext {
 
 export interface AccessExportDeps extends SummaryDeps {
   /**
-   * The shared identityVerifier contract. Called as `verify({ subjectId: session.actorId, strength: "step-up", session })`
-   * (see 06); the export goes ahead only on `verified: true` for that actor. `ref` is kept on the 31 row.
+   * The shared identityVerifier contract. Called as `verify({ subjectId: session.actorId, strength: "step-up", session,
+   * proof? })` (see 06), `proof` being what the route passed to exportMine / exportFor; the export goes ahead only on
+   * `verified: true` for that actor. `ref` is kept on the 31 row.
    */
   identityVerifier: {
     verify(input: { subjectId: string | null; strength: string; proof?: unknown; session?: unknown }): Promise<{
@@ -266,6 +274,8 @@ export interface AccessExportOptions {
   dateOnlyFields?: Record<string, readonly string[]>;
   excludeFields?: Record<string, readonly string[]>;
   ciphertextCheck?: ((value: unknown) => boolean) | false;
+  /** The 31 D3 intake channel of a self-service row. Default "self-service" (in 31's default INTAKE_CHANNELS). */
+  channel?: string;
 }
 
 export interface DownloadResponse {
@@ -278,8 +288,9 @@ export type ExportResult =
   | { status: 202; headers: { "Cache-Control": "no-store" }; body: { token: string; expiresAt: string }; manifest: ExportManifest; backfill: boolean };
 
 export interface AccessExport {
-  exportMine(session: ExportSession): Promise<ExportResult>;
-  exportFor(session: ExportSession, subjectId: string, requestId: string): Promise<ExportResult>;
+  /** `proof`: the step-up the route collected (R03); passed to identityVerifier, never stored. */
+  exportMine(session: ExportSession, options?: { proof?: unknown }): Promise<ExportResult>;
+  exportFor(session: ExportSession, subjectId: string, requestId: string, options?: { proof?: unknown }): Promise<ExportResult>;
   redeem(session: ExportSession, token: string): Promise<DownloadResponse>;
   purgeExpired(): Promise<{ purged: number }>;
 }

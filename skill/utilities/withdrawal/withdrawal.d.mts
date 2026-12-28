@@ -2,6 +2,9 @@
 // Keep in step with withdrawal.mjs. withdrawal.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
+import type { ProcessorNotifier as SharedProcessorNotifier, ProcessorReceipt, StopNotice } from "../shared-bindings.mjs";
+export type { ProcessorReceipt, StopNotice };
+
 export type ActorType = "user" | "staff" | "service";
 export type TaskKind = "processor" | "erasure" | "confirmation";
 
@@ -125,15 +128,10 @@ export interface WithdrawalRecipientRegister {
 }
 
 /**
- * The shared processorNotifier contract: tells one processor to stop and returns `{ confirmed, ref? }`; it never throws
- * for "not confirmed", only for a transport error. `noticeId` lets it ignore repeats.
+ * The shared processorNotifier (../shared-bindings.d.mts); 03 calls only `stop`, which returns `{ confirmed, ref? }`
+ * and never throws for "not confirmed", only for a transport error. `noticeId` lets it ignore repeats.
  */
-export interface ProcessorNotifier {
-  stop(
-    recipientId: string,
-    notice: { subjectId: string; purposeId: string; channel: string; noticeId: string },
-  ): Promise<{ confirmed: boolean; ref?: string }>;
-}
+export type ProcessorNotifier = Pick<SharedProcessorNotifier, "stop">;
 /**
  * Hand-over to 17, which applies holds and the r.8(3) minimum. `createErasureQueue(...)` fits as it is; the returned
  * `jobIds` are stored on the task. With a `requestId`, 17 closes that 31 row.
@@ -149,6 +147,8 @@ export interface Notifier {
  * with a rightsRequestId. 03 closes the row only when no erasure job carries it (17 closes it otherwise).
  */
 export interface RequestRegister {
+  /** Checks a rightsRequestId: it must be this person's open `withdrawal` row. */
+  get(requestId: string): Promise<{ subjectId: string | null; type: string; status: string } | null>;
   update(requestId: string, change: { status: "in_progress" }, ctx: RequestActor): Promise<unknown>;
   close(requestId: string, outcome: "fulfilled", details: Record<string, never>, ctx: RequestActor): Promise<unknown>;
 }
@@ -247,8 +247,11 @@ export interface WithdrawalSession {
 /** Server-side context, never client input. */
 export interface WithdrawalContext {
   /** The identityVerifier result for an assisted (staff) withdrawal (D6). */
-  verifiedIdentity?: { verified: boolean; subjectId: string };
-  /** The requestRegister row when the withdrawal came through the rights desk (31). */
+  verifiedIdentity?: { verified: boolean; subjectId?: string };
+  /**
+   * The requestRegister row when the withdrawal came through the rights desk (31). It must be this person's open
+   * `withdrawal` row, or the call is refused (409 bad_rights_request); needs `requestRegister`.
+   */
   rightsRequestId?: string;
 }
 /** The audit actor of a job or webhook: `auditContext.forJob(serviceId)` (13) fits. */
@@ -285,7 +288,8 @@ export interface WithdrawalDeps<Tx = unknown> {
   recipientRegister: WithdrawalRecipientRegister;
   purposeRegister: WithdrawalPurposeRegister;
   processorNotifier: ProcessorNotifier;
-  erasureQueue: ErasureQueue;
+  /** 17. Leave out until 17 is built: hand-overs stay open (`erasure_not_wired`) and alert until it is wired. */
+  erasureQueue?: ErasureQueue;
   alertSink: AlertSink;
   adapter: TaskAdapter<Tx>;
   requestRegister?: RequestRegister;
@@ -293,8 +297,8 @@ export interface WithdrawalDeps<Tx = unknown> {
   notifier?: Notifier;
 }
 export interface WithdrawalOptions {
-  /** D1: hours a processor has to confirm a stop. Required: s.6(6) sets no number. */
-  confirmWithinHours: number;
+  /** D1: hours a processor has to confirm a stop. Required once any consent purpose has a processor: s.6(6) sets no number. */
+  confirmWithinHours?: number;
   /** D6: staff may withdraw for a person after an identity check (default true). */
   allowAssisted?: boolean;
   confirmationTemplate?: string;
@@ -313,4 +317,4 @@ export interface Withdrawal {
     actor: JobActor,
   ): Promise<{ status: 200; body: { confirmed: true } | { alreadyConfirmed: true } }>;
 }
-export declare function createWithdrawal<Tx = unknown>(deps: WithdrawalDeps<Tx>, options: WithdrawalOptions): Withdrawal;
+export declare function createWithdrawal<Tx = unknown>(deps: WithdrawalDeps<Tx>, options?: WithdrawalOptions): Withdrawal;
