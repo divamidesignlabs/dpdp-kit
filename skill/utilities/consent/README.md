@@ -57,19 +57,43 @@ app.post("/api/consents", async (req, res) => {
 The session passed to `capture` holds `subjectId`, `actorId`, `actorType`, `language`, and the `shownNoticeVersion`
 and `shownNoticeHash` the server recorded when it showed the notice.
 
-Schedule the tamper check daily and after every restore (D2):
+Schedule the tamper check daily, at start-up and after every restore (D2):
 
 ```js
-const anchoredHead = await anchorStore.latest();                 // the head you copied out last time, if any
-const result = await consentStore.verifyChain({ anchoredHead });  // alerts on a changed row or a missing anchored row
-if (result.ok) await anchorStore.append(result.head);            // write-once bucket or external log
+import { verifyAndAnchor } from "../../../dpdp-kit/skill/utilities/consent/consent.mjs";
+const result = await verifyAndAnchor(consentStore, anchorStore);   // alerts on a changed row or a missing anchored row
 ```
 
-The links alone cannot show that the newest rows were deleted; comparing with `anchoredHead` does.
+`verifyAndAnchor` checks the chain against the last anchored head and saves the new head only if the check passed.
+The links alone cannot show that the newest rows were deleted; comparing with the anchored head does.
+
+`anchorStore` is yours to bind. It has two methods, `latest()` and `append(head)`, and must live where the
+application cannot overwrite it:
+
+| Environment | Anchor store |
+|---|---|
+| Production | A write-once bucket (object lock / retention mode) or an external append-only log |
+| Development | An append-only local file, git-ignored. It shows the idea but is on the same host, so it proves nothing |
+| Tests | `createMemoryAnchorStore()` from `consent.mjs` |
+
+Run the check from a scheduler outside the web process too (cron, a scheduled job), so a stopped app does not stop
+the check.
 
 `hasConsent(subjectId, purposeId)` without a channel reads only the per-purpose record (channel `"any"`, D1 per
 purpose, or a purpose with no channel such as partner sharing). Pass the channel for per-channel items: an email
 grant never allows an SMS.
+
+## The ledger key
+
+| Where | How |
+|---|---|
+| Create | `openssl rand -hex 32` (32 random bytes as 64 hex characters). One key per environment |
+| Production | In the secret manager behind `secretStore` (control 26). Refuse to start when it is missing or shorter than 32 bytes: use `keyBytes(key) < 32`, the same rule as the utility |
+| Development | Generate one per developer into a git-ignored file or environment variable. Never share or commit it |
+| Tests | A fixed test-only key in the test code is fine: it protects nothing real |
+| Rotation | The chain is checked with one key, so rotating it breaks every existing row's check. Keep the key for as long as the records are kept (D3). To rotate anyway, add a `key_id` column, store it with each row and pick the key per row in `verifyChain`; this utility does not do that yet |
+
+Never store the key in the database: that would let anyone who edits rows recompute the chain.
 
 ## TypeScript
 
@@ -81,6 +105,15 @@ const adapter: ConsentAdapter<MyTx> = { /* six methods, see below */ };
 ```
 
 Requires `"moduleResolution": "node16"`, `"nodenext"` or `"bundler"`.
+
+After changing `consent.mjs` or `consent.d.mts`, check that the types are valid and cover every export (run from
+the kit root):
+
+```bash
+npx -p typescript tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 \
+  skill/utilities/consent/consent.d.mts
+node -e 'import("./skill/utilities/consent/consent.mjs").then(m => { const d = require("fs").readFileSync("skill/utilities/consent/consent.d.mts", "utf8"); const missing = Object.keys(m).filter(k => !new RegExp(`(const|function|class) ${k}\\b`).test(d)); if (missing.length) { console.error("undeclared:", missing); process.exit(1); } console.log("all exports declared"); })'
+```
 
 ## Adapter
 
@@ -97,21 +130,30 @@ methods:
 | `allRows()` | `SELECT * FROM consent_records ORDER BY id` (page it for large tables) |
 
 **SQLite with better-sqlite3 or `node:sqlite`:** these drivers are synchronous, and `db.transaction()` cannot take an
-async function. Open the transaction yourself, and queue callers so two transactions never interleave on the one
-connection:
+async function. Open the transaction yourself, and put **every** adapter call, reads included, through one queue.
+Otherwise a read on the shared connection can see another caller's rows before they are committed, or rolled back:
 
 ```js
 let queue = Promise.resolve();
-transaction(work) {
-  const run = queue.then(async () => {
+const queued = (fn) => { const run = queue.then(fn); queue = run.catch(() => {}); return run; };
+
+const adapter = {
+  transaction: (work) => queued(async () => {
     db.exec("BEGIN IMMEDIATE");                       // write lock: serialises chain writers
     try { const out = await work(db); db.exec("COMMIT"); return out; }
     catch (e) { db.exec("ROLLBACK"); throw e; }
-  });
-  queue = run.catch(() => {});
-  return run;
-},
+  }),
+  lastRow: async () => fromRow(db.prepare("SELECT * FROM consent_records ORDER BY id DESC LIMIT 1").get()),  // inside tx
+  latest: (s, p, ch) => queued(async () => fromRow(/* SELECT ... */)),
+  history: (s) => queued(async () => /* SELECT ... */ []),
+  allRows: () => queued(async () => /* SELECT ... */ []),
+  // insert(tx, row): runs inside transaction(), so it is already queued
+};
 ```
+
+`lastRow` and `insert` are only called inside `transaction`, so they must **not** queue again (that would wait for
+itself). Map rows back exactly as they were hashed: SQLite stores `proxy` as `0`/`1`, so `fromRow` must turn it back
+into `true`/`false`, or every check fails with `reason: "hash"`.
 
 Store `at` exactly as given, as text: turning it into a database timestamp and back can change it and break the
 hash.

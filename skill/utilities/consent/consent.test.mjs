@@ -1,11 +1,12 @@
 // Control 02 verification cases (section 9) that a unit test can prove. Each name starts with its T-ID.
-// Run: node --test skill/utilities/consent/
-// UI, database and configuration cases (T02, T04–T06, T11, T16, T21) are tested in the host project.
+// Run: node --test skill/utilities/consent/consent.test.mjs
+// UI, database, configuration and Consent Manager cases (T02, T04–T06, T11, T16, T19, T21) are tested in the host project.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  ConsentError, REQUIRED_FIELDS, computeRowHash, createConsentCapture, createConsentStore, createMemoryAdapter, keyBytes, toHttp,
+  ConsentError, REQUIRED_FIELDS, computeRowHash, createConsentCapture, createConsentStore, createMemoryAdapter,
+  createMemoryAnchorStore, keyBytes, toHttp, verifyAndAnchor,
 } from "./consent.mjs";
 
 const KEY = "test-only-key-0123456789abcdef0123456789abcdef";
@@ -123,6 +124,22 @@ test("T12 deleting the newest rows passes the links but fails against the anchor
   assert.equal((await d.consentStore.verifyChain()).ok, true);
   const result = await d.consentStore.verifyChain({ anchoredHead: head });
   assert.deepEqual([result.ok, result.reason], [false, "anchor_missing"]);
+  assert.equal(d.alerts.at(-1)?.name, "consent-ledger-tampered");
+});
+
+test("T12 verifyAndAnchor anchors only a clean head and catches deletion on the next run", async () => {
+  const adapter = createMemoryAdapter();
+  const d = setup({ adapter });
+  const anchors = createMemoryAnchorStore();
+  await d.capture(session(), { choices: [offers("denied")] });
+  await d.capture(session(), { choices: [offers("granted")] });
+  assert.equal((await verifyAndAnchor(d.consentStore, anchors)).ok, true);
+  assert.equal(anchors.heads.length, 1);
+  assert.equal((await verifyAndAnchor(d.consentStore, anchors)).ok, true);   // unchanged chain: no duplicate anchor
+  assert.equal(anchors.heads.length, 1);
+  adapter._dropNewest(1);
+  const result = await verifyAndAnchor(d.consentStore, anchors);
+  assert.deepEqual([result.ok, result.reason, anchors.heads.length], [false, "anchor_missing", 1]);   // bad head not anchored
   assert.equal(d.alerts.at(-1)?.name, "consent-ledger-tampered");
 });
 

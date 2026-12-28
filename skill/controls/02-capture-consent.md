@@ -167,8 +167,9 @@ Only `Granted` permits processing. Every arrow appends a record; none edits an e
    through `consentManagerGateway` (D7).
 7. **One check:** expose `consentStore.hasConsent(subjectId, purposeId, channel?)` for 03 and 04. Omit `channel` only
    for per-purpose items (channel `any`); a grant on one channel never allows another.
-8. **Tamper check:** schedule `consentStore.verifyChain({ anchoredHead })` with the head copied out last time, then
-   copy the new head outside the database (D2). The anchor is what catches deletion of the newest rows.
+8. **Tamper check:** schedule `verifyAndAnchor(consentStore, anchorStore)` daily, at start-up and after a restore. It
+   checks against the head copied out last time and anchors the new one (D2); the anchor is what catches deletion of
+   the newest rows. The key and the anchor store: `../utilities/consent/README.md`.
 9. **Tests:** turn each T-case in §9 into a test that keeps its T-ID. Report each R-ID as Met, Partly met or Not met,
    with proof.
 
@@ -178,7 +179,8 @@ JavaScript or TypeScript projects can use `../utilities/consent/` directly; othe
 
 ```js
 // Illustrative: wiring the reference utility. Every dependency is a binding from project-bindings.md.
-import { createConsentStore, createConsentCapture, toHttp } from "../dpdp-kit/skill/utilities/consent/consent.mjs";
+// Path is relative to your file; from server/src/dpdp/ it is ../../../ (see ../utilities/consent/README.md).
+import { createConsentStore, createConsentCapture, toHttp } from "../../../dpdp-kit/skill/utilities/consent/consent.mjs";
 
 const consentStore = createConsentStore({ adapter, secretStore, alertSink, clockSource });
 const { capture } = createConsentCapture({

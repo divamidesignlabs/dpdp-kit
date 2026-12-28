@@ -191,6 +191,33 @@ export function createConsentStore({ adapter, secretStore, alertSink, clockSourc
   };
 }
 
+/**
+ * Where chain heads are copied outside the database (D2). Production: a write-once bucket or an external log the
+ * application cannot overwrite. A local file on the same host only shows the idea.
+ * @typedef {Object} AnchorStore
+ * @property {() => Promise<string|undefined|null>} latest  the most recently saved head, if any
+ * @property {(head: string) => Promise<void>} append       save a new head; never overwrite earlier ones
+ */
+
+/**
+ * The scheduled tamper check (D2, R14): verify against the last anchored head, then anchor the new head only if the
+ * check passed. Run it daily, at start-up and after every restore.
+ * @param {ReturnType<typeof createConsentStore>} consentStore
+ * @param {AnchorStore} anchorStore
+ */
+export async function verifyAndAnchor(consentStore, anchorStore) {
+  const anchoredHead = (await anchorStore.latest()) ?? undefined;
+  const result = await consentStore.verifyChain({ anchoredHead });
+  if (result.ok && result.head !== anchoredHead) await anchorStore.append(result.head);
+  return result;
+}
+
+/** In-memory AnchorStore, for tests. */
+export function createMemoryAnchorStore() {
+  const heads = [];
+  return { latest: async () => heads.at(-1), append: async (h) => { heads.push(h); }, heads };
+}
+
 /** In-memory adapter: for tests and demos, and the readable reference for a real one. */
 export function createMemoryAdapter({ failInsertAt } = {}) {
   let rows = [];

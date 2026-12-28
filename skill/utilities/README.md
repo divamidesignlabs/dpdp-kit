@@ -28,7 +28,8 @@ Do not edit a utility inside a host project's `dpdp-kit/` submodule. Fix it in t
    - `README.md`: how to wire it (import path, bindings, SQL, driver notes).
    Add another file only when a reviewer cannot follow the code without it.
 2. **Plain JavaScript, no dependencies.** Node 18 or later and the standard library only. `.mjs` makes it an ES module
-   in any project. Check the `.d.mts` with `tsc --strict` against a small sample before committing.
+   in any project. After changing the code or its types, run the type check in the utility's README (a `tsc
+   --strict` run on the `.d.mts` and a check that every export is declared).
 3. **Bindings are passed in, never imported.** Each external helper is a parameter named exactly as in
    `reference/conventions.md` (`clockSource`, `secretStore`, `auditRecorder`, ...). No globals, no environment
    variables read inside the utility.

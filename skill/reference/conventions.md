@@ -121,7 +121,9 @@ Use these exact names. A control may add its own bindings, but must not rename t
 Use these exact signatures so the same call reads the same everywhere:
 - `auditRecorder.write(event)`, or `write(tx, event)` inside a transaction.
 - `consentStore.hasConsent(subjectId, purposeId, channel?)`, `.latest(subjectId, purposeId, channel?)`,
-  `.append(record)`, `.appendAll(records)` (all or nothing), `.history(subjectId)`, `.verifyChain()`.
+  `.append(record)`, `.appendAll(records)` (all or nothing), `.history(subjectId)`,
+  `.verifyChain({ anchoredHead? })`. The scheduled check is `verifyAndAnchor(consentStore, anchorStore)`, with
+  `anchorStore.latest()` and `.append(head)` (owner 02).
 - `alertSink.raise(name, details?)`.
 - `purposeRegister.get(purposeId)`, `.list(filter?)`, `.classesOnlyFor(subjectId, purposeId)`. The last returns the
   data classes used by no other purpose this person still has a ground for.

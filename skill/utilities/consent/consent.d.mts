@@ -1,5 +1,6 @@
 // Types for consent.mjs, so TypeScript projects can import it without allowJs or hand-written types.
-// Keep in step with consent.mjs; consent.test.mjs does not check this file, the README's tsc command does.
+// Keep in step with consent.mjs. consent.test.mjs does not check this file: run the command in README.md,
+// section "TypeScript", after changing either file.
 
 export type ConsentState = "granted" | "denied" | "withdrawn" | "expired";
 export type CaptureState = "granted" | "denied";
@@ -115,6 +116,15 @@ export declare function createConsentStore<Tx = unknown>(deps: {
   clockSource: ClockSource;
   keyName?: string;
 }): ConsentStore<Tx>;
+
+/** Where chain heads are copied outside the database (D2): a write-once bucket or an external log in production. */
+export interface AnchorStore {
+  latest(): Promise<string | undefined | null>;
+  append(head: string): Promise<void>;
+}
+/** Verify against the last anchored head; anchor the new head only if the check passed. */
+export declare function verifyAndAnchor(consentStore: ConsentStore<any>, anchorStore: AnchorStore): Promise<ChainResult>;
+export declare function createMemoryAnchorStore(): AnchorStore & { heads: string[] };
 
 export interface MemoryAdapter extends ConsentAdapter<object> {
   _tamper(id: number | string, changes: Partial<StoredConsent>): void;
