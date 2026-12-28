@@ -172,6 +172,18 @@ test("T07 a role change carries oldRoles, newRoles and requestedBy as ids; oldVa
   assert.equal(d.records().length, 1);
 });
 
+test("T07 rightsRequestId carries the 31 register id beside the trace requestId; value-like keys are still refused", async () => {
+  const d = setup();
+  const ctx = d.context.fromRequest(req());
+  await d.audit.write(base(ctx, { eventType: "data.erase", rightsRequestId: "RQ-ABCDEFGH2345" }));
+  const [r] = d.records();
+  assert.deepEqual([r.rightsRequestId, r.requestId], ["RQ-ABCDEFGH2345", ctx.requestId]);
+  await rejectsInvalid(d.audit.write(base(ctx, { rightsRequestId: "asha@example.in" })), /opaque ID/);
+  for (const key of ["newRightsRequestId", "oldRequestId", "valueRequestId"])
+    await rejectsInvalid(d.audit.write(base(ctx, { [key]: "RQ-1" })), /looks like a field value/);
+  assert.equal(d.records().length, 1);
+});
+
 test("T08 an eventType outside the closed list is refused", async () => {
   const d = setup();
   const ctx = d.context.fromRequest(req());

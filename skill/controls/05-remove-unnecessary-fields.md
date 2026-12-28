@@ -44,7 +44,7 @@ Ask the user; do not guess. Record the answers in `.dpdp-kit/project-bindings.md
 - Fields listed in D3 MUST be encrypted at field level with `fieldCipher`, keys held in `secretStore` (see 26), and decrypted only in code paths that need the value. (r.6(1)(a))
 - Each decryption of a D3 field MUST be audited. (r.6(1)(c))
 - Snapshots and raw partner responses MUST follow D5 and carry a retention from `retentionSchedule`. (s.8(7))
-- A field or column removed from use MUST stop being collected at once; its data class MUST go, per affected person, to `erasureQueue.request({ subjectId, classIds, trigger })` so that 17 erases it after the r.8(3) minimum. (s.8(7), r.8(3))
+- A field or column removed from use MUST stop being collected at once; its data class MUST go, per affected person, to `erasureQueue.request({ subjectId, classIds, trigger: "field_removed" })` so that 17 erases it after the r.8(3) minimum. (s.8(7), r.8(3))
 - Test, training and analytics copies MUST follow 28. (see 28)
 
 **Change control**

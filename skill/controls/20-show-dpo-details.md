@@ -59,7 +59,7 @@ async function loadContact(): Promise<Contact> {
   const c = await contactSource.current();
   if (c?.email) return c;
   eventLogger.warn("contactSource empty or invalid; fallback shown");  // operational, not an audit event
-  return contactSource.fallback();                        // fiduciary-level contact, never empty
+  return FALLBACK_CONTACT;                                // fiduciary-level contact from configuration, never empty
 }
 
 function contactLink(href: string): string | null {

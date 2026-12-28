@@ -48,7 +48,7 @@ export const SERVER_FIELDS = Object.freeze(["eventId", "at"]);
 /** Optional fields from conventions.md, none holding personal data. */
 export const OPTIONAL_FIELDS = Object.freeze([
   "changedFields", "failureCategory", "priorFailures", "userAgent", "identifierHash", "exportManifestId",
-  "oldRoles", "newRoles", "requestedBy",
+  "oldRoles", "newRoles", "requestedBy", "rightsRequestId",
 ]);
 /** Events that may carry oldRoles, newRoles and requestedBy (07). */
 export const ROLE_EVENT_TYPES = Object.freeze(["role.assign", "role.revoke"]);
@@ -194,6 +194,8 @@ export function buildRecord(event, { requirePurposeId = true, redact = (s) => s,
     r.identifierHash = event.identifierHash;
   }
   if (event.exportManifestId !== undefined) r.exportManifestId = nullableId(event, "exportManifestId");
+  // The 31 register id an action serves (17, 18, 19, 03). `requestId` stays the server's HTTP/trace request ID.
+  if (event.rightsRequestId !== undefined) r.rightsRequestId = nullableId(event, "rightsRequestId");
   for (const f of ["oldRoles", "newRoles"]) {                                                           // 07 R19
     if (event[f] === undefined) continue;
     const v = event[f];

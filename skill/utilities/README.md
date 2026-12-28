@@ -5,11 +5,17 @@ utility shows **how**, with tests that prove each verification case.
 
 | Control | Utility | What it gives you |
 |---|---|---|
+| 01 Show Privacy Notice | [`notice/`](notice/README.md) | `noticeRegistry`: hash-pinned versions per language from the registers, `markShown` (what counts as shown, R23) feeding consent capture, re-notice, coverage check, table SQL |
 | 02 Capture Consent | [`consent/`](consent/README.md) | Tamper-evident consent records (keyed hash chain), server-side capture, table SQL |
+| 03 Consent Withdrawal | [`withdrawal/`](withdrawal/README.md) | One-call withdrawal with the same permission as giving, processor stops with stored confirmations, erasure hand-over (storing 17's `jobIds`) once processors confirmed, signed withdraw links, task table SQL |
 | 07 Role-Based Access | [`access/`](access/README.md) | Deny-by-default guard, scope helpers (same 404 for out of scope), role assignment with a second approver |
 | 13 Enable CRUD Logs | [`audit/`](audit/README.md) | `auditRecorder` and `auditContext`: canonical fields, closed event list, D2 failure policy, export manifests, append-only table SQL |
+| 17 Enable Delete Pipeline | [`erasure/`](erasure/README.md) | `erasureQueue` (restrict now, erase after the r.8(3) minimum, never on doubt), `retentionSchedule`, `legalHoldRegister` per class, processor restrict/erase, closes the 31 row, backup replay, table SQL |
+| 18 Allow User Corrections | [`corrections/`](corrections/README.md) | Field rules checked against `dataInventory`, direct or reviewed changes (two reviewers, never self), staff-assisted requests verified by 31, encrypted append-only history, propagation to copies and recipients, table SQL |
+| 19 Downloadable Data | [`export/`](export/README.md) | Access summary (data, processing, sharing without suppressed or lawful-request rows), formula-safe CSV/sheets, step-up, one 31 row per download, single-use links |
 | 26 Store Secrets Securely | [`secrets/`](secrets/README.md) | Secret loading with inventory checks, byte-length minimums, TTL cache and refetch on auth failure, start-up check, rotation alert, redaction |
 | 27 Document Data Flows | [`registers/`](registers/README.md) | Strict validation of `dataInventory`, `purposeRegister` and `recipientRegister` (cross-references, transfers outside India, processor contracts) and frozen read-only lookups |
+| 31 Rights and Grievance Desk | [`requests/`](requests/README.md) | `requestRegister`: one row per request, reference number, D4 identity check through `identityVerifier`, deadlines and escalation, reason and basis on refusals, nominee checks, table SQL |
 
 ## How Claude uses a utility
 
@@ -59,17 +65,44 @@ const authorizationGuard = createAuthorizationGuard({ catalogue, roleStore, scop
   clockSource, securityPurposeId: "security-monitoring" });                          // 07; the purpose is in the register
 const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, sessionStore, clockSource,
   securityPurposeId: "security-monitoring" });
+const noticeRegistry = createNoticeRegistry({ adapter: noticeAdapter, ...registers, contactSource, authorizationGuard,
+  auditRecorder, alertSink, clockSource, notifier }, { noticePurposeId, links });   // 01
 const consentStore = createConsentStore({ adapter: consentAdapter, secretStore, alertSink, clockSource });   // 02
 const consent = createConsentCapture({ consentStore, noticeRegistry, authorizationGuard, auditRecorder, clockSource,
   purposeRegister: registers.purposeRegister });
+const requestRegister = createRequestRegister({ adapter: requestAdapter, clockSource, auditRecorder, alertSink,
+  identityVerifier, contactSource, purposeRegister: registers.purposeRegister, purposeId: rightsPurposeId,
+  serviceActorId: "rights-desk", deadlines: { grievance: D1_DAYS } });              // 31
+const erasureQueue = createErasureQueue({ adapter: erasureAdapter, ...registers, legalHoldRegister, retentionSchedule,
+  processingLog, storeErasers, processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource,
+  erasurePurposeId });                                                               // 17
+const withdrawal = createWithdrawal({ consentStore, auditRecorder, authorizationGuard, clockSource, alertSink,
+  purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister, processorNotifier,
+  erasureQueue, requestRegister, notifier, adapter: withdrawalAdapter }, { confirmWithinHours: D1_HOURS });   // 03
+const corrections = createCorrections({ correctionFieldRules, correctionStore, authorizationGuard, auditRecorder,
+  requestRegister, notifier, contactSource, clockSource, secretStore, alertSink, rateLimiter, processorNotifier,
+  identityVerifier, erasureQueue, recipientRegister: registers.recipientRegister }, { purposeId: rightsPurposeId });   // 18
+const exportBuilder = createAccessExport({ identityVerifier, authorizationGuard, rateLimiter, requestRegister,
+  auditRecorder, clockSource, alertSink, ...registers, disclosureLog, contactSource, storeReaders },
+  { purposeId: rightsPurposeId });                                                  // 19
 ```
 
 Pass `auditContext.fromRequest(req)`'s `requestId` and `sourceAddress` into each call (`ctx` for the guard and
 `roleAdmin`, the session for consent), so every record links to its request.
 
-- `integration.test.mjs` wires all five this way with in-memory adapters and proves the contracts fit: every event
+The host bindings these share have one shape each (`reference/conventions.md`, "Standard calls"):
+`identityVerifier.verify({ subjectId, strength, proof?, session? })` → `{ verified, subjectId?, method?, ref? }`;
+`rateLimiter.consume(policyName, key)` → `{ allowed, retryAfterSeconds? }`; `processorNotifier.stop / restrict / erase /
+correct(recipientId, { ..., noticeId })` → `{ confirmed, ref? }`; `contactSource.current()` → `{ role, name, email,
+phone?, address?, isDpo }`. 31's `requestRegister` is called with `ctx` on every call; an audit record's `requestId` is
+the HTTP request ID, and `rightsRequestId` names the 31 row an action serves.
+
+- `integration.test.mjs` wires all eleven this way with in-memory adapters and proves the contracts fit: every event
   carries a `purposeId`, role changes carry old and new roles, an on-behalf read is refused when the audit store is
-  down, and lists are audited by the caller with `rowCount`.
+  down, and lists are audited by the caller with `rowCount`. For batch 2: the real notice registry's `markShown`
+  feeds consent capture; a withdrawal through the desk goes to the real erasure queue, whose `runErasure` closes the
+  31 row; a self-service download and a staff-assisted, reviewed correction each verify and close a real 31 row; and
+  refusals carry a reason and basis.
 - `integration.check.mts` is the same wiring in strict TypeScript, with no cast. After changing any `.d.mts`, run:
 
 ```bash

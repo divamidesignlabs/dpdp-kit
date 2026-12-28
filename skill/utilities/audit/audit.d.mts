@@ -69,6 +69,8 @@ export interface AuditEventInput {
   newRoles?: readonly string[];
   /** Opaque ID of who asked, when a second person approved (07). */
   requestedBy?: string | null;
+  /** The 31 requestRegister id the action serves (17, 18, 19, 03). `requestId` is the HTTP/trace request ID. */
+  rightsRequestId?: string | null;
 }
 
 /** A stored record: all twelve canonical fields, plus the optional ones that were given. */
@@ -98,6 +100,7 @@ export interface AuditRecord {
   oldRoles?: string[];
   newRoles?: string[];
   requestedBy?: string | null;
+  rightsRequestId?: string | null;
 }
 
 export interface ExportManifest {

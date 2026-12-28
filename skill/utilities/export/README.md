@@ -1,0 +1,182 @@
+# Export utility (control 19 Provide Downloadable Data)
+
+Reference implementation of [`controls/19-downloadable-data.md`](../../controls/19-downloadable-data.md): the s.11
+access summary ("download my data"). Plain JavaScript, no dependencies, Node 18 or later.
+
+| File | What it is |
+|---|---|
+| `export.mjs` | `buildAccessSummary` (the three parts, contact and manifest), cell neutralising, `toSheets` / `toCsv` / `renderJson`, the download flow `createAccessExport`, in-memory link and file stores |
+| `export.d.mts` | TypeScript types for `export.mjs`: no `allowJs` and no hand-written types needed |
+| `export.test.mjs` | One test per verification case a unit test can prove, named by T-ID, wired to the real 13 recorder, 07 guard and 27 registers |
+| `README.md` | This page |
+
+Run the tests: `node --test skill/utilities/export/export.test.mjs`
+
+## Wire it up
+
+**Import path:** relative from *your* file to `dpdp-kit/skill/utilities/export/export.mjs`. From a file in
+`server/src/dpdp/` that is `../../../dpdp-kit/skill/utilities/export/export.mjs`. If the deploy does not check out
+submodules, copy the code files into the project and record that in `.dpdp-kit/project-bindings.md`.
+
+```js
+// server/src/dpdp/export.js (or .ts)
+import { createAccessExport, toHttp } from "../../../dpdp-kit/skill/utilities/export/export.mjs";
+import { identityVerifier, authorizationGuard, rateLimiter, requestRegister, auditRecorder, auditContext, clockSource,
+         alertSink, dataInventory, purposeRegister, recipientRegister, disclosureLog, contactSource } from "./bindings.js";
+import { storeReaders } from "./export-readers.js";          // one per dataInventory store, see "Store readers"
+
+export const exportBuilder = createAccessExport(
+  { identityVerifier, authorizationGuard, rateLimiter, requestRegister, auditRecorder, clockSource, alertSink,
+    dataInventory, purposeRegister, recipientRegister, disclosureLog, contactSource, storeReaders },
+  { purposeId: "rights-requests" },                          // D1 scope, D3 render, D4 delivery, D6 registerDown: see below
+);
+
+app.get("/api/me/data-export", async (req, res) => {         // no id in path, query or body (R01)
+  try {
+    const { requestId, sourceAddress } = auditContext.fromRequest(req);
+    const out = await exportBuilder.exportMine({ actorId: req.session.actorId, actorType: req.session.actorType, requestId, sourceAddress });
+    res.status(out.status).set(out.headers).send(out.body);  // 200 file, or 202 { token, expiresAt } for D4 links
+  } catch (error) {
+    const { status, body } = toHttp(error);                  // 401, 404, 429, 503, 500
+    res.status(status).set("Cache-Control", "no-store").json(body);
+  }
+});
+```
+
+What `exportMine(session)` does, in order: `authorizationGuard.require` (self) → `rateLimiter.consume` →
+`identityVerifier.verify({ subjectId: actorId, strength: "step-up", session })` →
+`requestRegister.open({ type: "access", subjectId, channel: "self-service" }, ctx, { verified: { method: "step-up", ref } })` →
+Parts 1–3 → render → `auditRecorder.write(data.export, { onFailure: "closed" })` → `requestRegister.close(id,
+"fulfilled")`. Anything that fails after the row is open sets it `on_hold`, writes `data.export` with outcome
+`failure`, deletes any stored file and rethrows. The desk route (31) calls `exportFor(session, subjectId, requestId)`:
+it updates that row to `in_progress` instead of opening one, and skips the endpoint rate limit.
+
+| Binding | Called as |
+|---|---|
+| `authorizationGuard` | `require({ id: actorId, type: actorType }, "personal-data:export", subjectId, { requestId, sourceAddress })`. The 07 guard fits as it is. Add the permission to the catalogue with `self: true` and grant it to the desk role: `"personal-data:export": { self: true, purposeId: "rights-requests" }` |
+| `rateLimiter` | `consume("rights-request", actorId)` returns `{ allowed, retryAfterSeconds? }`; `allowed: false`, or a thrown error with `status: 429`, refuses with 429 (12) |
+| `identityVerifier` | `verify({ subjectId: actorId, strength: "step-up", session })` returns `{ verified, subjectId?, method?, ref? }` (06). The export goes ahead only when `verified` is true for that actor; the session is never stored |
+| `requestRegister` | 31's `createRequestRegister` fits as it is. `open({ type: "access", subjectId, channel: "self-service" }, ctx, { verified: { method: "step-up", ref } })` returns the `requestId`: the step-up just made is the D4 check for an access request, so the row is verified; `update(id, { status }, ctx)` with `in_progress` / `on_hold`; `close(id, "fulfilled", {}, ctx)`. `ctx` is `{ actorId, actorType, requestId?, sourceAddress? }` on every call, so the register's own events name the real actor. A routed row must already be verified by 31 |
+| `auditRecorder` | `write(event, { onFailure: "closed" })`. The 13 recorder with its defaults fits as it is |
+| `dataInventory`, `purposeRegister`, `recipientRegister` | `list()`, `get(id)`, `get(id)` and `version`: `loadRegisters(...)` (27) as it is |
+| `disclosureLog` | `forSubject(subjectId)` returns rows `{ subjectId, recipientId, purposeId, dataClasses, at, lawfulRequest?, suppressed? }` (04) |
+| `contactSource` | `current()` returns `{ role, name, email, phone?, address?, isDpo }` (20); only those fields are copied. No `email`: the file is refused (r.9) |
+| `clockSource` | `now()` returns a `Date` |
+| `alertSink` | `raise("request-register-gap", { exportId, routedRequestId })`, only with `registerDown: "backfill"` |
+
+`options.purposeId` is the purposeRegister id the export runs under (the rights-request purpose); it must be in the
+register, and it is the `purposeId` of every `data.export` event. Each `data.export` carries `rightsRequestId` (and
+`resourceId`) = the 31 row it serves; its `requestId` is the HTTP request ID from `auditContext` (13).
+
+## What goes in the file
+
+`buildAccessSummary(deps, subjectId, options)` returns `{ personalData, processing, sharedWith, contact, manifest }`:
+
+- **Part 1** (`personalData`): for each store in `dataInventory.list()` with a purpose in the D1 scope, the reader is
+  called with the inventory's fields for that store minus `SECRET_FIELD_PATTERN` (password, hash, salt, otp, token,
+  secret, api key, mfa, totp, recovery code, session, nonce) and `excludeFields[store]`. Only those keys are copied
+  out of what the reader returns; anything else in the row is dropped. A store with no reader refuses the file.
+- **Part 2** (`processing`): one row per data class and purpose, with purpose text, ground, kind, operations and the
+  row's `retentionClass`.
+- **Part 3** (`sharedWith`): `disclosureLog.forSubject` rows for this subject only, minus `lawfulRequest` (s.11(2))
+  and `suppressed` (r.23(2)), grouped per recipient with name, role and country from `recipientRegister`. A recipient
+  missing from the register refuses the file: s.11(1)(b) needs its identity. Omitted rows leave no count or hint.
+- **Manifest**: export id, time, scope, register versions, stores and fields included, row counts. Its `exportId` is
+  the audit event's `exportManifestId`; keep `result.manifest` with the register row (31). `rowCount` in the event is
+  the number of Part 1 records; `subjectIds` is `[subjectId]`.
+
+**Refusals (500, the row goes `on_hold`):** a value that looks like ciphertext (binary, or 40+ unbroken base64
+characters; replace with `ciphertextCheck`, or `false` to turn off), an unknown record status, no contact, a store
+with no reader, an unregistered recipient, and the date-only rule below. Error messages name the store and field,
+never the value.
+
+**Conditional rules.** These depend on fields a stack may not have, and never break the builder when absent:
+- **Date-only fields (R13, T10):** off unless you pass `dateOnlyFields: { "<store>": ["dateOfBirth"] }`. Then the value
+  must be `YYYY-MM-DD` text and is written unchanged; a `Date` refuses the file, because a driver that turned a DATE
+  into local midnight has already shifted it. A listed field the store does not have is ignored.
+- **Restricted records (R10, T08):** a reader returns `{ data, status }` with `status` one of `RECORD_STATUSES`; no
+  status means `active`. A stack with no soft delete or hold simply never returns one.
+
+## Store readers
+
+One function per `dataInventory` store: `(subjectId, fields) => [{ data, status? }]`. It selects **only** `fields`, for
+this person only, through the normal data layer so encrypted fields come back decrypted (R11). D2: return what this
+person supplied, including about dependants; never what others supplied about them.
+
+```js
+// server/src/dpdp/export-readers.js
+const ident = (f) => `"${f.replace(/"/g, '""')}"`;            // field names come from the register, quoted anyway
+export const storeReaders = {
+  "postgres-main": async (subjectId, fields) => {
+    const { rows } = await pool.query(`SELECT ${fields.map(ident).join(", ")}, deleted_at FROM users WHERE id = $1`, [subjectId]);
+    return rows.map(({ deleted_at, ...data }) => ({ data: decryptFields(data), status: deleted_at ? "soft_deleted" : "active" }));
+  },
+};
+```
+
+PostgreSQL: make DATE columns come back as text: `import pg from "pg"; pg.types.setTypeParser(1082, (v) => v);`.
+SQLite stores dates as text already; keep them that way.
+
+## Format (D3)
+
+The default renderer is JSON (`renderJson`), machine-readable. For xlsx pass `render`: `toSheets(summary)` gives one
+sheet per part plus the contact, as rows of text with every formula start already neutralised (R12), ready for your
+xlsx writer. `toCsv(rows)` writes one sheet as RFC 4180 CSV with a UTF-8 BOM. JSON keeps raw values (no spreadsheet
+runs it). A renderer returns `{ bytes, contentType, extension }`.
+
+```js
+import { toSheets } from "../../../dpdp-kit/skill/utilities/export/export.mjs";
+const render = async (summary) => ({ bytes: await yourXlsxWriter(toSheets(summary)), extension: "xlsx",
+  contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+```
+
+## Delivery (D4) and register outage (D6)
+
+**Sync** (default): `{ status: 200, headers, body }` with `Cache-Control: no-store` and a file name built from the
+export id only.
+
+**Link** (`delivery: "link"`, `linkTtlMinutes` 1–1440, default 60, plus `linkStore` and `fileStore`): returns `202 {
+token, expiresAt }`. The token is 32 random bytes (base64url); only its SHA-256 is stored and it holds no personal
+data. `redeem(session, token)` works once, only for the person it was made for, before expiry; reuse, another person,
+expiry and a malformed token all get the same 404, and a found link's file is deleted. Run `purgeExpired()` on a schedule. Put the token in the URL path or a POST
+body, and keep it out of access logs.
+
+| Link store method | PostgreSQL |
+|---|---|
+| `insert(link)` | `INSERT INTO export_links (token_hash, export_id, subject_id, expires_at) VALUES ($1, $2, $3, $4)` |
+| `take(tokenHash)` | `DELETE FROM export_links WHERE token_hash = $1 RETURNING *` (atomic: single use) |
+| `takeExpired(at)` | `DELETE FROM export_links WHERE expires_at <= $1 RETURNING *` |
+
+SQLite 3.35+ supports the same `DELETE ... RETURNING`. With better-sqlite3 (synchronous), each method is one
+statement, so no `BEGIN` is needed; if the connection is shared with code that uses manual `BEGIN IMMEDIATE`
+transactions, put these calls through the same queue (see `../consent/README.md`, "SQLite").
+
+`fileStore` (`put`, `get`, `delete` by export id) is yours: private storage, encrypted at rest (see 42), never public
+(see 44). `createMemoryLinkStore()` and `createMemoryFileStore()` are for tests.
+
+**D6:** `registerDown: "refuse"` (default) answers 503 `register_unavailable` before anything is read.
+`"backfill"` builds the file, raises `request-register-gap` with the export id, returns `backfill: true` and writes
+the audit event with `resourceId: null`; your job back-fills the row from the alert and that event.
+
+## TypeScript
+
+`export.d.mts` gives full types; the real `loadRegisters`, `createAuthorizationGuard` and `createAuditRecorder` results
+fit the bindings with no cast. Requires `"moduleResolution": "node16"`, `"nodenext"` or `"bundler"`.
+
+After changing `export.mjs` or `export.d.mts`, run from the kit root:
+
+```bash
+npx -p typescript tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 \
+  skill/utilities/export/export.d.mts
+node -e 'import("./skill/utilities/export/export.mjs").then(m => { const d = require("fs").readFileSync("skill/utilities/export/export.d.mts", "utf8"); const missing = Object.keys(m).filter(k => !new RegExp(`(const|function|class) ${k}\\b`).test(d)); if (missing.length) { console.error("undeclared:", missing); process.exit(1); } console.log("all exports declared"); })'
+```
+
+For the wiring check, compile a scratch `.mts` that passes `loadRegisters(...)`, the 07 guard and the 13 recorder into
+`createAccessExport` (as `../integration.check.mts` does for the other utilities) with the same `tsc` flags.
+
+## Other stacks
+
+Port `export.mjs` and every test in `export.test.mjs`, keeping each T-ID in the test name.
+
+Not included: the screen with the contact (T11), the xlsx writer, file storage and its encryption, the back-fill job
+for D6, and the desk's intake (31).

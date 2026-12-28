@@ -62,7 +62,7 @@ describe("withdrawal (03) and erasure (17)", () => {
   it("erasure restricts now and erases after the r.8(3) minimum", async () => {
     const user = await testAccounts.create({ profile: true });
     await api.as(user).post("/rights/erasure", {});
-    expect(await erasureQueue.statusFor(user.subjectId)).toBe("restricted");
+    expect((await erasureQueue.statusFor(user.subjectId)).every((c) => c.status === "restricted")).toBe(true);   // one row per class
     clockSource.advance({ days: 366 });                          // test clock (D3)
     await erasureQueue.runDue();
     expect(await testAccounts.storesHolding(user.subjectId)).toEqual([]);

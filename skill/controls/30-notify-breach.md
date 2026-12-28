@@ -66,7 +66,7 @@ declare function subjectsWithDataIn(stores: string[], classes: string[], from: D
 async function notifyAffected(incidentId: string) {
   const inc = await incidentRegister.get(incidentId);
   if (!inc.approvedBy) throw new Error("approval required (D1)");
-  const stores = dataInventory.storesFor(inc.dataClasses);       // register lookup (27)
+  const stores = [...new Set(inc.dataClasses.flatMap((c) => dataInventory.byClass(c).map((r) => r.store.name)))];   // 27
   const all = await subjectsWithDataIn(stores, inc.dataClasses, inc.windowStart, inc.windowEnd);
   const ruledOut = await auditLogReader.provenNotReached(inc);   // narrows only; empty if unsure (D3)
   const contact = await contactSource.current();

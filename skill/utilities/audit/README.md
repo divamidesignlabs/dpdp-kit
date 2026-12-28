@@ -21,7 +21,7 @@ Each line is enforced in `audit.mjs` and proved by the test named in brackets.
   from `clockSource`) are set by the recorder. A caller that passes `eventId` or `at` is refused (T01, T10).
 - Only the canonical and optional fields from `reference/conventions.md` are accepted, copied one by one. Any other
   key is refused, with a specific message for keys that look like values (`old`, `new`, `email`, `phone`, ...) (T07).
-- `actorId`, `subjectId`, `resourceId`, `purposeId`, `requestId` and `exportManifestId` must be opaque IDs: no
+- `actorId`, `subjectId`, `resourceId`, `purposeId`, `requestId`, `exportManifestId` and `rightsRequestId` must be opaque IDs: no
   spaces, no `@`, no line breaks (T07). `sourceAddress` must be an IP address (T11).
 - `eventType` must be in `EVENT_TYPES`, the closed list (T08). A `data.update` with outcome `success` must list
   `changedFields`, and they must be field names (T07). An outcome of `failure` needs a `failureCategory` (T04).
@@ -36,6 +36,8 @@ Each line is enforced in `audit.mjs` and proved by the test named in brackets.
   alerts. It is not alerted and may carry `identifierHash` (T12). See "Public routes".
 - `oldRoles` and `newRoles` (lists of at most `LIMITS.roles` role ids) and `requestedBy` (an opaque ID) are accepted on
   `role.assign` and `role.revoke` only (07). `oldValue`, `newEmail` and other value-like keys are still refused (T07).
+- `rightsRequestId` (an opaque ID) is the 31 `requestRegister` id an action serves (17, 18, 19, 03). `requestId` is
+  always the server's HTTP/trace request ID from `auditContext`; the two are never swapped (T07).
 - A `config.change` with `resourceType: "audit-config"` raises `audit-config-changed` (T06).
 - `data.list` and `data.export` must carry `filter`, `rowCount`, and `subjectIds` or an `exportManifestId` (D1).
   Filter keys are kept; values are kept only for keys listed in `nonPersonalFilterKeys`, the rest are `[withheld]`.
@@ -217,14 +219,14 @@ inside your transaction. `insert(tx, record)` called with a `tx` is already insi
 let queue = Promise.resolve();
 const queued = (fn) => { const run = queue.then(fn); queue = run.catch(() => {}); return run; };
 const insertStmt = db.prepare(`INSERT INTO audit_records (event_id, event_type, outcome, actor_id, actor_type, subject_id,
-  resource_type, resource_id, purpose_id, request_id, source_address, at, details) VALUES
+  resource_type, resource_id, purpose_id, request_id, source_address, at, rights_request_id, details) VALUES
   (@eventId, @eventType, @outcome, @actorId, @actorType, @subjectId, @resourceType, @resourceId, @purposeId,
-   @requestId, @sourceAddress, @at, @details)`);
+   @requestId, @sourceAddress, @at, @rightsRequestId, @details)`);
 const CANONICAL = ["eventId", "eventType", "outcome", "actorId", "actorType", "subjectId", "resourceType",
   "resourceId", "purposeId", "requestId", "sourceAddress", "at"];
 const run = (r) => insertStmt.run({
-  ...Object.fromEntries(CANONICAL.map((f) => [f, r[f]])),
-  details: JSON.stringify(Object.fromEntries(Object.entries(r).filter(([f]) => !CANONICAL.includes(f)))),
+  ...Object.fromEntries(CANONICAL.map((f) => [f, r[f]])), rightsRequestId: r.rightsRequestId ?? null,
+  details: JSON.stringify(Object.fromEntries(Object.entries(r).filter(([f]) => !CANONICAL.includes(f) && f !== "rightsRequestId"))),
 });
 
 export const auditAdapter = {
@@ -255,16 +257,17 @@ CREATE TABLE audit_records (
   at TIMESTAMPTZ(3) NOT NULL,
   changed_fields JSONB, failure_category TEXT, prior_failures INTEGER, user_agent TEXT, identifier_hash TEXT,
   export_manifest_id TEXT, filter JSONB, row_count INTEGER, subject_ids JSONB,
-  old_roles JSONB, new_roles JSONB, requested_by TEXT,
+  old_roles JSONB, new_roles JSONB, requested_by TEXT, rights_request_id TEXT,
   CHECK ((actor_type = 'system') = (actor_id = 'unattributed')),
   CHECK (actor_id <> 'anonymous' OR actor_type = 'user')
 );
 CREATE INDEX audit_by_subject ON audit_records (subject_id, at);
 -- Existing table: ALTER TABLE audit_records ADD COLUMN old_roles JSONB, ADD COLUMN new_roles JSONB,
---   ADD COLUMN requested_by TEXT, ADD CONSTRAINT audit_anonymous_user CHECK (actor_id <> 'anonymous' OR actor_type = 'user');
+--   ADD COLUMN requested_by TEXT, ADD COLUMN rights_request_id TEXT, ADD CONSTRAINT audit_anonymous_user CHECK (actor_id <> 'anonymous' OR actor_type = 'user');
 -- SQLite cannot add a CHECK to an existing table: rebuild it (CREATE new, INSERT ... SELECT, rename) in one
 -- transaction, or rely on the recorder's own check until the next schema rebuild.
 CREATE INDEX audit_by_request ON audit_records (request_id);
+CREATE INDEX audit_by_rights_request ON audit_records (rights_request_id);
 CREATE TABLE audit_export_manifests (
   export_manifest_id TEXT PRIMARY KEY, subject_ids JSONB NOT NULL, at TIMESTAMPTZ(3) NOT NULL
 );
@@ -294,12 +297,15 @@ CREATE TABLE IF NOT EXISTS audit_records (
   outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failure', 'denied')), actor_id TEXT NOT NULL,
   actor_type TEXT NOT NULL CHECK (actor_type IN ('user', 'staff', 'service', 'system')),
   subject_id TEXT, resource_type TEXT NOT NULL, resource_id TEXT, purpose_id TEXT, request_id TEXT,
-  source_address TEXT, at TEXT NOT NULL, details TEXT,             -- details: JSON of the optional fields
+  source_address TEXT, at TEXT NOT NULL, rights_request_id TEXT,
+  details TEXT,                                                     -- details: JSON of the other optional fields
   CHECK ((actor_type = 'system') = (actor_id = 'unattributed')),
   CHECK (actor_id <> 'anonymous' OR actor_type = 'user')
 );
 -- Run on every start: a dropped or edited trigger is put back as written here.
 DROP TRIGGER IF EXISTS audit_records_no_update;
+CREATE INDEX IF NOT EXISTS audit_by_rights_request ON audit_records (rights_request_id);
+-- Existing table: ALTER TABLE audit_records ADD COLUMN rights_request_id TEXT;
 CREATE TRIGGER audit_records_no_update BEFORE UPDATE ON audit_records
   BEGIN SELECT RAISE(ABORT, 'audit records are append-only'); END;
 DROP TRIGGER IF EXISTS audit_records_no_delete;

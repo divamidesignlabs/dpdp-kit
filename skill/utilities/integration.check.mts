@@ -1,4 +1,4 @@
-// Type check for the kit-level wiring: the five utilities with their default options, bound to each other with no
+// Type check for the kit-level wiring: the eleven utilities with their default options, bound to each other with no
 // adapter, wrapper or cast. Not run; only compiled. See README.md, "Use the utilities together".
 // tsc --strict --noEmit --target es2022 --module nodenext --moduleResolution nodenext skill/utilities/integration.check.mts
 
@@ -7,6 +7,14 @@ import { createAuthorizationGuard, createMemoryRoleStore, createRoleAdmin, creat
 import { createConsentCapture, createConsentStore, createMemoryAdapter as consentMemory } from "./consent/consent.mjs";
 import { loadRegisters } from "./registers/registers.mjs";
 import { createMemoryProvider, createSecretStore } from "./secrets/secrets.mjs";
+import { createMemoryAdapter as noticeMemory, createNoticeRegistry } from "./notice/notice.mjs";
+import { createMemoryAdapter as requestMemory, createRequestRegister } from "./requests/requests.mjs";
+import {
+  createErasureQueue, createLegalHoldRegister, createMemoryHoldAdapter, createMemoryQueueAdapter, createRetentionSchedule,
+} from "./erasure/erasure.mjs";
+import { createMemoryAdapter as withdrawalMemory, createWithdrawal } from "./withdrawal/withdrawal.mjs";
+import { createCorrections, createMemoryCorrectionStore, loadFieldRules } from "./corrections/corrections.mjs";
+import { createAccessExport } from "./export/export.mjs";
 
 declare const registerFiles: { dataInventory: unknown; purposeRegister: unknown; recipientRegister: unknown };
 declare const permissionsJson: Parameters<typeof loadCatalogue>[0];
@@ -57,3 +65,82 @@ void roleAdmin.assign("a1", "s1", "support-agent", { requestId: ctx.requestId })
 registers.purposeRegister.list({ ground: "consent" });
 // @ts-expect-error a typo in a filter key fails
 registers.purposeRegister.list({ grond: "consent" });
+
+// ---- Batch 2: the shared binding shapes of conventions.md, written once and passed to every utility as they are ----
+
+const contactSource = { current: async () => ({ role: "DPO", name: "Data Protection Officer", email: "dpo@example.in", isDpo: true }) };
+const identityVerifier = {
+  verify: async (input: { subjectId: string | null; strength: string; proof?: unknown; session?: unknown }) =>
+    ({ verified: input.proof === "ok", subjectId: input.subjectId ?? undefined, method: input.strength, ref: "v-1" }),
+};
+const rateLimiter = { consume: async (_policy: string, _key: string) => ({ allowed: true, retryAfterSeconds: 0 }) };
+const processorNotifier = {
+  stop: async (_r: string, _n: { subjectId: string; purposeId: string; channel: string; noticeId: string }) => ({ confirmed: true }),
+  restrict: async (_r: string, _n: { subjectId: string; classId: string; eraseAfter: string; noticeId: string }) => ({ confirmed: true }),
+  erase: async (_r: string, _n: { subjectId: string; classId: string; noticeId: string }) => ({ confirmed: true, ref: "e-1" }),
+  correct: async (_r: string, _n: { subjectId: string; classIds: string[]; fields: string[]; requestId: string | null; noticeId: string }) =>
+    ({ confirmed: false }),
+};
+const notifier = { send: async (_s: string, _t: string, _d: Record<string, unknown>) => {} };
+
+const noticeRegistry = createNoticeRegistry({
+  adapter: noticeMemory(), purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
+  dataInventory: registers.dataInventory, contactSource, authorizationGuard, auditRecorder, alertSink, clockSource, notifier,
+}, { noticePurposeId: "privacy-duties", links: { notice: "/privacy", withdraw: "/w", rights: "/r", grievance: "/g", board: "https://board.example.in" } });
+const consentWithNotice = createConsentCapture({                         // the real registry, not a stub
+  consentStore, authorizationGuard, auditRecorder, clockSource, purposeRegister: registers.purposeRegister, noticeRegistry,
+});
+void noticeRegistry.markShown({ subjectId: "u1", actorId: "u1", actorType: "user", language: "en" }, { version: "1", hash: "h" })
+  .then((shown) => consentWithNotice.capture({ subjectId: "u1", actorId: "u1", actorType: "user", language: "en", ...shown }, {}));
+
+const requestRegister = createRequestRegister({
+  adapter: requestMemory(), clockSource, auditRecorder, alertSink, identityVerifier, contactSource, purposeRegister: registers.purposeRegister,
+  purposeId: "privacy-duties", serviceActorId: "rights-desk", deadlines: { grievance: 30 },
+});
+const erasureQueue = createErasureQueue({
+  adapter: createMemoryQueueAdapter(), dataInventory: registers.dataInventory, recipientRegister: registers.recipientRegister,
+  legalHoldRegister: createLegalHoldRegister({ adapter: createMemoryHoldAdapter(), dataInventory: registers.dataInventory, clockSource }),
+  retentionSchedule: createRetentionSchedule([{ classId: "marketing.prefs", retainDays: null, owner: "DPO" }]),
+  processingLog: { lastProcessedAt: async (_s: string, _c: string) => null },
+  storeErasers: { "postgres-main": { restrict: async () => {}, erase: async () => {}, holds: async () => false } },
+  processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource, erasurePurposeId: "privacy-duties",
+  purposeRegister: registers.purposeRegister,
+});
+const withdrawal = createWithdrawal({
+  consentStore, auditRecorder, authorizationGuard, clockSource, recipientRegister: registers.recipientRegister, processorNotifier, erasureQueue,
+  purposeRegister: registers.purposeRegister, alertSink, adapter: withdrawalMemory(), requestRegister, notifier,
+}, { confirmWithinHours: 72 });
+void withdrawal.withdraw({ subjectId: "u1", actorId: ctx.actorId, actorType: "user", requestId: ctx.requestId, sourceAddress: ctx.sourceAddress },
+  { purposeId: "course-offers" }, { rightsRequestId: "RQ-1" });
+
+declare const fieldRules: Parameters<typeof loadFieldRules>[0];
+const corrections = createCorrections({
+  correctionFieldRules: loadFieldRules(fieldRules, registers.dataInventory), correctionStore: createMemoryCorrectionStore(), authorizationGuard,
+  auditRecorder, requestRegister, notifier, contactSource, clockSource, secretStore, alertSink, rateLimiter,
+  recipientRegister: registers.recipientRegister, processorNotifier, identityVerifier, erasureQueue,
+}, { purposeId: "privacy-duties" });
+void corrections.submit({ subjectId: "u1", actorId: "s1", actorType: "staff", requestId: ctx.requestId }, { changes: [] }, { proof: "ok" });
+
+const exporter = createAccessExport({
+  identityVerifier, authorizationGuard, rateLimiter, requestRegister, auditRecorder, clockSource, alertSink,
+  dataInventory: registers.dataInventory, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
+  disclosureLog: { forSubject: async (_s: string) => [] }, contactSource, storeReaders: { "postgres-main": async () => [] },
+}, { purposeId: "privacy-duties" });
+void exporter.exportMine({ actorId: ctx.actorId, actorType: "user", requestId: ctx.requestId, sourceAddress: ctx.sourceAddress });
+void requestRegister.close("RQ-1", "refused", { reasonCode: "ground_not_covered", basis: "s.11(1)" }, ctx);
+
+// The retired shapes no longer fit (each line must fail to compile).
+const correctionDeps = { correctionFieldRules: loadFieldRules(fieldRules, registers.dataInventory), correctionStore: createMemoryCorrectionStore(),
+  authorizationGuard, auditRecorder, requestRegister, notifier, contactSource, clockSource, secretStore, alertSink, rateLimiter,
+  recipientRegister: registers.recipientRegister, identityVerifier, erasureQueue };
+// @ts-expect-error corrections' old processorNotifier.correct(recipientId, subjectId, change), which threw when unconfirmed
+createCorrections({ ...correctionDeps, processorNotifier: { correct: async (_r: string, _s: string, _c: object) => {} } }, { purposeId: "p" });
+// @ts-expect-error a rateLimiter answering { refused } instead of { allowed, retryAfterSeconds? }
+createCorrections({ ...correctionDeps, processorNotifier, rateLimiter: { consume: async () => ({ refused: false }) } }, { purposeId: "p" });
+// @ts-expect-error export's old identityVerifier.requireRecent(session)
+createAccessExport({ identityVerifier: { requireRecent: async () => true }, authorizationGuard, rateLimiter, requestRegister, auditRecorder,
+  clockSource, dataInventory: registers.dataInventory, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
+  disclosureLog: { forSubject: async () => [] }, contactSource, storeReaders: {} }, { purposeId: "p" });
+createRequestRegister({ adapter: requestMemory(), clockSource, auditRecorder, alertSink, identityVerifier, purposeId: "p", serviceActorId: "s",
+  // @ts-expect-error a contact without an email
+  deadlines: { grievance: 30 }, contactSource: { current: async () => ({ role: "DPO", name: "DPO", isDpo: true }) } });

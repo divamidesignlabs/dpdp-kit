@@ -107,7 +107,7 @@ async function signIn(req: SignInReq) {
 // Illustrative TypeScript: adapt to the host stack using the bindings.
 // BAD: only known accounts get counted and a 429, so the 429 reveals which accounts exist.
 const account = await findAccount(email);
-if (account && (await rateLimiter.consume("signin", `acct:${account.id}`)).refused) return res.status(429).end();
+if (account && (await rateLimiter.consume("signin", `acct:${account.id}`)).allowed === false) return res.status(429).end();
 // BAD: the caller picks their own address, and missing addresses share one "unknown" bucket.
 const ip = req.headers["x-forwarded-for"]?.split(",")[0] ?? "unknown";
 // BAD: the limiter fails open silently.

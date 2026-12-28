@@ -28,9 +28,14 @@ Verified against: <branch>, <date>
 | `retentionSchedule` | |
 | `erasureQueue` | |
 | `legalHoldRegister` | |
+| `processingLog` | |
+| `storeErasers` | |
 | `requestRegister` | |
+| `nominationStore` | |
 | `contactSource` | |
 | `identityVerifier` | |
+| `correctionFieldRules` | |
+| `correctionStore` | |
 | `notifier` | |
 | `guardianVerifier` | |
 | `processorNotifier` | |
@@ -62,13 +67,13 @@ Verified against: <branch>, <date>
 
 ## 01 Show Privacy Notice
 
-Applies when: Any processing relies on consent (the s.5 notice attaches to consent requests). For products that process only on s.7 grounds the notice is recommended practice; if built, its rules are `(policy)`.
+Applies when: Any processing relies on consent (the s.5 notice attaches to consent requests). For products that process only on s.7 grounds the notice is recommended practice; if built, its rules are `(policy)`
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `noticeRegistry`, `purposeRegister`, `subjectProfile`, `retentionSchedule`, `recipientRegister`, `contactSource`, `notifier`, `authorizationGuard`, `auditRecorder`, `clockSource`
+Shared: `noticeRegistry`, `purposeRegister`, `dataInventory`, `recipientRegister`, `retentionSchedule`, `subjectProfile`, `contactSource`, `notifier`, `authorizationGuard`, `auditRecorder`, `auditContext`, `alertSink`, `clockSource`
 
 
 Decisions:
@@ -77,8 +82,9 @@ Decisions:
 - D3 Recipients in the notice: 
 - D4 Languages: 
 - D5 What counts as a material change: 
-- D6 People whose data others enter: 
-- D7 Re-notice channel: 
+- D6 People whose data others enter (for example dependants added by an employee): 
+- D7 Re-notice channel, for pre-commencement consents (L2) and, by choice, consents under an older version: 
+- D8 When the server records "shown" (R23): 
 
 Gaps:
 
@@ -115,16 +121,16 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `consentStore`, `purposeRegister`, `recipientRegister`, `processorNotifier`, `notifier`, `identityVerifier`, `authorizationGuard`, `erasureQueue`, `auditRecorder`, `alertSink`, `clockSource`
+Shared: `consentStore`, `purposeRegister`, `recipientRegister`, `processorNotifier`, `notifier`, `identityVerifier`, `authorizationGuard`, `erasureQueue`, `requestRegister`, `auditRecorder`, `alertSink`, `secretStore`, `clockSource`
 
 
 Decisions:
 - D1 Time to stop: 
-- D2 How processors are told: 
+- D2 How are processors told?: 
 - D3 Grain: 
 - D4 Confirmation: 
 - D5 Withdrawal from a message: 
-- D6 Assisted channel: 
+- D6 Assisted channel (phone, desk): 
 - D7 Withdrawal of a consent the service depends on: 
 
 Gaps:
@@ -442,13 +448,13 @@ Gaps:
 
 ## 17 Enable Delete Pipeline
 
-Applies when: Always (s.8(7) is not limited to a ground). Erasure on request (s.12(3)) covers data given with consent or under s.7(a). The inactivity section applies only to the Third Schedule classes.
+Applies when: Always: s.8(7) is not limited to a ground. Erasure on request (s.12(3)) covers data given with consent or under s.7(a). Inactivity erasure (§5.5) applies only to the Third Schedule classes
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `erasureQueue`, `dataInventory`, `retentionSchedule`, `legalHoldRegister`, `processorNotifier`, `requestRegister`, `notifier`, `auditRecorder`, `alertSink`, `clockSource`
+Shared: `erasureQueue`, `dataInventory`, `retentionSchedule`, `legalHoldRegister`, `recipientRegister`, `processorNotifier`, `requestRegister`, `notifier`, `auditRecorder`, `alertSink`, `clockSource`, `processingLog`, `storeErasers`
 
 
 Decisions:
@@ -465,22 +471,18 @@ Gaps:
 
 ## 18 Allow User Corrections
 
-Applies when: Data given with consent or under s.7(a) (s.12). For data held only on other s.7 grounds (for example s.7(i)), the request route is recommended practice: build it by choice and its rules are then (policy). The s.8(3) accuracy duty applies always.
+Applies when: Data given with consent or under s.7(a) (s.12). The s.8(3) accuracy duty applies always. For data held only on other s.7 grounds (for example s.7(i)), the request route is recommended practice: build it by choice and its rules are then (policy)
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `identityVerifier`, `notifier`, `requestRegister`, `auditRecorder`, `authorizationGuard`, `rateLimiter`, `contactSource`, `dataInventory`, `recipientRegister`, `alertSink`, `clockSource`
+Shared: `correctionFieldRules`, `correctionStore`, `dataInventory`, `recipientRegister`, `disclosureLog`, `processorNotifier`, `identityVerifier`, `authorizationGuard`, `rateLimiter`, `requestRegister`, `notifier`, `contactSource`, `auditRecorder`, `secretStore`, `erasureQueue`, `alertSink`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `correctionFieldRules` | |
-| `correctionStore` | |
 
 Decisions:
 - D1 Route per field: 
-- D2 Fields the app cannot edit directly: 
+- D2 Fields the app cannot edit directly (held by a source system, derived, or verified from a document): 
 - D3 Sign-in and recovery details: 
 - D4 Review: 
 - D5 Evidence: 
@@ -492,13 +494,13 @@ Gaps:
 
 ## 19 Provide Downloadable Data
 
-Applies when: The product holds personal data given with consent or under s.7(a) (s.11). For data held only on other s.7 grounds (for example s.7(i)), the control is recommended practice: build it by choice and its rules are then (policy).
+Applies when: The product holds personal data given with consent or under s.7(a) (s.11). For data held only on other s.7 grounds (for example s.7(i)), the control is recommended practice: build it by choice and its rules are then (policy)
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `identityVerifier`, `dataInventory`, `purposeRegister`, `recipientRegister`, `disclosureLog`, `requestRegister`, `contactSource`, `rateLimiter`
+Shared: `identityVerifier`, `dataInventory`, `purposeRegister`, `recipientRegister`, `disclosureLog`, `requestRegister`, `contactSource`, `rateLimiter`, `authorizationGuard`, `auditRecorder`, `auditContext`, `alertSink`, `clockSource`
 
 | Binding | Use in this repo |
 |---|---|
@@ -787,17 +789,14 @@ Gaps:
 
 ## 31 Run a Rights and Grievance Desk
 
-Applies when: Always for grievances (s.13) and nomination (s.14). Access, correction and erasure requests (s.11–s.12) cover data given with consent or under s.7(a); for data held only on another s.7 ground the desk still records and answers the request (policy).
+Applies when: Always for grievances (s.13) and nomination (s.14). Access, correction and erasure requests (s.11–s.12) cover data given with consent or under s.7(a); for data held only on another s.7 ground the desk still records and answers the request (policy)
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `requestRegister`, `identityVerifier`, `purposeRegister`, `erasureQueue`, `contactSource`, `notifier`, `alertSink`, `rateLimiter`, `auditRecorder`, `clockSource`
+Shared: `requestRegister`, `identityVerifier`, `nominationStore`, `purposeRegister`, `erasureQueue`, `contactSource`, `notifier`, `alertSink`, `rateLimiter`, `auditRecorder`, `auditContext`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `nominationStore` | |
 
 Decisions:
 - D1 Grievance response period: 

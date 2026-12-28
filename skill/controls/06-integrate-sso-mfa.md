@@ -73,7 +73,7 @@ Ask the user; do not guess. Record the answers in `.dpdp-kit/project-bindings.md
 // Illustrative TypeScript: adapt to the host stack using the bindings.
 async function signIn(identifier: string, password: string, preAuthSessionId: string) {
   const identifierHash = await identifierHasher.hash(identifier);    // same key whether or not it exists
-  await rateLimiter.consume("signin", identifierHash);                // numbers: see 12
+  if ((await rateLimiter.consume("signin", identifierHash)).allowed === false) throw new Error("RATE_LIMITED");   // see 12
   const { account, failureCategory } = await credentialStore.verify(identifier, password);
   eventLogger.write({ eventType: "auth.signin", outcome: account ? "success" : "failure", failureCategory,
     actorId: account?.id, actorType: account?.type, identifierHash, at: clockSource.now() });
@@ -89,7 +89,7 @@ async function signIn(identifier: string, password: string, preAuthSessionId: st
 async function completeSecondFactor(challengeId: string, code: string) {
   const ch = await secondFactorService.getActiveChallenge(challengeId);
   if (!ch) throw new Error("SIGN_IN_FAILED");
-  await rateLimiter.consume("otp-verify", ch.accountId);               // new code does not reset it
+  if ((await rateLimiter.consume("otp-verify", ch.accountId)).allowed === false) throw new Error("RATE_LIMITED");   // a new code does not reset it
   const ok = await secondFactorService.verifyAndConsume(ch, code);
   eventLogger.write({ eventType: "auth.mfa", outcome: ok ? "success" : "failure", actorId: ch.accountId,
     actorType: ch.accountType, failureCategory: ok ? undefined : "bad_second_factor", at: clockSource.now() });

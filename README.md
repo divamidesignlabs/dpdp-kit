@@ -35,6 +35,12 @@ dpdp-kit/
   skill/utilities/audit/         control 13 utility: auditRecorder and auditContext
   skill/utilities/secrets/       control 26 utility: secretStore with inventory checks
   skill/utilities/registers/     control 27 utility: register loader and lookups
+  skill/utilities/notice/        control 01 utility: noticeRegistry (versions, languages, markShown, re-notice)
+  skill/utilities/withdrawal/    control 03 utility: withdrawal, processor stops, erasure hand-over
+  skill/utilities/erasure/       control 17 utility: erasureQueue, retentionSchedule, legalHoldRegister
+  skill/utilities/corrections/   control 18 utility: corrections with review, history and propagation
+  skill/utilities/export/        control 19 utility: access summary and "download my data"
+  skill/utilities/requests/      control 31 utility: requestRegister (intake, identity check, deadlines)
   skill/controls/db/DB-NN-*.md    database controls (DB-01–28), index in skill/controls/db/README.md
   skill/reference/dpdp-law.md    Act and Rules provisions the controls cite (official text)
   skill/reference/conventions.md owner of each rule, shared binding names, default values

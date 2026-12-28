@@ -7,7 +7,7 @@ number; the other control writes "see NN" and does not restate it.
 
 | Topic | Owner | Others refer to it |
 |---|---|---|
-| Notice content, versions, languages, re-notice; the notice's data list comes from `purposeRegister`; the stored language choice | 01 | 02, 03, 04, 05, 29 |
+| Notice content, versions, languages, re-notice; what counts as shown (01 R23); the notice's data list comes from `purposeRegister`; the stored language choice | 01 | 02, 03, 04, 05, 29 |
 | Consent capture, consent record and its fields, proof (s.6(10)), Consent Manager intake | 02 | 03, 04, 19, 32 |
 | Withdrawal: stop processing, tell processors, then hand over to erasure | 03 | 04, 17 |
 | `purposeRegister`, purpose check at use, legitimate-use ground (s.7), objection to s.7(a), `disclosureLog` | 04 | 02, 05, 19, 27, 32 |
@@ -71,8 +71,8 @@ versioned file in the repo; 27 sets the format, and by default it is YAML under 
 `loadRegisters` from `utilities/registers/` as read-only lookups, and patterns call that lookup, for example `purposeRegister.get(id)`. Changing a register
 is a reviewed change to that file.
 
-`disclosureLog`, `consentStore`, `requestRegister`, `subjectProfile` and `legalHoldRegister` are **runtime stores**
-in the app's database.
+`disclosureLog`, `consentStore`, `requestRegister`, `nominationStore`, `correctionStore`, `subjectProfile` and
+`legalHoldRegister` are **runtime stores** in the app's database.
 
 ## Shared binding names
 
@@ -82,20 +82,25 @@ Use these exact names. A control may add its own bindings, but must not rename t
 |---|---|
 | `dataInventory` | Register: every store, field and data class holding personal data, with country/region and retention class. Owner 27; field-level rules from 05 |
 | `purposeRegister` | Register: each specified purpose with its `ground` (consent or an s.7 clause), `kind` (service / communication / analytics (aggregate only) / profiling / marketing / tracking / advertising / legal; s.9(3) blocks tracking, profiling and advertising for children), the data classes it uses, allowed recipients, and `exemption` (a Fourth Schedule item, if claimed, see 32). Owner 04 |
-| `noticeRegistry` | Versioned privacy notices and their languages (owner 01) |
+| `noticeRegistry` | Versioned, hash-pinned privacy notices and their languages, and the record that a person was shown one (`markShown`; what counts as shown: 01 R23) (owner 01) |
 | `consentStore` | Runtime, append-only, tamper-evident consent records. Fields: subjectId, purposeId, channel, `state` (granted / denied / withdrawn / expired), noticeVersion, noticeHash, language, source (direct / consentManager), consentManagerId, `proxy` (true when staff or a representative captured it, with the actor in `actorId` and `actorType`), at, prevHash and rowHash (keyed chain), and for 32 `guardianSubjectId`, `verificationMethod`, `verificationRef`, `verifiedBy`. Full specification: 02 §6. Owner 02 |
 | `recipientRegister` | Register: processors and other fiduciaries that receive data: what, why, country, contract with security clauses. Owner 27 |
 | `disclosureLog` | Runtime: one row per actual disclosure of a person's data to a recipient (subjectId, recipientId, purposeId, data classes, at, `lawfulRequest` flag for s.11(2), `suppressed` flag for r.23(2)). Written by the purpose check at sharing time (04); read by 19 |
 | `subjectProfile` | Runtime: per-person attributes the controls need: `preferredLanguage` (01), `isChild`, `guardedAdult`, `guardianSubjectId` (32) |
 | `retentionSchedule` | Register: retention per data class (owner 17) and per log type (owner 15): legal minimum, ceiling, owner |
-| `erasureQueue` | Hand-over to 17: an erasure job. 17 applies holds and the r.8(3) minimum |
-| `legalHoldRegister` | Runtime: holds per subject and data class that block erasure, with reason and end date (owner 17) |
+| `erasureQueue` | Hand-over to 17: an erasure job per subject, data class and trigger. 17 applies holds and the r.8(3) minimum, and closes the 31 row a job carries |
+| `legalHoldRegister` | Runtime: holds per subject and ONE data class that block erasure, with reason and end date (owner 17) |
+| `processingLog` | When a person's data class was last processed, other than the r.8(3) retention itself: the start of the r.8(3) year (owner 17, D8) |
+| `storeErasers` | One restrict / erase / holds helper per store in `dataInventory`, database stores first (owner 17) |
 | `requestRegister` | Runtime: one row per rights request or grievance (owner 31) |
+| `nominationStore` | Runtime: nominees per person and the reviewed proof of death or incapacity (owner 31, s.14) |
 | `contactSource` | The one source of the DPO or contact details (owner 20) |
-| `identityVerifier` | Re-checks who is asking before a rights action or sensitive change |
+| `identityVerifier` | Re-checks who is asking before a rights action or sensitive change, at a named strength (owner 31 for the levels) |
+| `correctionFieldRules` | Register: per correctable field, its route (direct or review), validation, reviewers, evidence and key ID; covers every `dataInventory` field (owner 18) |
+| `correctionStore` | Runtime: corrected values in every inventory copy, pending reviews, append-only encrypted history, propagation results (owner 18) |
 | `notifier` | Sends email, SMS or in-app messages through a registered channel, in `subjectProfile.preferredLanguage` |
 | `guardianVerifier` | Checks a parent (r.10) or lawful guardian (r.11) before consent is recorded (owner 32; 02 uses it) |
-| `processorNotifier` | Tells processors to stop processing, restrict or erase, and records their confirmation |
+| `processorNotifier` | Tells processors to stop processing, restrict, erase or correct, and returns their confirmation (03, 17, 18) |
 | `authorizationGuard` | Server-side permission and scope check (owner 07) |
 | `permissionCatalogue` | Register: versioned permission catalogue and role matrix (owner 07) |
 | `roleStore` | Runtime: role assignments and approval requests, read live (owner 07) |
@@ -151,13 +156,46 @@ Use these exact signatures so the same call reads the same everywhere:
   `groundFor(subjectId, purposeId)` when loading the registers (see 27).
 - `disclosureLog.record(row)`, `.forSubject(subjectId)`.
 - `subjectProfile.get(subjectId)`.
-- `requestRegister.open({ type, subjectId, channel })` returns a `requestId`. Then `.update(requestId, { status })`
-  and `.close(requestId, outcome)`.
-- `erasureQueue.request({ subjectId, classIds, trigger, requestId? })`. The caller resolves `classIds`, for example
-  with `purposeRegister.classesOnlyFor(subjectId, purposeId)`.
-- `rateLimiter.consume(policyName, key)`.
+- `requestRegister.open(input, ctx?, { verified? }?)` returns a `requestId`; `input` is `{ type, subjectId, channel,
+  idempotencyKey?, consentManagerId?, nomineeId? }`. `{ verified: { method, ref? } }` only from a caller that has just
+  run the D4 check itself for the person's own request (19's step-up). Then `.verify(requestId, proof, ctx?)` (calls
+  `identityVerifier` at the row's D4 strength; never stores the proof), `.update(requestId, { status?, handlerId? },
+  ctx?)` and `.close(requestId, outcome, { reasonCode, basis }?, ctx?)`. `refused` and `partly_fulfilled` need
+  `reasonCode` and `basis`; `in_progress`, `fulfilled` and `partly_fulfilled` need a verified requester. Every caller
+  passes `ctx` (`auditContext` output, or the job's) on every call. Also `.acknowledgement(requestId)`,
+  `.reply(requestId)`, `.checkDeadlines()` (owner 31).
+- `identityVerifier.verify({ subjectId, strength, proof?, session? })` returns `{ verified, subjectId?, method?, ref? }`.
+  `strength` is `session`, `step-up`, `otp` or `assisted` (31 D4) or `contact-change` (18 D3). The caller acts only on
+  `verified: true` for the same `subjectId`; the proof and session are never stored, only `method` and `ref`.
+- `erasureQueue.request({ subjectId, classIds, trigger, requestId? })` returns `{ jobIds, created }`. `trigger` is one
+  of `withdrawal`, `purpose_end`, `objection`, `field_removed`, `request`, `inactivity`; `requestId` is the 31 row,
+  which 17 then closes. The caller resolves `classIds`, for example with `purposeRegister.classesOnlyFor(subjectId,
+  purposeId)`. Then `.runErasure(job)`, `.runDue({ dryRun? })` on a schedule, `.statusFor(subjectId)` (one entry per
+  class: `{ jobId, classId, trigger, status, notBefore, keptReason, ... }`) (owner 17).
+- `legalHoldRegister.place({ subjectId, classId, reason, endsAt, placedBy })`, `.activeFor(subjectId, classId, at?)`,
+  `.release(holdId, { by })`; a hold covers one data class (owner 17).
+- `processorNotifier.stop(recipientId, { subjectId, purposeId, channel, noticeId })` (03),
+  `.restrict(recipientId, { subjectId, classId, eraseAfter, noticeId })` and `.erase(recipientId, { subjectId, classId,
+  noticeId })` (17), `.correct(recipientId, { subjectId, classIds, fields, requestId, noticeId })` (18; the host sends
+  the current values). Each returns `{ confirmed, ref? }`: "not confirmed" is `confirmed: false`, never a throw; a
+  throw is a transport error. `noticeId` makes a repeat idempotent.
+- `rateLimiter.consume(policyName, key)` returns `{ allowed, retryAfterSeconds? }`. The caller refuses with 429 when
+  `allowed === false`; a thrown error with status 429 also refuses (owner 12).
 - `notifier.send(subjectId, templateId, data, { channels? })`.
-- `contactSource.current()`.
+- `contactSource.current()` returns `{ role, name, email, phone?, address?, isDpo }`; `email` is required, and every
+  copy (notice, acknowledgement, reply, export) takes only these fields (owner 20).
+- `noticeRegistry.current(language)` and `.get(version, language)` return `{ version, hash, language, publishedAt,
+  document }`; `.markShown(session, { version, hash })` records `notice.shown` and returns `{ shownNoticeVersion,
+  shownNoticeHash, shownNoticeLanguage }` for the session (what counts as shown: 01 R23); `.publish(actor, contents,
+  ctx?)`, `.sendNotice(ctx, subjectId, reason)`, `.changesSince(version, language)`, `.proofFor(consentRecord)`,
+  `.checkCoverage()` (owner 01).
+- Withdrawal (03): `withdrawal.withdraw(session, { purposeId, channel? }, { rightsRequestId?, verifiedIdentity? }?)`,
+  `.withdrawAll(session, ctx?)`, `.retryOpen(jobCtx)`, `.confirmStop(noticeId, { ref? }, jobCtx)`.
+- Correction (18): `corrections.submit(session, { changes, reason?, evidenceRefs? }, { rightsRequestId?, channel?,
+  proof? }?)`, `.review(session, requestId, decision)`, `.history(session, subjectId)`, `.propagate(subjectId, fields,
+  { requestId?, batchId? })`. Staff acting for a person open the 31 row on the `assisted` channel and 31 verifies it.
+- Access and download (19): `exportBuilder.exportMine(session)` (self-service: opens the 31 row), `.exportFor(session,
+  subjectId, requestId)` (routed from 31), `.redeem(session, token)`, `.purgeExpired()`.
 - `secretStore.read(name)`; `assertRequiredSecrets(secretStore, inventory)` at start-up; `secretStore.useSecret(name,
   fn)` refetches once on an auth failure; `secretStore.checkRotation(lastRotated)` raises `secret-rotation-due`; an inventory entry with
   `rotationDays: null` and a `noRotationReason` is skipped (owner 26).
@@ -170,9 +208,11 @@ Use these exact signatures so the same call reads the same everywhere:
 - Types: `access`, `correction`, `erasure`, `withdrawal`, `objection`, `grievance`, `nomination`, `nominee_action`.
 - Status: `received`, `verifying`, `in_progress`, `on_hold`, `closed`.
 - Outcome: `fulfilled`, `partly_fulfilled`, `refused`, `withdrawn_by_requester`.
+- Channel `assisted`: a request staff file for a person (18 D7, 03 D6); only staff may open it, and it is checked at
+  strength `assisted`. Channel `consent-manager` carries a `consentManagerId`.
 
-Whoever receives a request opens exactly one row. Controls 17, 18 and 19 take the `requestId` and update or close
-that row.
+Whoever receives a request opens exactly one row. Controls 03, 17, 18 and 19 take the `requestId` and update or close
+that row; when 03 hands a withdrawal's classes to 17 with the `requestId`, 17 closes it.
 
 **Rate-limit policy names (owner 12).** `signin`, `otp-send`, `otp-verify`, `signup`, `password-reset`,
 `rights-request`, `public-form`, `export`, `api-user`, `api-anon`.
@@ -212,6 +252,9 @@ A control may add optional fields that hold no personal data:
 - `userAgent`;
 - `identifierHash`, from `identifierHasher`;
 - `exportManifestId`, a reference to the stored list of subjectIds an export or bulk read returned;
+- `rightsRequestId`: the 31 register id an action serves (17, 18, 19, 03). `requestId` is always the server's HTTP or
+  trace request ID from `auditContext`; on `request.*` events 31 also puts the register id in `resourceId`
+  (`resourceType: "request"`);
 - `filter`, `rowCount` and `subjectIds` on `data.list` and `data.export` (D1 of 13): filter keys are field names;
   values only for keys the team lists as non-personal; at most 100 subjectIds inline, otherwise `exportManifestId`;
 - `oldRoles` and `newRoles`, as role ids, on `role.assign` and `role.revoke`; `requestedBy`, the opaque actor ID of

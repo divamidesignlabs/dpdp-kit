@@ -1,6 +1,7 @@
-// Kit-level test: the five utilities wired together with their DEFAULT options and no adapter, wrapper or second
+// Kit-level test: the eleven utilities wired together with their DEFAULT options and no adapter, wrapper or second
 // recorder in between, as a host app would wire them. Each utility's own tests prove its control; this file proves
-// that their contracts fit (purposeId on every event, role fields, D2 failure modes, list events, types of calls).
+// that their contracts fit (purposeId on every event, role fields, D2 failure modes, list events, types of calls,
+// and for batch 2: the 31 register's verify / close rules, rightsRequestId, the erasure hand-over and its close).
 // Run: node --test skill/utilities/*.test.mjs skill/utilities/*/*.test.mjs
 
 import assert from "node:assert/strict";
@@ -10,6 +11,14 @@ import { createAuthorizationGuard, createMemoryRoleStore, createRoleAdmin, creat
 import { createConsentCapture, createConsentStore, createMemoryAdapter as createConsentAdapter } from "./consent/consent.mjs";
 import { loadRegisters } from "./registers/registers.mjs";
 import { createMemoryProvider, createSecretStore } from "./secrets/secrets.mjs";
+import { createMemoryAdapter as createNoticeAdapter, createNoticeRegistry } from "./notice/notice.mjs";
+import { createMemoryAdapter as createRequestAdapter, createRequestRegister } from "./requests/requests.mjs";
+import {
+  createErasureQueue, createLegalHoldRegister, createMemoryHoldAdapter, createMemoryQueueAdapter, createRetentionSchedule,
+} from "./erasure/erasure.mjs";
+import { createMemoryAdapter as createWithdrawalAdapter, createWithdrawal } from "./withdrawal/withdrawal.mjs";
+import { createCorrections, createMemoryCorrectionStore, loadFieldRules } from "./corrections/corrections.mjs";
+import { createAccessExport } from "./export/export.mjs";
 
 const SECURITY = "security-monitoring";
 const row = (cls, purposeIds) => ({
@@ -173,4 +182,248 @@ test("a list uses scopedFilter, then the caller writes data.list with rowCount a
   // A privileged role's list: the guard still leaves data.list to the caller (it could not give rowCount).
   assert.deepEqual(await a.authorizationGuard.scopedFilter("an1", "note:list", {}, []), { tenantId: "t1" });
   assert.equal(a.records().length, 1);
+});
+
+// ---- Batch 2: notice (01), withdrawal (03), erasure (17), corrections (18), export (19), requests (31) ----------
+
+const DUTIES = "privacy-duties";                    // one s.7 purpose for the desk, notices, erasure and exports here
+const MAILER = {
+  id: "mailer", name: "Example Mail Pvt Ltd", role: "processor", dataClasses: ["contact.email", "marketing.prefs", "profile.name"],
+  purposeIds: ["learner-support", "course-offers"], ground: "s.7(a)", country: "IN", region: "ap-south-1", codeRef: "src/mail.ts",
+  contract: { ref: "DPA-1", date: "2026-10-01", securityClauses: true, eraseOnInstruction: true },
+};
+const REGISTERS_2 = {
+  dataInventory: [row("contact.email", ["learner-support", "course-offers", DUTIES]), row("marketing.prefs", ["course-offers"]),
+    row("profile.name", ["learner-support"]), row("network.ip", [SECURITY])],
+  purposeRegister: [
+    purpose("learner-support", "s.7(a)", "service", ["contact.email", "profile.name"], { recipients: ["mailer"] }),
+    purpose("course-offers", "consent", "marketing", ["contact.email", "marketing.prefs"], { channels: ["email"], recipients: ["mailer"] }),
+    purpose(SECURITY, "s.7(a)", "service", ["network.ip"]),
+    purpose(DUTIES, "s.7(d)", "legal", ["contact.email"], { groundBasis: "DPDP Act s.5, s.11 to s.14; r.8(3)" }),
+  ],
+  recipientRegister: [MAILER],
+};
+const CATALOGUE_2 = {
+  version: "2026-12-28",
+  permissions: {
+    "consent:write": { self: true, event: null }, "consent:read": { self: true, event: null }, "notice:publish": { event: null, purposeId: DUTIES },
+    "personal-data:export": { self: true, purposeId: DUTIES }, "correction:request": { self: true, event: null },
+    "correction:review": { event: null }, "correction:history": { event: "data.read", purposeId: DUTIES },
+  },
+  roles: {
+    "notice-editor": { permissions: ["notice:publish"], privileged: true },
+    "support-agent": { permissions: ["consent:write", "correction:request"] },
+    "correction-reviewer": { permissions: ["correction:review", "correction:history"] },
+    "rights-desk": { permissions: ["personal-data:export"] },
+  },
+};
+const CONTACT = { role: "Data Protection Officer", name: "Data Protection Officer", email: "dpo@example.in", isDpo: true };
+const LINKS = { notice: "/privacy", withdraw: "/privacy/consents", rights: "/privacy/requests", grievance: "/privacy/grievance",
+  board: "https://board.example.in/complaints" };
+const NOTICE_TEXT = {
+  title: "Privacy notice", summary: "We use your email to support you and, if you agree, to send course offers.",
+  purposes: {
+    "learner-support": { purpose: "Support your learning", uses: "Course access and help desk replies" },
+    "course-offers": { purpose: "Course offers by email", uses: "Emails about new courses" },
+    [SECURITY]: { purpose: "Keep the service secure", uses: "Detect misuse" },
+    [DUTIES]: { purpose: "Meet our legal duties", uses: "Answer your requests and keep the records the law requires" },
+  },
+  dataClasses: { "contact.email": "Email address", "marketing.prefs": "Offer preferences", "profile.name": "Display name", "network.ip": "IP address" },
+  retention: { account: "Until 1 year after you close your account" },
+  recipients: { mailer: "Email delivery service in India" },
+  routes: { withdraw: "Change or withdraw consent", rights: "Access, correct or erase your data", grievance: "Raise a grievance",
+    board: "Complain to the Data Protection Board of India" },
+};
+const CORRECTION_KEY = "corrections-key";
+const FIELD_RULES = {
+  email: { classId: "contact.email", route: "review", keyId: CORRECTION_KEY, validate: (v) => String(v).trim().toLowerCase() },
+  prefs: { classId: "marketing.prefs", route: "direct", keyId: CORRECTION_KEY, validate: (v) => String(v) },
+  name: { classId: "profile.name", route: "direct", keyId: CORRECTION_KEY, validate: (v) => String(v).trim() },
+  ip: { classId: "network.ip", route: "review", editable: false, keyId: CORRECTION_KEY, validate: (v) => String(v) },
+};
+
+function app2() {
+  const alerts = [], stops = [], restricts = [], corrections = [], verifications = [];
+  let now = new Date("2026-12-28T10:00:00.000Z");
+  const clockSource = { now: () => new Date(now) };
+  const alertSink = { raise: async (name, details) => { alerts.push({ name, ...details }); } };
+  let consentStore;
+  const groundFor = async (subjectId, purposeId) => {                       // 27: does the person still have a ground?
+    const p = registers.purposeRegister.get(purposeId);
+    return p.ground !== "consent" || consentStore.hasConsent(subjectId, purposeId, "email");
+  };
+  const registers = loadRegisters(REGISTERS_2, { groundFor });
+  const auditAdapter = createAuditAdapter();
+  const auditRecorder = createAuditRecorder({ adapter: auditAdapter, clockSource, alertSink });
+  const auditContext = createAuditContext({ clientAddressResolver: { resolve: (req) => req.address ?? null } });
+  const secretStore = createSecretStore({
+    provider: createMemoryProvider({ "consent-ledger-hmac-key": "a1".repeat(32), [CORRECTION_KEY]: "c3".repeat(32) }), clockSource, alertSink,
+    inventory: [
+      { name: "consent-ledger-hmac-key", purpose: "consent chain", owner: "security-lead", kind: "hmac-key", minBytes: 32, encoding: "hex",
+        rotationDays: null, noRotationReason: "consent rows carry no key id" },
+      { name: CORRECTION_KEY, purpose: "correction history", owner: "security-lead", kind: "encryption-key", minBytes: 32, encoding: "hex",
+        rotationDays: null, noRotationReason: "history rows carry their key id" },
+    ],
+  });
+  const roleStore = createMemoryRoleStore({
+    actors: { u1: "user", u2: "user", ed1: "staff", s1: "staff", r1: "staff", d1: "staff" },
+    assignments: [["ed1", "notice-editor"], ["s1", "support-agent"], ["r1", "correction-reviewer"], ["d1", "rights-desk"]],
+  });
+  const authorizationGuard = createAuthorizationGuard({ catalogue: loadCatalogue(CATALOGUE_2), roleStore, auditRecorder, alertSink, clockSource,
+    securityPurposeId: SECURITY, purposeRegister: registers.purposeRegister });
+  const contactSource = { current: async () => CONTACT };
+  // Host bindings, in the shared shapes of conventions.md.
+  const identityVerifier = { verify: async ({ subjectId, strength, proof, session }) => {
+    verifications.push({ subjectId, strength });
+    if (strength === "step-up") return { verified: session?.stepUpAt !== undefined, subjectId, method: strength, ref: "su-1" };
+    return { verified: proof === "id-checked" || proof === "otp-ok", subjectId, method: strength, ref: `${strength}-1` };
+  } };
+  const rateLimiter = { consume: async () => ({ allowed: true }) };
+  const processorNotifier = {
+    stop: async (recipientId, notice) => { stops.push({ recipientId, ...notice }); return { confirmed: true, ref: `stop-${notice.noticeId}` }; },
+    restrict: async (recipientId, notice) => { restricts.push({ recipientId, ...notice }); return { confirmed: true }; },
+    erase: async () => ({ confirmed: true }),
+    correct: async (recipientId, notice) => { corrections.push({ recipientId, ...notice }); return { confirmed: true, ref: "c-1" }; },
+  };
+  const notifier = { send: async () => {} };
+
+  const noticeRegistry = createNoticeRegistry({ adapter: createNoticeAdapter(), purposeRegister: registers.purposeRegister,
+    recipientRegister: registers.recipientRegister, dataInventory: registers.dataInventory, contactSource, authorizationGuard, auditRecorder,
+    alertSink, clockSource, notifier }, { noticePurposeId: DUTIES, links: LINKS });
+  consentStore = createConsentStore({ adapter: createConsentAdapter(), secretStore, alertSink, clockSource });
+  const consent = createConsentCapture({ consentStore, noticeRegistry, authorizationGuard, auditRecorder, clockSource,
+    purposeRegister: registers.purposeRegister });
+  const requestRegister = createRequestRegister({ adapter: createRequestAdapter(), clockSource, auditRecorder, alertSink, identityVerifier,
+    contactSource, purposeRegister: registers.purposeRegister, purposeId: DUTIES, serviceActorId: "rights-desk", deadlines: { grievance: 30 } });
+  const erasureQueue = createErasureQueue({ adapter: createMemoryQueueAdapter(), dataInventory: registers.dataInventory,
+    recipientRegister: registers.recipientRegister, purposeRegister: registers.purposeRegister,
+    legalHoldRegister: createLegalHoldRegister({ adapter: createMemoryHoldAdapter(), dataInventory: registers.dataInventory, clockSource }),
+    retentionSchedule: createRetentionSchedule([{ classId: "marketing.prefs", retainDays: null, owner: "DPO" }]),
+    processingLog: { lastProcessedAt: async () => "2026-12-01T00:00:00.000Z" },
+    storeErasers: { "postgres-main": { restrict: async () => {}, erase: async () => {}, holds: async () => false } },
+    processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource, erasurePurposeId: DUTIES });
+  const withdrawal = createWithdrawal({ consentStore, auditRecorder, authorizationGuard, clockSource, recipientRegister: registers.recipientRegister,
+    processorNotifier, erasureQueue, purposeRegister: registers.purposeRegister, alertSink, adapter: createWithdrawalAdapter(), requestRegister,
+    notifier }, { confirmWithinHours: 72 });
+  const correctionStore = createMemoryCorrectionStore({ primary: "postgres-main",
+    values: { "postgres-main": { u1: { email: "asha@old.example", name: "Asha" } } } });
+  const correctionsApi = createCorrections({ correctionFieldRules: loadFieldRules(FIELD_RULES, registers.dataInventory), correctionStore,
+    authorizationGuard, auditRecorder, requestRegister, notifier, contactSource, clockSource, secretStore, alertSink, rateLimiter,
+    recipientRegister: registers.recipientRegister, processorNotifier, identityVerifier, erasureQueue }, { purposeId: DUTIES });
+  const exporter = createAccessExport({ identityVerifier, authorizationGuard, rateLimiter, requestRegister, auditRecorder, clockSource, alertSink,
+    dataInventory: registers.dataInventory, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
+    disclosureLog: { forSubject: async () => [] }, contactSource,
+    storeReaders: { "postgres-main": async (subjectId) => [{ data: { email: `${subjectId}@example.in`, name: "Asha" } }] } },
+  { purposeId: DUTIES });
+  const records = (type) => auditAdapter.records().filter((r) => !type || r.eventType === type);
+  const ctxOf = (actorId, actorType, extra = {}) => auditContext.fromRequest({ session: { actorId, actorType }, requestId: `req-${actorId}-${extra.n ?? 1}`, address: "203.0.113.9" });
+  return { alerts, stops, restricts, corrections, verifications, noticeRegistry, consent, consentStore, requestRegister, erasureQueue, withdrawal,
+    correctionsApi, correctionStore, exporter, records, ctxOf, setNow: (d) => { now = new Date(d); } };
+}
+
+/** 01 -> 02: publish, show, markShown, then capture with the shown version and hash in the session. */
+async function shownAndGranted(a, subjectId = "u1") {
+  await a.noticeRegistry.publish("ed1", { en: NOTICE_TEXT }, { requestId: "req-ed1" });
+  const ctx = a.ctxOf(subjectId, "user");
+  const session = { subjectId, actorId: ctx.actorId, actorType: ctx.actorType, language: "en", requestId: ctx.requestId, sourceAddress: ctx.sourceAddress };
+  const notice = await a.noticeRegistry.current("en");                          // what the screen renders
+  Object.assign(session, await a.noticeRegistry.markShown(session, { version: notice.version, hash: notice.hash }));
+  await a.consent.capture(session, { choices: [{ purposeId: "course-offers", channel: "email", state: "granted" }] });
+  return session;
+}
+
+test("batch 2: the real notice registry's markShown feeds consent capture; the record cites the shown notice", async () => {
+  const a = app2();
+  const session = await shownAndGranted(a);
+  assert.deepEqual([session.shownNoticeVersion, session.shownNoticeLanguage], ["1", "en"]);
+  const latest = await a.consentStore.latest("u1", "course-offers", "email");
+  assert.deepEqual([latest.state, latest.noticeVersion, latest.noticeHash], ["granted", "1", session.shownNoticeHash]);
+  assert.equal((await a.noticeRegistry.proofFor(latest)).hash, latest.noticeHash);           // s.6(10) proof
+  assert.deepEqual(a.records().map((r) => r.eventType), ["notice.published", "notice.shown", "consent.grant"]);
+  assert.ok(a.records().every((r) => r.purposeId));
+  assert.deepEqual(a.alerts, []);
+});
+
+test("batch 2: a withdrawal through the desk hands its classes to the real erasure queue, and runErasure closes the 31 row", async () => {
+  const a = app2();
+  await shownAndGranted(a);
+  const ctx = a.ctxOf("u1", "user");
+  const rid = await a.requestRegister.open({ type: "withdrawal", subjectId: "u1", channel: "in-app" }, ctx);    // 31 intake
+  const res = await a.withdrawal.withdraw({ subjectId: "u1", actorId: ctx.actorId, actorType: ctx.actorType, requestId: ctx.requestId,
+    sourceAddress: ctx.sourceAddress }, { purposeId: "course-offers", channel: "email" }, { rightsRequestId: rid });
+  assert.deepEqual([res.status, res.body.processors], [201, { told: 1, confirmed: 1, open: 0 }]);
+  const [status] = await a.erasureQueue.statusFor("u1");
+  assert.deepEqual([status.classId, status.trigger, status.status], ["marketing.prefs", "withdrawal", "pending"]);   // email: learner-support
+  assert.equal((await a.requestRegister.get(rid)).status, "in_progress");                // 03 handed it to 17; 17 closes it
+  const run = await a.erasureQueue.runErasure({ subjectId: "u1", classIds: ["marketing.prefs"], trigger: "withdrawal", requestId: rid });
+  assert.deepEqual(run.classes.map((c) => [c.status, c.keptReason]), [["restricted", "minimum"]]);   // r.8(3): restricted for a year
+  const row = await a.requestRegister.get(rid);
+  assert.deepEqual([row.status, row.outcome], ["closed", "fulfilled"]);
+  const close = a.records("request.close").find((r) => r.resourceId === rid);
+  assert.deepEqual([close.actorId, close.actorType, close.resourceType], ["svc-erasure", "service", "request"]);
+  const restrict = a.records("data.restrict")[0];
+  assert.deepEqual([restrict.rightsRequestId, restrict.requestId, restrict.resourceId], [rid, null, "marketing.prefs"]);
+  assert.ok(a.records("consent.withdraw").every((r) => r.rightsRequestId === rid && r.requestId === ctx.requestId));
+  assert.deepEqual([a.stops.length, a.restricts.map((r) => r.classId)], [1, ["marketing.prefs"]]);
+  assert.deepEqual(a.alerts, []);                                                       // no refused 31 call anywhere
+});
+
+test("batch 2: a self-service download through export opens, verifies and closes one real 31 row", async () => {
+  const a = app2();
+  const ctx = a.ctxOf("u1", "user");
+  const res = await a.exporter.exportMine({ actorId: ctx.actorId, actorType: ctx.actorType, requestId: ctx.requestId,
+    sourceAddress: ctx.sourceAddress, stepUpAt: "2026-12-28T09:59:00.000Z" });
+  assert.equal(res.status, 200);
+  const [ev] = a.records("data.export");
+  const row = await a.requestRegister.get(ev.rightsRequestId);
+  assert.deepEqual([row.type, row.status, row.outcome, row.verificationMethod], ["access", "closed", "fulfilled", "step-up"]);
+  assert.deepEqual([ev.requestId, ev.rowCount, ev.subjectIds], [ctx.requestId, 1, ["u1"]]);
+  assert.deepEqual(a.records().filter((r) => r.eventType.startsWith("request.")).map((r) => r.eventType), ["request.open", "request.close"]);
+  assert.equal(JSON.parse(res.body.toString("utf8")).contact.email, CONTACT.email);
+  await assert.rejects(a.exporter.exportMine({ actorId: "u1", actorType: "user" }), (e) => e.status === 401);   // no step-up
+  assert.deepEqual(a.alerts, []);
+});
+
+test("batch 2: a staff-assisted correction is verified by the real 31 register, reviewed and closed fulfilled", async () => {
+  const a = app2();
+  const staff = a.ctxOf("s1", "staff");
+  const res = await a.correctionsApi.submit({ subjectId: "u1", actorId: staff.actorId, actorType: staff.actorType, requestId: staff.requestId },
+    { changes: [{ field: "email", value: "Asha@New.example" }], reason: "learner called the help line" }, { proof: "id-checked" });
+  assert.equal(res.status, 202);
+  const rid = res.body.reference;
+  const opened = await a.requestRegister.get(rid);
+  assert.deepEqual([opened.channel, opened.verificationMethod], ["assisted", "assisted"]);   // 31 checked the person
+  assert.deepEqual(a.verifications, [{ subjectId: "u1", strength: "assisted" }]);
+  const reviewer = a.ctxOf("r1", "staff");
+  const out = await a.correctionsApi.review({ actorId: reviewer.actorId, actorType: reviewer.actorType, requestId: reviewer.requestId }, rid,
+    { decision: "approve" });
+  assert.equal(out.body.outcome, "fulfilled");
+  assert.deepEqual([(await a.requestRegister.get(rid)).status, (await a.requestRegister.get(rid)).outcome], ["closed", "fulfilled"]);
+  assert.equal(a.correctionStore.value("postgres-main", "u1", "email"), "asha@new.example");
+  assert.deepEqual(a.corrections.map((c) => [c.recipientId, c.subjectId, c.fields, c.requestId, c.noticeId]), [["mailer", "u1", ["email"], rid, `${rid}:mailer`]]);
+  const [update] = a.records("data.update");
+  assert.deepEqual([update.actorId, update.rightsRequestId, update.requestId], ["r1", rid, reviewer.requestId]);
+  assert.deepEqual(a.records().filter((r) => r.resourceId === rid && r.eventType.startsWith("request.")).map((r) => [r.eventType, r.actorId]),
+    [["request.open", "s1"], ["request.update", "s1"], ["request.close", "r1"]]);
+  assert.deepEqual(a.alerts, []);
+});
+
+test("batch 2: refusals reach the real 31 register with a reason and basis, and the reply carries both and the contact", async () => {
+  const a = app2();
+  const me = a.ctxOf("u1", "user");
+  const res = await a.correctionsApi.submit({ subjectId: "u1", actorId: me.actorId, actorType: me.actorType, requestId: me.requestId },
+    { changes: [{ field: "ip", value: "198.51.100.7" }] });                                 // a field the app cannot edit: review
+  const reviewer = a.ctxOf("r1", "staff");
+  await a.correctionsApi.review({ actorId: "r1", actorType: "staff", requestId: reviewer.requestId }, res.body.reference,
+    { decision: "decline", reasonCode: "data_accurate" });
+  const declined = await a.requestRegister.reply(res.body.reference);
+  assert.deepEqual([declined.outcome, declined.reasonCode, declined.basis, declined.contact], ["refused", "data_accurate", "s.12(2)", CONTACT]);
+  // The desk refuses an access request about data held only on another s.7 ground (31 R17).
+  const desk = a.ctxOf("d1", "staff");
+  const rid = await a.requestRegister.open({ type: "access", subjectId: "u1", channel: "in-app" }, me);
+  await assert.rejects(a.requestRegister.close(rid, "refused", {}, desk), (e) => e.status === 400 && e.code === "reason_required");
+  await a.requestRegister.close(rid, "refused", { reasonCode: "ground_not_covered", basis: "s.11(1)" }, desk);
+  const reply = await a.requestRegister.reply(rid);
+  assert.deepEqual([reply.outcome, reply.reasonCode, reply.basis, reply.contact.email], ["refused", "ground_not_covered", "s.11(1)", CONTACT.email]);
+  assert.deepEqual(a.alerts, []);
 });

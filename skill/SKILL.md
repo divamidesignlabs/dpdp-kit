@@ -91,9 +91,10 @@ For large repos, assess in groups (01–05, 06–12, 13–18, 19–24, 25–32, 
 ## Reference utilities
 
 `utilities/` holds working code for controls whose rules are easy to get subtly wrong, with tests named by T-ID.
-Index and rules: `utilities/README.md`. Current utilities: `consent/` (02), `access/` (07), `audit/` (13),
-`secrets/` (26) and `registers/` (27). Utilities call each other only through bindings and work together with their default options
-(`utilities/integration.test.mjs` wires all five and must pass). A utility is a reference for
+Index and rules: `utilities/README.md`. Current utilities: `notice/` (01), `consent/` (02), `withdrawal/` (03),
+`access/` (07), `audit/` (13), `erasure/` (17), `corrections/` (18), `export/` (19), `secrets/` (26), `registers/`
+(27) and `requests/` (31). Utilities call each other only through bindings and work together with their default
+options (`utilities/integration.test.mjs` wires all eleven and must pass). A utility is a reference for
 the control, not a replacement for it: the control file stays the source of the duties.
 
 ## Master checklist
@@ -114,9 +115,9 @@ load it by default; read only the section you need when the user asks a legal or
 
 | # | File | Read when the work involves | Type |
 |---|---|---|---|
-| 01 | `01-show-privacy-notice.md` | privacy notice, sign-up and other collection screens, notice versions, languages | Feature |
+| 01 | `01-show-privacy-notice.md` | privacy notice, sign-up and other collection screens, notice versions, languages (v2; utility `utilities/notice/`) | Feature |
 | 02 | `02-capture-consent.md` | consent screens or checkboxes, consent for notifications or marketing, consent records, Consent Managers (v2; utility `utilities/consent/`) | Feature |
-| 03 | `03-consent-withdrawal.md` | withdraw or revoke consent, stopping processing and processors after withdrawal | Feature |
+| 03 | `03-consent-withdrawal.md` | withdraw or revoke consent, stopping processing and processors after withdrawal (v2; utility `utilities/withdrawal/`) | Feature |
 | 04 | `04-enforce-purpose-restriction.md` | using data for a new purpose; notifications, reminders, SMS/email/push sends; marketing, analytics, sharing; legitimate-use grounds | Feature |
 | 05 | `05-remove-unnecessary-fields.md` | new form fields (sign-up, profile, booking), DTOs, API responses, exports, outbound payloads, field-level encryption | Feature |
 | 06 | `06-integrate-sso-mfa.md` | sign-up and login, passwords, SSO/IdP, OTP, second factor, step-up, account recovery, account linking | Feature |
@@ -130,9 +131,9 @@ load it by default; read only the section you need when the user asks a legal or
 | 14 | `14-track-failed-attempts.md` | failed logins, failed OTP or permission checks, attempt records | Feature |
 | 15 | `15-retain-logs-12-months.md` | log retention, archive, expiry jobs, log location, clock sync | Infra |
 | 16 | `16-forward-logs-to-siem.md` | log shipping, central log store, SIEM, detection alerts | Infra |
-| 17 | `17-enable-delete-pipeline.md` | erasure, account deletion, retention schedules, the one-year minimum, inactivity erasure, backups | Feature |
-| 18 | `18-allow-user-corrections.md` | users editing their own data, correction or completion requests | Feature |
-| 19 | `19-downloadable-data.md` | "download my data", access requests, summary of data and sharing | Feature |
+| 17 | `17-enable-delete-pipeline.md` | erasure, account deletion, retention schedules, the one-year minimum, inactivity erasure, backups (v2; utility `utilities/erasure/`) | Feature |
+| 18 | `18-allow-user-corrections.md` | users editing their own data, correction or completion requests (v2; utility `utilities/corrections/`) | Feature |
+| 19 | `19-downloadable-data.md` | "download my data", access requests, summary of data and sharing (v2; utility `utilities/export/`) | Feature |
 | 20 | `20-show-dpo-details.md` | DPO or contact display, contact in rights responses | Feature |
 | 21 | `21-secure-sdlc.md` | CI pipelines, branch protection, PR template, pre-commit hooks | Process |
 | 22 | `22-enable-sast.md` | SAST tools and scan gates | Process |
@@ -144,7 +145,7 @@ load it by default; read only the section you need when the user asks a legal or
 | 28 | `28-mask-pii-non-prod.md` | seeding or refreshing dev/QA/UAT data, prod copies, test fixtures | Process |
 | 29 | `29-add-captcha.md` | CAPTCHA on login, OTP, sign-up, public forms | Feature |
 | 30 | `30-notify-breach.md` | breach notices to affected users, incident affected-set queries | Feature |
-| 31 | `31-rights-grievance-desk.md` | rights request intake, grievances, nomination, deadlines, acknowledgements | Feature |
+| 31 | `31-rights-grievance-desk.md` | rights request intake, grievances, nomination, deadlines, acknowledgements (v2; utility `utilities/requests/`) | Feature |
 | 32 | `32-children-and-guardians.md` | users under 18, dependants, age checks, parental consent, guardian of a person with disability, ads or tracking for minors | Feature |
 | 33 | `33-accountability-and-privacy-review.md` | fiduciary and processor roles, sub-processor approval, privacy review of new features, security policy, audit evidence pack | Process |
 | 34 | `34-exemptions-and-regulator-tracking.md` | s.17 exemptions, new MeitY or Board notifications, SDF status, Board orders and undertakings, IT Act s.43A / SPDI until May 2027 | Process |
