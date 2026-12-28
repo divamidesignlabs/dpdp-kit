@@ -29,6 +29,13 @@ export const OUTCOMES = Object.freeze(["success", "failure", "denied"]);
 export const ACTOR_TYPES = Object.freeze(["user", "staff", "service", "system"]);
 /** The only actorId allowed with actorType "system": a write nobody could be named for (R14). */
 export const UNATTRIBUTED = "unattributed";
+/**
+ * actorId for a request with no session on a public route (07's D3 list): a failed sign-in or recovery, a refused
+ * sign-up. Always actorType "user", never a success, never alerted. A real unattributable write stays system.
+ */
+export const ANONYMOUS = "anonymous";
+/** The only events an anonymous actor may have, and only with outcome failure or denied. */
+export const ANONYMOUS_EVENT_TYPES = Object.freeze(["auth.signin", "auth.recovery", "data.create"]);
 
 /** Every stored record has all twelve keys (R07). `eventId` and `at` are set by the recorder, never by the caller. */
 export const CANONICAL_FIELDS = Object.freeze([
@@ -39,7 +46,10 @@ export const SERVER_FIELDS = Object.freeze(["eventId", "at"]);
 /** Optional fields from conventions.md, none holding personal data. */
 export const OPTIONAL_FIELDS = Object.freeze([
   "changedFields", "failureCategory", "priorFailures", "userAgent", "identifierHash", "exportManifestId",
+  "oldRoles", "newRoles", "requestedBy",
 ]);
+/** Events that may carry oldRoles, newRoles and requestedBy (07). */
+export const ROLE_EVENT_TYPES = Object.freeze(["role.assign", "role.revoke"]);
 /** List, search and export fields for D1: the filter (keys only by default), the row count and who was returned. */
 export const LIST_FIELDS = Object.freeze(["filter", "rowCount", "subjectIds"]);
 /** Events that return many records: they must carry LIST_FIELDS and subjectIds or an exportManifestId (R02, D1). */
@@ -50,14 +60,16 @@ export const AUDIT_CONFIG_RESOURCE = "audit-config";
 export const FAIL_OPEN_EVENT_TYPES = Object.freeze(["data.read"]);
 
 /** Free-text limits, in UTF-8 bytes (R11). */
-export const LIMITS = Object.freeze({ userAgent: 256, filterValue: 128, filterKeys: 20, changedFields: 100, inlineSubjectIds: 100 });
+export const LIMITS = Object.freeze({ userAgent: 256, filterValue: 128, filterKeys: 20, changedFields: 100, inlineSubjectIds: 100, roles: 50 });
 
 const CALLER_FIELDS = new Set([...CANONICAL_FIELDS.filter((f) => !SERVER_FIELDS.includes(f)), ...OPTIONAL_FIELDS, ...LIST_FIELDS]);
 // Keys that carry a value rather than a reference. Named so the error says why, not just "unknown key" (R08, R09).
+// Checked only after the allow-list, so the allowed oldRoles / newRoles pass and oldValue or newEmail do not.
 const VALUE_KEY = /^(old|new|before|after|prev|previous|value|values|diff|changes|patch|data|payload|body|fields|email|phone|mobile|name|password|token|otp|secret)/i;
 const OPAQUE_ID = /^[A-Za-z0-9._:-]{1,128}$/;                 // no spaces, no "@", no line breaks: opaque IDs only (see 08)
 const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_.]{0,63}$/;
 const TOKEN = /^[a-z][a-z0-9_.-]{0,63}$/;
+const ROLE_ID = /^[a-z][a-z0-9_-]{0,63}$/;                    // the role id pattern of 07's catalogue
 const ADDRESS = /^[0-9A-Fa-f:.]{2,45}$/;                       // IPv4 or IPv6 text, nothing else
 const HASH = /^[A-Za-z0-9+/=_-]{16,128}$/;
 
@@ -141,6 +153,8 @@ export function buildRecord(event, { requirePurposeId = true, redact = (s) => s,
   if (!isId(event.actorId)) throw invalid("actorId must be an opaque ID from the server session or service credential");
   if ((event.actorType === "system") !== (event.actorId === UNATTRIBUTED))
     throw invalid(`actorType system is only for actorId "${UNATTRIBUTED}", and "${UNATTRIBUTED}" only for system`);
+  if (event.actorId === ANONYMOUS && (event.actorType !== "user" || event.outcome === "success" || !ANONYMOUS_EVENT_TYPES.includes(event.eventType)))
+    throw invalid(`actorId "${ANONYMOUS}" is only for a failed or denied ${ANONYMOUS_EVENT_TYPES.join(", ")} by actorType user on a public route`);
   r.actorId = event.actorId;
   r.actorType = event.actorType;
   r.subjectId = nullableId(event, "subjectId");
@@ -176,6 +190,18 @@ export function buildRecord(event, { requirePurposeId = true, redact = (s) => s,
     r.identifierHash = event.identifierHash;
   }
   if (event.exportManifestId !== undefined) r.exportManifestId = nullableId(event, "exportManifestId");
+  for (const f of ["oldRoles", "newRoles"]) {                                                           // 07 R19
+    if (event[f] === undefined) continue;
+    const v = event[f];
+    if (!ROLE_EVENT_TYPES.includes(r.eventType)) throw invalid(`${f} belongs on role.assign and role.revoke only`);
+    if (!Array.isArray(v) || v.length > LIMITS.roles || !v.every((x) => typeof x === "string" && ROLE_ID.test(x)))
+      throw invalid(`${f} must be a list of at most ${LIMITS.roles} role ids`);
+    r[f] = [...new Set(v)];
+  }
+  if (event.requestedBy !== undefined) {
+    if (!ROLE_EVENT_TYPES.includes(r.eventType)) throw invalid("requestedBy belongs on role.assign and role.revoke only");
+    r.requestedBy = nullableId(event, "requestedBy");
+  }
 
   const isList = LIST_EVENT_TYPES.includes(r.eventType) && r.outcome === "success";
   if (isList || event.filter !== undefined || event.rowCount !== undefined || event.subjectIds !== undefined) {  // R02, D1
@@ -343,14 +369,18 @@ export function createAuditContext({
   const freeze = (c) => Object.freeze(Object.fromEntries(CONTEXT_FIELDS.map((f) => [f, c[f] ?? null])));
 
   return {
-    /** No session, or a session with no actor: system / unattributed, which auditRecorder alerts on (R14). */
-    fromRequest(req) {
+    /**
+     * No session, or a session with no actor: system / unattributed, which auditRecorder alerts on (R14). With
+     * `{ publicRoute: true }`, for a route on 07's D3 list (sign-in, recovery, sign-up), no session gives user /
+     * anonymous instead, which is not alerted.
+     */
+    fromRequest(req, { publicRoute = false } = {}) {
       const session = sessionOf(req);
-      const ok = session && isId(session.actorId) && SESSION_ACTOR_TYPES.includes(session.actorType);
+      const ok = session && isId(session.actorId) && session.actorId !== ANONYMOUS && SESSION_ACTOR_TYPES.includes(session.actorType);
       const requestId = requestIdOf(req);
       return freeze({
-        actorId: ok ? session.actorId : UNATTRIBUTED,                                                    // R12
-        actorType: ok ? session.actorType : "system",
+        actorId: ok ? session.actorId : publicRoute ? ANONYMOUS : UNATTRIBUTED,                          // R12
+        actorType: ok ? session.actorType : publicRoute ? "user" : "system",
         requestId: isId(requestId) ? requestId : String(idFactory()),
         sourceAddress: clientAddressResolver.resolve(req) ?? null,                                       // R13
       });

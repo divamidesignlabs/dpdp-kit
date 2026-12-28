@@ -25,6 +25,10 @@ export declare const EVENT_TYPES: readonly EventType[];
 export declare const OUTCOMES: readonly Outcome[];
 export declare const ACTOR_TYPES: readonly ActorType[];
 export declare const UNATTRIBUTED: "unattributed";
+/** actorId for a failed sign-in, recovery or sign-up with no session on a public route; actorType "user"; not alerted. */
+export declare const ANONYMOUS: "anonymous";
+export declare const ANONYMOUS_EVENT_TYPES: readonly ("auth.signin" | "auth.recovery" | "data.create")[];
+export declare const ROLE_EVENT_TYPES: readonly ("role.assign" | "role.revoke")[];
 export declare const CANONICAL_FIELDS: readonly (keyof AuditRecord)[];
 export declare const SERVER_FIELDS: readonly ("eventId" | "at")[];
 export declare const OPTIONAL_FIELDS: readonly (keyof AuditRecord)[];
@@ -33,7 +37,7 @@ export declare const LIST_EVENT_TYPES: readonly ("data.list" | "data.export")[];
 export declare const AUDIT_CONFIG_RESOURCE: "audit-config";
 export declare const FAIL_OPEN_EVENT_TYPES: readonly EventType[];
 export declare const LIMITS: Readonly<{
-  userAgent: number; filterValue: number; filterKeys: number; changedFields: number; inlineSubjectIds: number;
+  userAgent: number; filterValue: number; filterKeys: number; changedFields: number; inlineSubjectIds: number; roles: number;
 }>;
 
 /** What a caller passes to `write`. `eventId` and `at` are not accepted: the recorder sets them. */
@@ -58,6 +62,11 @@ export interface AuditEventInput {
   filter?: Readonly<Record<string, FilterValue>> | null;
   rowCount?: number;
   subjectIds?: readonly string[];
+  /** Role ids before and after, on role.assign and role.revoke only (07). */
+  oldRoles?: readonly string[];
+  newRoles?: readonly string[];
+  /** Opaque ID of who asked, when a second person approved (07). */
+  requestedBy?: string | null;
 }
 
 /** A stored record: all twelve canonical fields, plus the optional ones that were given. */
@@ -84,6 +93,9 @@ export interface AuditRecord {
   filter?: Record<string, FilterValue>;
   rowCount?: number;
   subjectIds?: string[];
+  oldRoles?: string[];
+  newRoles?: string[];
+  requestedBy?: string | null;
 }
 
 export interface ExportManifest {
@@ -156,7 +168,8 @@ export interface AuditContext {
 export interface ClientAddressResolver<Req = any> { resolve(req: Req): string | null | undefined }
 
 export interface AuditContextFactory<Req = any> {
-  fromRequest(req: Req): AuditContext;
+  /** `publicRoute: true` on a D3 public route: no session gives user / anonymous instead of system / unattributed. */
+  fromRequest(req: Req, options?: { publicRoute?: boolean }): AuditContext;
   forJob(serviceId: string, origin?: { requestId?: string | null }): AuditContext;
   carry(ctx: AuditContext): { actorId: string; actorType: ActorType; requestId: string; sourceAddress: string | null };
   resume(carried: unknown): AuditContext;

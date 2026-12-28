@@ -18,8 +18,9 @@ Run the tests: `node --test skill/utilities/access/access.test.mjs`
 |---|---|---|
 | `authorizationGuard.require(actorId, permission, subjectId?, ctx?)` | Returns the decision | Throws `AccessError`: **403** no permission for the action, **404** another person's record for a self-service permission, 401 no actor |
 | `authorizationGuard.allows(actorId, permission, subjectId?, ctx?)` | `true` / `false` | Never throws; the refusal is still recorded |
-| `authorizationGuard.findInScope(actorId, permission, id, { findOne, exists })` | The record, read inside the caller's scope | 403 without the permission; **the same 404** for missing and out of scope |
-| `authorizationGuard.scopedFilter(actorId, permission, filters, allowedFields)` | A query filter for list, search, count, export | 403 without the permission |
+| `authorizationGuard.findInScope(actorId, permission, id, { findOne, exists, subjectOf? })` | The record, read inside the caller's scope; with `subjectOf`, decided on the record's owner (self or on behalf) | 403 without the permission; **the same 404** for missing and out of scope |
+| `authorizationGuard.scopedFilter(actorId, permission, filters, allowedFields)` | A query filter for list, search, count, export. The caller then writes `data.list` / `data.export` | 403 without the permission |
+| `authorizationGuard.recordDenial(actorId, permission, category, ctx?)` | Records a denial your own code found, counted for the R20 alert | |
 | `authorizationGuard.isPublic(method, path)` | Is the route on the D3 list | |
 | `roleAdmin.assign / approve / revoke / revokeAll` | Role changes with D5 and D6 | 403, 400 unknown role, 409 request already closed |
 
@@ -37,7 +38,27 @@ the actor type and roles always come from `roleStore`, read live on every call (
 or the request is read.
 
 **Errors are refusals.** An unknown permission, an unknown actor, a role-store error, an audit write that fails for an
-allowed on-behalf read, or a resource with no scope rule: all refuse with 403. Nothing defaults to allow.
+allowed on-behalf or privileged use, or a resource with no scope rule: all refuse with 403. Nothing defaults to allow.
+The guard writes its allowed-use records with `auditRecorder.write(event, { onFailure: "closed" })`, so a store outage
+refuses the use instead of buffering it (13 D2 allows buffering only for reads nobody else needs refused; R04 here).
+
+**Denials are best effort, never silent.** If the `authz.denied` record cannot be written, the request is still
+refused, the denial still counts for R20, `eventLogger.error` is called, and `alertSink` gets `audit-write-failed`
+unless the 13 recorder already raised it (its errors carry `code` `audit_unavailable` or `invalid_audit_event`).
+
+**Every record has a `purposeId`** (13 D6, required by the 13 recorder's default): the call's `ctx.purposeId`, else the
+permission's catalogue `purposeId`, else the guard's `securityPurposeId`. Denials and role events use the same rule
+(role events: `securityPurposeId`). `securityPurposeId` is the purposeRegister id for access control and security
+monitoring, for example `security-monitoring`: add it to `purposeRegister` (27), or the trail names a purpose you never
+registered.
+
+**Request context.** Every call takes `ctx` (`require`, `allows`, `scopedFilter`) or the same fields in its query
+object (`findInScope`): `{ requestId, sourceAddress, resourceId?, purposeId? }`. Pass the `auditContext.fromRequest(req)`
+fields so each record links to the request (13).
+
+**Who the actor is.** Pass the session's `actorId`, or `{ id, type }` from the server session. Type and roles come from
+`roleStore`; `type` is used only to label a denial for an actor `roleStore` does not know. With neither, that denial is
+recorded as `system` / `unattributed`, which the 13 recorder alerts on (13 R14).
 
 ## The catalogue file (R01)
 
@@ -48,7 +69,7 @@ Keep it in the repo, versioned, and have the tests read the same file (`docs/dpd
   "version": "2026-12-01",
   "permissions": {
     "order:read": {}, "order:list": {}, "order:update": {}, "order:export": {},
-    "profile:read": { "self": true },
+    "profile:read": { "self": true, "purposeId": "learner-support" },
     "consent:write": { "self": true, "event": null },
     "report:run": { "event": "data.export" },
     "role:assign": { "event": null }, "role:approve": { "event": null }
@@ -63,8 +84,12 @@ Keep it in the repo, versioned, and have the tests read the same file (`docs/dpd
 ```
 
 - `event`: the audit event written when the permission is used on someone else's record or through a privileged
-  role. Derived from the action (`read` -> `data.read`, `list`/`search` -> `data.list`, `export` -> `data.export`, ...).
-  Any other action must set it, or set `null` when the action writes its own audit event (consent, role changes).
+  role. Derived from the action (`read` -> `data.read`, `update` -> `data.update`, ...). Any other action must set it,
+  or set `null` when the action writes its own audit event (consent, role changes). `list`, `search` and `export`
+  derive `null`: `data.list` and `data.export` need the row count and who was returned, known only after the query,
+  so the caller writes them (see "Lists and exports"). Naming `data.list` or `data.export` here is refused.
+- `purposeId` (optional): the purposeRegister id the permission's records carry. Without it, the guard's
+  `securityPurposeId`.
 - `privileged: true`: the role needs a second approver (D5), every change to it raises an alert, every use is audited.
   Mark every role that reaches personal data in bulk or administers others.
 - `role:assign` and `role:approve` must exist for `createRoleAdmin`. Give them to different roles (D6).
@@ -85,7 +110,7 @@ import { readFileSync } from "node:fs";
 import { createAuthorizationGuard, createRoleAdmin, createScopeResolver, loadCatalogue, loadPublicRoutes, toHttp }
   from "../../../dpdp-kit/skill/utilities/access/access.mjs";
 // Bound helpers from .dpdp-kit/project-bindings.md:
-import { auditRecorder, alertSink, clockSource, eventLogger, sessionStore } from "./bindings.js";
+import { auditRecorder, auditContext, alertSink, clockSource, eventLogger, sessionStore } from "./bindings.js";
 import { roleStore } from "./role-store.js";                       // your database, see "Adapter" below
 
 export const permissionCatalogue = loadCatalogue(JSON.parse(readFileSync("docs/dpdp/permissions.json", "utf8")));
@@ -95,16 +120,19 @@ export const scopeResolver = createScopeResolver({
 });
 export const authorizationGuard = createAuthorizationGuard({
   catalogue: permissionCatalogue, roleStore, auditRecorder, alertSink, clockSource, scopeResolver, eventLogger, publicRoutes,
+  securityPurposeId: "security-monitoring",                         // must be in purposeRegister
   denialAlert: { threshold: 20, windowMinutes: 10 },              // the team's value from 16
 });
-export const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, sessionStore, clockSource });
+export const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, sessionStore, clockSource,
+  securityPurposeId: "security-monitoring" });
 
 app.get("/api/orders/:id", async (req, res) => {
+  const { requestId, sourceAddress } = auditContext.fromRequest(req);   // 13
   try {
     const order = await authorizationGuard.findInScope(req.session.actorId, "order:read", req.params.id, {
       findOne: (filter) => db.orders.findOne(filter),               // filter = { id, ...scope }: scope inside the query
       exists: (id) => db.orders.exists(id),                         // only to log real out-of-scope hits
-      requestId: req.id,
+      requestId, sourceAddress,
     });
     res.json(order);
   } catch (error) {
@@ -113,20 +141,53 @@ app.get("/api/orders/:id", async (req, res) => {
   }
 });
 
-app.get("/api/orders", async (req, res) => {                     // wrap in the same try/catch with toHttp
-  const filter = await authorizationGuard.scopedFilter(req.session.actorId, "order:list", req.query, ["status", "createdAfter"]);
-  res.json(await db.orders.find(filter));                           // count and paging run on the same filter
-});
 ```
 
 For a missing record in your own code (outside `findInScope`), reply with `toHttp(new AccessError(404, ...))` or
-`NOT_FOUND_BODY`, so missing and out of scope never differ.
+`NOT_FOUND_BODY`, so missing and out of scope never differ. If your code finds a real out-of-scope hit, also call
+`authorizationGuard.recordDenial(actorId, permission, "out_of_scope", { resourceId, requestId, sourceAddress })` so it is
+recorded and counts towards the R20 alert.
+
+### Records that belong to a person
+
+For a record owned by one person (a learner's note, a patient's file), pass `subjectOf(record)`. The decision then
+uses the record's owner: the owner reads it as self (with a `self: true` permission and no role), staff with a role
+read it inside their scope as an on-behalf use, which is audited (R08), and a learner asking for someone else's record
+gets the same 404 as for a missing one:
+
+```js
+const note = await authorizationGuard.findInScope(req.session.actorId, "note:read", req.params.id, {
+  findOne: (filter) => db.notes.findOne(filter), exists: (id) => db.notes.exists(id),
+  subjectOf: (note) => note.learnerId, requestId, sourceAddress,
+});
+```
+
+`subjectId` instead of `subjectOf` is for a query that already filters on the person (`findOne` adds
+`learnerId: subjectId` itself); never pass a subject taken from the URL to a query that does not.
+
+### Lists and exports
+
+`scopedFilter` checks the permission and returns the scoped filter; it writes no record, because `data.list` and
+`data.export` must carry `rowCount` and the returned `subjectIds` (13 D1). Write it after the query:
+
+```js
+app.get("/api/orders", async (req, res) => {                     // wrap in the same try/catch with toHttp
+  const ctx = auditContext.fromRequest(req);
+  const filter = await authorizationGuard.scopedFilter(ctx.actorId, "order:list", req.query, ["status", "createdAfter"],
+    { requestId: ctx.requestId, sourceAddress: ctx.sourceAddress });
+  const rows = await db.orders.find(filter);                        // count and paging run on the same filter
+  await auditRecorder.write({ ...ctx, eventType: "data.list", outcome: "success", resourceType: "order",
+    purposeId: "order-support", filter, rowCount: rows.length, subjectIds: rows.map((r) => r.customerId) });
+  res.json(rows);
+});
+```
 
 | Binding | Called as |
 |---|---|
 | `roleStore` | Adapter below; `rolesFor(actorId)` on every decision |
 | `scopeResolver` | `filterFor(actorId, resource)` returns a non-empty filter object. `createScopeResolver` builds one |
-| `auditRecorder` | `write(event)` for decisions, `write(tx, event)` inside a role change. One binding must accept both (see conventions) |
+| `auditRecorder` | The 13 recorder with its defaults: `write(event, { onFailure: "closed" })` for allowed uses, `write(event)` for denials, `write(tx, event)` inside a role change. The type is `AuditWriter` |
+| `securityPurposeId` | The purposeRegister id for access control and security monitoring, e.g. `security-monitoring`. Required by the guard and `roleAdmin` |
 | `alertSink` | `raise("authz-denied-threshold", { actorId, count, windowMinutes })`, `raise("privileged-role-change", { change, roleId, actorId, subjectId })` |
 | `sessionStore` | `terminateAllFor(actorId)`: end every session and refresh token of the person (control 09) |
 | `clockSource` | `now()` returns a `Date` |
@@ -149,10 +210,14 @@ await roleAdmin.revoke(req.session.actorId, targetId, "analyst");         // sto
 await roleAdmin.revokeAll(req.session.actorId, leaverId);                 // leaver: every role, sessions ended
 ```
 
+Each method takes an optional last argument `{ requestId, sourceAddress }` (from `auditContext.fromRequest(req)`),
+copied into the guard check and the role event.
+
 - Nobody grants a role to themselves, and nobody approves a request they made or that gives them the role (D6).
 - With `secondApprover: false` (D5 "any admin"), privileged roles are assigned at once; self-grant is still refused.
 - The role row and its `role.assign` / `role.revoke` audit event (actor, person, old and new roles, and who asked when
   someone else approved) are written in one transaction; if the audit write fails, the role change is rolled back.
+  The old roles are read inside that transaction (`rolesFor(targetId, tx)`), so two changes at once record the truth.
 - A removed role stops working on the next request because `rolesFor` is read live, and `sessionStore.terminateAllFor`
   ends the person's sessions (D4). If `terminateAllFor` throws, the role is already gone and the error reaches the
   caller so it can retry.
@@ -170,8 +235,9 @@ import { createAuthorizationGuard, type RoleStore } from "../../../dpdp-kit/skil
 const roleStore: RoleStore<MyTx> = { /* seven methods, see below */ };
 ```
 
-The guard satisfies the `authorizationGuard` the consent utility asks for, with no cast. Requires
-`"moduleResolution": "node16"`, `"nodenext"` or `"bundler"`.
+The guard satisfies the `authorizationGuard` the consent utility asks for, and the result of `createAuditRecorder`
+(13) satisfies `AuditWriter`, the `auditRecorder` type of the guard, `roleAdmin` and consent, with no cast
+(`../integration.check.mts` proves it). Requires `"moduleResolution": "node16"`, `"nodenext"` or `"bundler"`.
 
 After changing `access.mjs` or `access.d.mts`, check that the types are valid and cover every export (run from the
 kit root):
@@ -189,7 +255,7 @@ Roles and permissions live in the catalogue file, not in a table; the table hold
 
 | Method | PostgreSQL |
 |---|---|
-| `rolesFor(actorId)` | `SELECT a.actor_type, ra.role_id FROM accounts a LEFT JOIN role_assignments ra ON ra.actor_id = a.id WHERE a.id = $1`; `null` when no row; `{ actorType, roles }` otherwise. `accounts` is your actor table (control 08). Never cache it |
+| `rolesFor(actorId, tx?)` | `SELECT a.actor_type, ra.role_id FROM accounts a LEFT JOIN role_assignments ra ON ra.actor_id = a.id WHERE a.id = $1`, on `tx` when given (a role change reads the old roles inside its transaction), else on the pool; `null` when no row; `{ actorType, roles }` otherwise. `accounts` is your actor table (control 08). Never cache it |
 | `transaction(work)` | `BEGIN`; run `work(client)`; `COMMIT`, or `ROLLBACK` if it throws |
 | `assign(tx, actorId, roleId, meta)` | `INSERT INTO role_assignments (actor_id, role_id, granted_by, requested_by, granted_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING` |
 | `revoke(tx, actorId, roleId)` | `DELETE FROM role_assignments WHERE actor_id = $1 AND role_id = $2`; return `rowCount === 1` |
@@ -211,7 +277,7 @@ const roleStore = {
     db.exec("BEGIN IMMEDIATE");
     try { const out = await work(db); db.exec("COMMIT"); return out; } catch (e) { db.exec("ROLLBACK"); throw e; }
   }),
-  rolesFor: (id) => queued(async () => { /* SELECT ... */ }),
+  rolesFor: (id, tx) => (tx ? selectRoles(id) : queued(async () => selectRoles(id))),   // with tx: already inside the queue
   getRequest: (id) => queued(async () => { /* SELECT ... */ }),
   // assign, revoke, createRequest, closeRequest run inside transaction(): do not queue them again
 };
@@ -258,7 +324,14 @@ History of who had which role is in the `role.assign` and `role.revoke` audit ev
 
 - **On-behalf scope.** `require(actorId, permission, subjectId)` checks the permission and self vs on-behalf. Whether
   that person is inside the staff member's scope (tenant, team) is the record check: read the person's record with
-  `findInScope`.
+  `findInScope` and `subjectOf`.
+- **Person-owned records without `subjectOf`.** `findInScope` without `subjectOf` or `subjectId` decides on the role and
+  scope only: a person with no role is refused (403) even for their own record, and staff reads are not marked on
+  behalf. Pass `subjectOf` for any record that belongs to a person.
+- **Out-of-scope hits outside the guard** are recorded only if your code calls `recordDenial`. The R20 count is per
+  process; 16's SIEM rule covers several processes.
+- **Lists and exports** are audited by the caller after the query (see "Lists and exports"); the guard cannot know the
+  rows.
 - **Field allow-lists for writes** belong to control 05. `pickAllowed(body, fields)` is the minimal helper the scope
   code uses; keep role, owner and tenant fields out of every normal update list (R13).
 

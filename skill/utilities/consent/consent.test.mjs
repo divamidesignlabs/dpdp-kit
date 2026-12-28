@@ -26,8 +26,12 @@ function setup({ adapter = createMemoryAdapter(), profiles = {}, denyAuth = fals
         ? [{ id: "course-offers", channels: ["email", "sms"] }, { id: "partner-offers", channels: ["email"] }, { id: "partner-sharing" }]
         : []),
     },
+    guardCalls: [],
     authorizationGuard: {
-      require: async () => { if (denyAuth) throw Object.assign(new Error("not found"), { status: 404, code: "not_found" }); },
+      require: async (...args) => {
+        deps.guardCalls.push(args);
+        if (denyAuth) throw Object.assign(new Error("not found"), { status: 404, code: "not_found" });
+      },
     },
     auditRecorder: { write: async (_tx, event) => { if (failAudit) throw new Error("audit store down"); audit.push(event); } },
     subjectProfile: { get: async (subjectId) => profiles[subjectId] ?? null },
@@ -257,6 +261,21 @@ test("audit events use only names from the closed list and carry no personal dat
   assert.deepEqual(d.audit.map((e) => e.eventType), ["consent.grant", "consent.deny"]);
   for (const e of d.audit)
     assert.deepEqual(Object.keys(e).sort(), ["actorId", "actorType", "eventType", "outcome", "purposeId", "resourceId", "resourceType", "subjectId"]);
+});
+
+test("T10 the request's requestId and sourceAddress reach every audit event and the guard", async () => {
+  const d = setup();
+  await d.capture(session({ requestId: "req-7", sourceAddress: "203.0.113.9" }), { choices: [offers("granted"), partners("denied")] });
+  assert.deepEqual(d.audit.map((e) => [e.requestId, e.sourceAddress]), [["req-7", "203.0.113.9"], ["req-7", "203.0.113.9"]]);
+  assert.deepEqual(d.guardCalls.at(-1), ["subj-1", "consent:write", "subj-1", { requestId: "req-7", sourceAddress: "203.0.113.9" }]);
+});
+
+test("T03 a purposeRegister whose list() is synchronous and frozen (loadRegisters) works as it is", async () => {
+  const d = setup();
+  const frozen = Object.freeze([Object.freeze({ id: "course-offers", ground: "consent", channels: Object.freeze(["email"]) })]);
+  const capture = createConsentCapture({ ...d, purposeRegister: { list: ({ ground }) => (ground === "consent" ? frozen : []) } }).capture;
+  assert.deepEqual(await capture(session(), { choices: [offers()] }), { status: 201, body: { saved: 1 } });
+  await rejectsWith(capture(session(), { choices: [partners()] }), 400, "unknown_item");
 });
 
 test("concurrent saves keep one unbroken chain", async () => {

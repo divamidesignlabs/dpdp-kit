@@ -152,7 +152,10 @@ copied, so changing them after the load changes nothing.
 | `dataInventory.byClass(classId)`, `.byStore(storeName)` | Rows for a class (every store holding it), or for a store |
 | `dataInventory.field(storeName, fieldName)` | The row holding that column, or `undefined` (05's allow-list, the T01 schema walk) |
 
-A `list` filter on a field that does not exist throws, so a typo never quietly matches nothing.
+A `list` filter on a field that does not exist throws, so a typo never quietly matches nothing. In TypeScript the
+filter is typed as `ListFilter<Entry>` (the entry's own fields), so `list({ grond: "consent" })` already fails in
+`tsc`; keys added through `extraKeys` are not in that type, so filter the returned list on those. The lookups fit the
+other utilities as they are: `purposeRegister` is what the consent utility's `purposeRegister` expects.
 
 ## Check registers in CI
 

@@ -290,9 +290,10 @@ export function parseChoices(body) {
  * @param {Object} deps  bindings from .dpdp-kit/project-bindings.md
  * @param {ReturnType<typeof createConsentStore>} deps.consentStore
  * @param {{ current(language: string): Promise<{version:string, hash:string, language:string}> }} deps.noticeRegistry
- * @param {{ list(filter?: object): Promise<Array<{id:string, channels?:string[]}>> }} deps.purposeRegister
- * @param {{ require(actorId: string, permission: string, subjectId: string): any }} deps.authorizationGuard  throws when refused
- * @param {{ write(tx: any, event: object): any }} deps.auditRecorder
+ * @param {{ list(filter?: object): Array<{id:string, channels?:string[]}>|Promise<Array<{id:string, channels?:string[]}>> }} deps.purposeRegister
+ *        `loadRegisters(...).purposeRegister` (27) as it is
+ * @param {{ require(actorId: string, permission: string, subjectId: string, ctx?: object): any }} deps.authorizationGuard  throws when refused
+ * @param {{ write(tx: any, event: object): any }} deps.auditRecorder  the 13 recorder, inside the consent transaction
  * @param {{ now(): Date }} deps.clockSource
  * @param {{ get(subjectId: string): Promise<{isChild?:boolean, guardedAdult?:boolean}|null> }} [deps.subjectProfile]
  * @param {{ allowAssisted?: boolean }} [options]  D6: staff may record a choice for a person (default true)
@@ -302,13 +303,15 @@ export function createConsentCapture(deps, { allowAssisted = true } = {}) {
 
   /**
    * @param {{subjectId:string, actorId:string, actorType:string, language:string, shownNoticeVersion?:string,
-   *          shownNoticeHash?:string}} session  the server-side session, never the request body
+   *          shownNoticeHash?:string, requestId?:string, sourceAddress?:string|null}} session  the server-side session,
+   *          never the request body. requestId and sourceAddress: from `auditContext.fromRequest(req)` (13)
    * @param {unknown} body  only `choices[].purposeId|channel|state` is read
    * @param {{ guardian?: object }} [ctx]  guardian: the guardianVerifier result (control 32), never client input
    */
   async function capture(session, body, ctx = {}) {
     if (!session?.subjectId || !session.actorId) throw new ConsentError(401, "unauthenticated", "sign in first");
-    await authorizationGuard.require(session.actorId, "consent:write", session.subjectId);              // R16
+    const trace = Object.fromEntries(["requestId", "sourceAddress"].filter((f) => session[f] != null).map((f) => [f, session[f]]));
+    await authorizationGuard.require(session.actorId, "consent:write", session.subjectId, trace);       // R16
 
     const guardian = ctx.guardian ? pickGuardian(ctx.guardian, session.actorId) : null;                // R18
     const proxy = session.actorId !== session.subjectId;                                                // R19
@@ -342,7 +345,7 @@ export function createConsentCapture(deps, { allowAssisted = true } = {}) {
           await auditRecorder.write(tx, {
             eventType: r.state === "granted" ? "consent.grant" : "consent.deny", outcome: "success",
             actorId: r.actorId, actorType: r.actorType, subjectId: r.subjectId, purposeId: r.purposeId,
-            resourceType: "consent", resourceId: String(r.id),
+            resourceType: "consent", resourceId: String(r.id), ...trace,
           });
       },
     });

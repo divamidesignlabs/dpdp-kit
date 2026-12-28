@@ -30,7 +30,8 @@ Do not edit a utility inside a host project's `dpdp-kit/` submodule. Fix it in t
    - `<subject>.d.mts`: TypeScript types, so TypeScript projects need no `allowJs`;
    - `<subject>.test.mjs`: the tests;
    - `README.md`: how to wire it (import path, bindings, SQL, driver notes).
-   Add another file only when a reviewer cannot follow the code without it.
+   Add another file only when a reviewer cannot follow the code without it. Kit-level checks that bind several
+   utilities together live in this folder (`integration.test.mjs`, `integration.check.mts`).
 2. **Plain JavaScript, no dependencies.** Node 18 or later and the standard library only. `.mjs` makes it an ES module
    in any project. After changing the code or its types, run the type check in the utility's README (a `tsc
    --strict` run on the `.d.mts` and a check that every export is declared).
@@ -45,8 +46,39 @@ Do not edit a utility inside a host project's `dpdp-kit/` submodule. Fix it in t
 7. **Names follow conventions.** Event types come from the closed list. No personal data in events, errors or alerts.
 8. **Only what the control needs.** Leave optional channels and integrations to the control file and the project.
 
+## Use the utilities together
+
+The utilities are built to be bound to each other with their **default options** and nothing in between: no adapter,
+wrapper, cast or second recorder.
+
+```js
+const registers = loadRegisters(registerFiles);                                      // 27
+const auditRecorder = createAuditRecorder({ adapter, clockSource, alertSink });      // 13: D2 mixed, purposeId required
+const secretStore = createSecretStore({ provider, inventory: secretInventory, alertSink, clockSource });   // 26
+const authorizationGuard = createAuthorizationGuard({ catalogue, roleStore, scopeResolver, auditRecorder, alertSink,
+  clockSource, securityPurposeId: "security-monitoring" });                          // 07; the purpose is in the register
+const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, sessionStore, clockSource,
+  securityPurposeId: "security-monitoring" });
+const consentStore = createConsentStore({ adapter: consentAdapter, secretStore, alertSink, clockSource });   // 02
+const consent = createConsentCapture({ consentStore, noticeRegistry, authorizationGuard, auditRecorder, clockSource,
+  purposeRegister: registers.purposeRegister });
+```
+
+Pass `auditContext.fromRequest(req)`'s `requestId` and `sourceAddress` into each call (`ctx` for the guard and
+`roleAdmin`, the session for consent), so every record links to its request.
+
+- `integration.test.mjs` wires all five this way with in-memory adapters and proves the contracts fit: every event
+  carries a `purposeId`, role changes carry old and new roles, an on-behalf read is refused when the audit store is
+  down, and lists are audited by the caller with `rowCount`.
+- `integration.check.mts` is the same wiring in strict TypeScript, with no cast. After changing any `.d.mts`, run:
+
+```bash
+npx -p typescript tsc --strict --noEmit --target es2022 --module nodenext --moduleResolution nodenext \
+  skill/utilities/integration.check.mts
+```
+
 ## Run every utility's tests
 
 ```bash
-node --test skill/utilities/*/*.test.mjs
+node --test skill/utilities/*.test.mjs skill/utilities/*/*.test.mjs
 ```

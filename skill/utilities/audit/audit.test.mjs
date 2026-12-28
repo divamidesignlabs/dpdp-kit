@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  AuditError, CANONICAL_FIELDS, EVENT_TYPES, LIMITS, UNATTRIBUTED, createAuditContext, createAuditRecorder,
+  ANONYMOUS, AuditError, CANONICAL_FIELDS, EVENT_TYPES, LIMITS, UNATTRIBUTED, createAuditContext, createAuditRecorder,
   createMemoryAdapter, encodeText, toHttp,
 } from "./audit.mjs";
 
@@ -153,6 +153,25 @@ test("T07 an update lists field names only; values, value-like keys and personal
   assert.deepEqual(d.records()[1].filter, { email: "[withheld]", name: "[withheld]" });
 });
 
+test("T07 a role change carries oldRoles, newRoles and requestedBy as ids; oldValue, newEmail and role names are refused", async () => {
+  const d = setup();
+  const ctx = d.context.fromRequest(req({ session: { actorId: "ap-1", actorType: "staff" } }));
+  const role = { ...ctx, eventType: "role.assign", outcome: "success", subjectId: "s-2", resourceType: "role", resourceId: "analyst",
+    purposeId: "security-monitoring" };
+  await d.audit.write({ ...role, oldRoles: ["order-clerk"], newRoles: ["order-clerk", "analyst"], requestedBy: "a-1" });
+  const [r] = d.records();
+  assert.deepEqual([r.oldRoles, r.newRoles, r.requestedBy], [["order-clerk"], ["order-clerk", "analyst"], "a-1"]);
+  for (const key of ["oldValue", "newEmail", "oldPhone", "newValues"])
+    await rejectsInvalid(d.audit.write({ ...role, [key]: "x" }), /looks like a field value/);
+  await rejectsInvalid(d.audit.write({ ...role, newRoles: ["Asha Rao"] }), /role ids/);
+  await rejectsInvalid(d.audit.write({ ...role, oldRoles: "order-clerk" }), /role ids/);
+  await rejectsInvalid(d.audit.write({ ...role, newRoles: Array.from({ length: LIMITS.roles + 1 }, (_, i) => `r${i}`) }), /role ids/);
+  await rejectsInvalid(d.audit.write({ ...role, requestedBy: "asha@example.in" }), /opaque ID/);
+  await rejectsInvalid(d.audit.write(base(ctx, { oldRoles: [] })), /role.assign and role.revoke only/);
+  await rejectsInvalid(d.audit.write(base(ctx, { requestedBy: "a-1" })), /role.assign and role.revoke only/);
+  assert.equal(d.records().length, 1);
+});
+
 test("T08 an eventType outside the closed list is refused", async () => {
   const d = setup();
   const ctx = d.context.fromRequest(req());
@@ -206,6 +225,26 @@ test("T12 a write with no actor is system / unattributed and raises an alert; sy
   await rejectsInvalid(d.audit.write(base(ctx, { actorType: "user", actorId: UNATTRIBUTED })), /system/);
   const claimed = d.context.fromRequest(req({ session: { actorId: "u-1", actorType: "system" } }));   // system is never taken from a session
   assert.deepEqual([claimed.actorId, claimed.actorType], [UNATTRIBUTED, "system"]);
+});
+
+test("T12 a failed sign-in with no session on a public route is user / anonymous, not alerted; anonymous is refused elsewhere", async () => {
+  const d = setup();
+  const ctx = d.context.fromRequest(req({ session: undefined }), { publicRoute: true });
+  assert.deepEqual([ctx.actorId, ctx.actorType], [ANONYMOUS, "user"]);
+  const signin = { ...ctx, eventType: "auth.signin", outcome: "failure", failureCategory: "bad_credential", resourceType: "session",
+    purposeId: "account-security", identifierHash: "c2lnbmluLWhhc2gtMDAwMDAx" };
+  await d.audit.write(signin);
+  await d.audit.write({ ...signin, eventType: "data.create", resourceType: "account", failureCategory: "duplicate_account" });   // sign-up
+  assert.deepEqual(d.records().map((r) => [r.actorId, r.actorType, r.identifierHash]),
+    [[ANONYMOUS, "user", "c2lnbmluLWhhc2gtMDAwMDAx"], [ANONYMOUS, "user", "c2lnbmluLWhhc2gtMDAwMDAx"]]);
+  assert.equal(d.alerts.length, 0);                                               // not an unattributed write
+  await rejectsInvalid(d.audit.write({ ...signin, outcome: "success", failureCategory: undefined }), /anonymous/);
+  await rejectsInvalid(d.audit.write({ ...signin, actorType: "staff" }), /anonymous/);
+  await rejectsInvalid(d.audit.write({ ...signin, eventType: "data.update", changedFields: ["status"] }), /anonymous/);
+  const signedIn = d.context.fromRequest(req(), { publicRoute: true });           // a session always wins
+  assert.deepEqual([signedIn.actorId, signedIn.actorType], ["u-17", "user"]);
+  const forged = d.context.fromRequest(req({ session: { actorId: ANONYMOUS, actorType: "user" } }));
+  assert.deepEqual([forged.actorId, forged.actorType], [UNATTRIBUTED, "system"]);  // anonymous never comes from a session
 });
 
 test("T13 the adapter interface is insert-only: no update or delete path exists", () => {

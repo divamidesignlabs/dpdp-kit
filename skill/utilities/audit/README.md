@@ -29,6 +29,11 @@ Each line is enforced in `audit.mjs` and proved by the test named in brackets.
   included) is encoded as `\uXXXX` and the result is cut to a byte limit (`LIMITS`) (T09).
 - `actorType: "system"` is accepted only with `actorId: "unattributed"`, and every such write raises
   `audit-unattributed-write` (T12).
+- `actorId: "anonymous"` (`ANONYMOUS`) is accepted only with `actorType: "user"`, an outcome of `failure` or `denied`,
+  and `auth.signin`, `auth.recovery` or `data.create` (sign-up): a request with no session on a public route (07's D3
+  list). It is not alerted and may carry `identifierHash` (T12). See "Public routes".
+- `oldRoles` and `newRoles` (lists of at most `LIMITS.roles` role ids) and `requestedBy` (an opaque ID) are accepted on
+  `role.assign` and `role.revoke` only (07). `oldValue`, `newEmail` and other value-like keys are still refused (T07).
 - A `config.change` with `resourceType: "audit-config"` raises `audit-config-changed` (T06).
 - `data.list` and `data.export` must carry `filter`, `rowCount`, and `subjectIds` or an `exportManifestId` (D1).
   Filter keys are kept; values are kept only for keys listed in `nonPersonalFilterKeys`, the rest are `[withheld]`.
@@ -107,7 +112,7 @@ if it is missing).
 
 **Other controls' events.** `subjectId`, `resourceId`, `requestId` and `sourceAddress` may be `null` when they do not
 apply (a `notice.published` has no subject, a job has no address). The record still has the key. Events written by
-the consent utility (control 02) pass as they are.
+the consent utility (control 02) and the access utility (control 07) pass as they are, with the default options.
 
 ## Jobs, imports and queues (D4)
 
@@ -122,8 +127,22 @@ const ctx = auditContext.resume(job.data.audit);    // re-checks every field; sa
 ```
 
 `resume` trusts the message, so use it only on queues your server writes to. A request with no session gives
-`system` / `unattributed`, which raises an alert on write: for a sign-up, write with the new account's ID as the
-actor instead.
+`system` / `unattributed`, which raises an alert on write: for a successful sign-up, write with the new account's ID as
+the actor instead.
+
+## Public routes (sign-in, recovery, sign-up)
+
+On a route in 07's D3 public list, a request has no session by design. Build its context with
+`auditContext.fromRequest(req, { publicRoute: true })`: no session gives `actorType: "user"`, `actorId: "anonymous"`,
+which is not alerted. Use it only for the failures there: a failed sign-in or recovery, a refused or duplicate sign-up.
+
+```js
+const ctx = auditContext.fromRequest(req, { publicRoute: true });
+await auditRecorder.write({ ...ctx, eventType: "auth.signin", outcome: "failure", failureCategory: "bad_credential",
+  resourceType: "session", purposeId: "account-security", identifierHash: identifierHasher.hash(req.body.email) });
+```
+
+A success names the real account. Any other write with no actor stays `system` / `unattributed` and alerts (R14).
 
 ## Lists, searches and exports (D1)
 
@@ -234,7 +253,9 @@ CREATE TABLE audit_records (
   at TIMESTAMPTZ(3) NOT NULL,
   changed_fields JSONB, failure_category TEXT, prior_failures INTEGER, user_agent TEXT, identifier_hash TEXT,
   export_manifest_id TEXT, filter JSONB, row_count INTEGER, subject_ids JSONB,
-  CHECK ((actor_type = 'system') = (actor_id = 'unattributed'))
+  old_roles JSONB, new_roles JSONB, requested_by TEXT,
+  CHECK ((actor_type = 'system') = (actor_id = 'unattributed')),
+  CHECK (actor_id <> 'anonymous' OR actor_type = 'user')
 );
 CREATE INDEX audit_by_subject ON audit_records (subject_id, at);
 CREATE INDEX audit_by_request ON audit_records (request_id);
@@ -268,15 +289,20 @@ CREATE TABLE IF NOT EXISTS audit_records (
   actor_type TEXT NOT NULL CHECK (actor_type IN ('user', 'staff', 'service', 'system')),
   subject_id TEXT, resource_type TEXT NOT NULL, resource_id TEXT, purpose_id TEXT, request_id TEXT,
   source_address TEXT, at TEXT NOT NULL, details TEXT,             -- details: JSON of the optional fields
-  CHECK ((actor_type = 'system') = (actor_id = 'unattributed'))
+  CHECK ((actor_type = 'system') = (actor_id = 'unattributed')),
+  CHECK (actor_id <> 'anonymous' OR actor_type = 'user')
 );
-CREATE TRIGGER IF NOT EXISTS audit_records_no_update BEFORE UPDATE ON audit_records
+-- Run on every start: a dropped or edited trigger is put back as written here.
+DROP TRIGGER IF EXISTS audit_records_no_update;
+CREATE TRIGGER audit_records_no_update BEFORE UPDATE ON audit_records
   BEGIN SELECT RAISE(ABORT, 'audit records are append-only'); END;
-CREATE TRIGGER IF NOT EXISTS audit_records_no_delete BEFORE DELETE ON audit_records
+DROP TRIGGER IF EXISTS audit_records_no_delete;
+CREATE TRIGGER audit_records_no_delete BEFORE DELETE ON audit_records
   BEGIN SELECT RAISE(ABORT, 'audit records are append-only'); END;
 ```
 
-SQLite has no roles: re-create the triggers on every start. The application's own connection can still drop a
+SQLite has no roles: run the `DROP TRIGGER IF EXISTS` / `CREATE TRIGGER` pairs on every start, so a trigger that was
+dropped or changed is re-created. The application's own connection can still drop a
 trigger, so on SQLite the triggers stop mistakes, not an attacker with the app's access; ship records to a separate
 store (16) for that.
 

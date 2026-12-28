@@ -125,15 +125,18 @@ Use these exact names. A control may add its own bindings, but must not rename t
 
 Use these exact signatures so the same call reads the same everywhere:
 - `auditRecorder.write(event, { onFailure: "closed" }?)`, or `write(tx, event)` inside a transaction (owner 13).
-- `auditContext.fromRequest(req)`, `.forJob(serviceId, { requestId? })`, `.carry(ctx)`, `.resume(carried)` (owner 13).
+- `auditContext.fromRequest(req, { publicRoute? })`, `.forJob(serviceId, { requestId? })`, `.carry(ctx)`, `.resume(carried)`
+  (owner 13). Pass its `requestId` and `sourceAddress` into the guard, `roleAdmin` and consent calls below.
 - `clientAddressResolver.resolve(req)`, `.bucket(req)` (owner 12).
 - `redactionFilter.text(string)` returns the string, and `redactionFilter.clean(object)` a copy of the object, with
   secrets and personal data removed.
-- `authorizationGuard.require(actorId, permission, subjectId?)` throws (403 function-level, 404 object-level, 401 no
-  actor); `.allows(actorId, permission, subjectId?)` returns a boolean. `permission` is `"resource:action"`.
-  `.findInScope(actorId, permission, id, { findOne, exists })` and `.scopedFilter(actorId, permission, filters,
-  allowedFields)` for single records and lists (owner 07).
-- `scopeResolver.filterFor(actorId, resource)` returns a non-empty filter; `roleStore.rolesFor(actorId)` returns
+- `authorizationGuard.require(actorId, permission, subjectId?, ctx?)` throws (403 function-level, 404 object-level, 401
+  no actor); `.allows(actorId, permission, subjectId?, ctx?)` returns a boolean. `permission` is `"resource:action"`;
+  `ctx` is `{ requestId?, sourceAddress?, resourceId?, purposeId? }`. `.findInScope(actorId, permission, id, { findOne,
+  exists, subjectOf? })` and `.scopedFilter(actorId, permission, filters, allowedFields, ctx?)` for single records and
+  lists; after a list or export the caller writes `data.list` / `data.export` with `rowCount`.
+  `.recordDenial(actorId, permission, category, ctx?)` records a denial the app found itself (owner 07).
+- `scopeResolver.filterFor(actorId, resource)` returns a non-empty filter; `roleStore.rolesFor(actorId, tx?)` returns
   `{ actorType, roles }` (owner 07).
 - `sessionStore.terminateAllFor(actorId)` ends every session and refresh token of a person (owner 09).
 - `consentStore.hasConsent(subjectId, purposeId, channel?)`, `.latest(subjectId, purposeId, channel?)`,
@@ -156,7 +159,8 @@ Use these exact signatures so the same call reads the same everywhere:
 - `notifier.send(subjectId, templateId, data, { channels? })`.
 - `contactSource.current()`.
 - `secretStore.read(name)`; `assertRequiredSecrets(secretStore, inventory)` at start-up; `secretStore.useSecret(name,
-  fn)` refetches once on an auth failure; `secretStore.checkRotation(lastRotated)` raises `secret-rotation-due` (owner 26).
+  fn)` refetches once on an auth failure; `secretStore.checkRotation(lastRotated)` raises `secret-rotation-due`; an inventory entry with
+  `rotationDays: null` and a `noRotationReason` is skipped (owner 26).
 - `eventLogger.write(event)` for structured security events; `eventLogger.warn(message, fields)` and `.error(...)`
   for operational messages with no `eventType`.
 - `identifierHasher.hash(typedIdentifier)`.
@@ -189,9 +193,16 @@ Fields:
   - `user`: an end user acting on their own account;
   - `staff`: an employee or admin;
   - `service`: a service account or scheduled job, under its own ID;
-  - `system`: **only** for a write that could not be attributed. This is an alertable failure, see 13.
+  - `system`: **only** for a write that could not be attributed, with `actorId: "unattributed"`. This is an alertable
+    failure, see 13.
+- `actorId: "anonymous"` with `actorType: "user"`: a request with no session on a route in 07's D3 public list, for a
+  failed `auth.signin` or `auth.recovery` and a refused sign-up (`data.create`, outcome `failure`). It is not alerted and
+  may carry `identifierHash`. A success names the real account; any other write with no actor is
+  `system` / `unattributed`.
 - `subjectId`: opaque, the person whose data it is.
-- `resourceType`, `resourceId`, `purposeId`, `requestId` and `sourceAddress`.
+- `resourceType`, `resourceId`, `purposeId`, `requestId` and `sourceAddress`. Access-control records with no purpose
+  of their own (denials, role changes) use the team's security-monitoring purpose (07's `securityPurposeId`), which
+  is in `purposeRegister`.
 - `at`: from `clockSource`, in UTC with milliseconds.
 
 A control may add optional fields that hold no personal data:

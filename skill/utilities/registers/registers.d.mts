@@ -182,9 +182,17 @@ export declare function checkRegisters(
   };
 };
 
+/** The named fields of an entry, without its index signature for extra keys. */
+export type KnownFields<T> = { [K in keyof T as string extends K ? never : number extends K ? never : K]: T[K] };
+/**
+ * `list(filter)`: keys are the entry's fields, so a typo fails in tsc. A list field matches when it contains the
+ * value. Keys allowed through `extraKeys` are not in the type: filter the returned list on those instead.
+ */
+export type ListFilter<T> = { [K in keyof KnownFields<T>]?: T[K] extends readonly (infer E)[] | undefined ? E : T[K] };
+
 export interface DataInventoryLookup {
   readonly version: string | null;
-  list(filter?: Record<string, unknown>): readonly InventoryRow[];
+  list(filter?: ListFilter<InventoryRow>): readonly InventoryRow[];
   classes(): readonly string[];
   byClass(classId: string): readonly InventoryRow[];
   byStore(storeName: string): readonly InventoryRow[];
@@ -194,14 +202,14 @@ export interface DataInventoryLookup {
 export interface PurposeRegisterLookup {
   readonly version: string | null;
   get(purposeId: string): Purpose | undefined;
-  list(filter?: Record<string, unknown>): readonly Purpose[];
+  list(filter?: ListFilter<Purpose>): readonly Purpose[];
   classesOnlyFor(subjectId: string, purposeId: string): Promise<readonly string[]>;
 }
 
 export interface RecipientRegisterLookup {
   readonly version: string | null;
   get(recipientId: string): Recipient | undefined;
-  list(filter?: Record<string, unknown>): readonly Recipient[];
+  list(filter?: ListFilter<Recipient>): readonly Recipient[];
   allowed(recipientId: string, purposeId: string): boolean;
 }
 

@@ -38,8 +38,13 @@ export interface SecretInventoryEntry {
   kind: string;
   /** Minimum length in bytes after decoding per `encoding`. */
   minBytes: number;
-  /** D4 rotation period. */
-  rotationDays: number;
+  /**
+   * D4 rotation period in days. `null` only for a secret that cannot be rotated (for example the consent ledger key,
+   * whose rows carry no key id), with `noRotationReason`; rotation checks skip it.
+   */
+  rotationDays: number | null;
+  /** Required when rotationDays is null; refused otherwise. */
+  noRotationReason?: string;
   /** Default "utf8". */
   encoding?: SecretEncoding;
   /** Services allowed to read it; used by inventoryFor(). */
@@ -112,7 +117,9 @@ export interface MemoryProvider<V extends SecretValue = string> extends SecretPr
   set(name: string, value: V): void;
   delete(name: string): void;
 }
-export declare function createMemoryProvider<V extends SecretValue = string>(initial?: Record<string, V>): MemoryProvider<V>;
+/** String values unless told otherwise: `createMemoryProvider({})` and string seeds give a `MemoryProvider<string>`. */
+export declare function createMemoryProvider(initial?: Readonly<Record<string, string>>): MemoryProvider<string>;
+export declare function createMemoryProvider<V extends SecretValue>(initial?: Readonly<Record<string, V>>): MemoryProvider<V extends string ? string : V>;
 
 export declare function createFileProvider(options: { dir: string; maxMode?: number; checkMode?: boolean }): SecretProvider<string> & { kind: "file"; get(name: string): Promise<string | null> };
 export declare function envName(name: string, prefix?: string): string;

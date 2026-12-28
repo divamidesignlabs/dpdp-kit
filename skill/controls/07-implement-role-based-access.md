@@ -15,7 +15,7 @@
 | Not applicable when | Never for a product that holds personal data; a single-user tool with no server-side data records that in `.dpdp-kit/project-bindings.md` |
 | Owner (control) | Security lead |
 | Owner (implementation) | Engineering lead of the product |
-| Bindings | `authorizationGuard`, `permissionCatalogue`, `roleStore`, `scopeResolver`, `sessionStore`, `auditRecorder`, `eventLogger`, `alertSink`, `clockSource` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`) |
+| Bindings | `authorizationGuard`, `permissionCatalogue`, `roleStore`, `scopeResolver`, `sessionStore`, `auditRecorder`, `auditContext`, `eventLogger`, `alertSink`, `clockSource` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`) |
 | Reference utility | `../utilities/access/` (`access.mjs`, types in `access.d.mts`, tests in `access.test.mjs` named by T-ID) |
 | Related controls | 05 Remove Unnecessary Fields, 06 SSO/MFA, 08 Unique IDs Only, 09 Auto Logout, 10 SQLi/XSS, 13 CRUD Logs, 16 SIEM, 19 Downloadable Data |
 
@@ -124,7 +124,8 @@ The catalogue is a versioned file in the repo (for example `docs/dpdp/permission
 | `version` | Yes | Catalogue file | Changes with every edit; reviewed like code |
 | Permission id | Yes | Catalogue file | `resource:action`, for example `order:read`, `consent:write`, `role:assign` |
 | Permission `self` | No | Catalogue file | `true`: anyone may use it on their own record (`actorId == subjectId`) |
-| Permission `event` | When not derivable | Catalogue file | Audit event for on-behalf and privileged use (D8); `null` when the action audits itself |
+| Permission `event` | When not derivable | Catalogue file | Audit event for on-behalf and privileged use (D8); `null` when the action audits itself. List, search and export are `null`: the caller writes `data.list` / `data.export` after the query, with the row count (see 13) |
+| Permission `purposeId` | No | Catalogue file | `purposeRegister` id on this permission's audit records; otherwise the guard's `securityPurposeId` (the security-monitoring purpose, which must be in `purposeRegister`) |
 | Role id and permissions | Yes | Catalogue file | Every permission named must exist; no wildcards (D2) |
 | Role `privileged` | No | Catalogue file | Second approver (D5), alert on change (R20), audited use (R19), shorter review (D7) |
 | D3 entry: method, path, owner, reason | Yes, all four | D3 list file | A route not on the list needs a permission |
@@ -160,8 +161,10 @@ Every arrow into Assigned or Removed writes `role.assign` or `role.revoke` in th
 5. **Fields:** apply the write allow-lists from 05; remove role, owner and tenant fields from normal update paths.
 6. **Roles:** route assignment through `roleStore` with D5/D6 approvals; on removal, end sessions through
    `sessionStore`.
-7. **Logging:** record denials, role changes, privileged actions and D8 reads with `auditRecorder`; send check
-   errors to `eventLogger` and alerts to `alertSink`, with `clockSource` time for the denial window.
+7. **Logging:** record denials, role changes, privileged actions and D8 reads with `auditRecorder`, each with a
+   `purposeId` and the request's `requestId` and `sourceAddress`; refuse an allowed on-behalf or privileged use whose
+   record cannot be written (R04); write `data.list` / `data.export` after each list or export query; send check errors
+   to `eventLogger` and alerts to `alertSink`, with `clockSource` time for the denial window.
 8. **Review:** schedule the D7 review and record each one.
 9. **Tests:** turn each T-case in §9 into a test that keeps its T-ID, per role. Report each R-ID as Met, Partly met or
    Not met; failing tests block release.
@@ -175,16 +178,22 @@ JavaScript or TypeScript projects can use `../utilities/access/` directly; other
 // Path is relative to your file; from server/src/dpdp/ it is ../../../ (see ../utilities/access/README.md).
 import { createAuthorizationGuard, createRoleAdmin, loadCatalogue, toHttp } from "../../../dpdp-kit/skill/utilities/access/access.mjs";
 
+// auditRecorder is the 13 recorder with its defaults; securityPurposeId is the purposeId of denials and role events.
 const authorizationGuard = createAuthorizationGuard({
   catalogue: loadCatalogue(permissionsJson), roleStore, scopeResolver, auditRecorder, eventLogger, alertSink, clockSource,
+  securityPurposeId: "security-monitoring",
 });
-const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, sessionStore, clockSource });
+const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, sessionStore, clockSource,
+  securityPurposeId: "security-monitoring" });
 
 export async function getOrder(req, res) {
+  const { requestId, sourceAddress } = auditContext.fromRequest(req);
   try {
     const order = await authorizationGuard.findInScope(req.session.actorId, "order:read", req.params.id, {
       findOne: (filter) => orders.findOne(filter),     // filter = { id, ...scope }: scope inside the query
       exists: (id) => orders.exists(id),               // logs authz.denied only for real out-of-scope hits
+      subjectOf: (order) => order.customerId,          // the customer reads their own; staff reads are on behalf (R08)
+      requestId, sourceAddress,
     });
     res.json(order);
   } catch (error) {
@@ -194,8 +203,12 @@ export async function getOrder(req, res) {
 }
 
 export async function searchOrders(req, res) {         // scope spread last: a tenantId filter cannot widen it
-  const filter = await authorizationGuard.scopedFilter(req.session.actorId, "order:list", req.query, ["status"]);
-  res.json(await orders.find(filter));
+  const ctx = auditContext.fromRequest(req);
+  const filter = await authorizationGuard.scopedFilter(ctx.actorId, "order:list", req.query, ["status"], ctx);
+  const rows = await orders.find(filter);
+  await auditRecorder.write({ ...ctx, eventType: "data.list", outcome: "success", resourceType: "order",
+    purposeId: "order-support", filter, rowCount: rows.length, subjectIds: rows.map((r) => r.customerId) });   // see 13
+  res.json(rows);
 }
 ```
 
@@ -222,7 +235,7 @@ Cases marked "unit" are implemented in `../utilities/access/access.test.mjs`.
 | T01 | R01 | Load the catalogue and matrix files that the role tests read; then load copies with a role naming an unknown permission, a bad id and an unknown key | Files are under version control; the copies are refused; the loaded catalogue cannot be changed | T unit, E |
 | T02 | R02 | List every registered route with the permission it checks; compare the routes with none against the D3 list; load a D3 entry without owner or reason | Every unchecked route is on the list; no route names a permission missing from the catalogue; the entry is refused | T unit (`auditRoutes`) and host route scan |
 | T03 | R03, R04 | Call a protected route directly with the button hidden, and with another HTTP method | Refused (`403`, `404` or `405`), never served | T, end to end |
-| T04 | R04 | Ask for a permission not in the catalogue; force an error inside the role lookup and inside the scope rule; make the audit write fail for an on-behalf read | Refused with `403` each time; `authz.denied` recorded with the reason | T, unit |
+| T04 | R04 | Ask for a permission not in the catalogue; force an error inside the role lookup and inside the scope rule; make the audit store fail for an on-behalf read | Refused with `403` each time, the read included (not buffered); `authz.denied` recorded with the reason | T, unit |
 | T05 | R05 | Send `role`, `userId` or `tenantId` in the body, a header or the actor object | The decision and the scope are unchanged | T unit and end to end |
 | T06 | R06, R07 | Run a job under its own identity against data outside its permission; have a service fetch a record for a user who could not reach it | Both refused | T unit and end to end |
 | T07 | R09, R11 | Change the ID to another person's or tenant's record for read, update, delete and export; repeat with a missing ID | `404` each time, identical in status and body to the missing ID; only the real out-of-scope hits are logged | T unit and end to end |
@@ -235,7 +248,7 @@ Cases marked "unit" are implemented in `../utilities/access/access.test.mjs`.
 | T14 | R16 | List the holders of admin roles and their accounts | Each admin has a separate everyday account or role without admin rights | E, I |
 | T15 | R17 | Remove a role, and process a test leaver; send the next request from that person's existing session | Refused; the person's sessions are ended | T unit and end to end |
 | T16 | R18 | Read the last D7 review record for each role | Within the period, with reviewer, outcome and removals | E |
-| T17 | R19 | Trigger a denial, a role change, an approved privileged role, a privileged action and a D8 read; read the audit records | Each has the canonical fields; role changes carry old and new roles and who asked; no tokens or personal data | T, unit |
+| T17 | R19 | Trigger a denial, a role change, an approved privileged role, a privileged action and a D8 read; read the audit records; make a denial's audit write fail | Each has the canonical fields with a `purposeId` and `requestId`; role changes carry old and new roles and who asked; no tokens or personal data; the failed denial write reaches `eventLogger` and one alert | T, unit |
 | T18 | R20 | Exceed the denial threshold (see 16) for one actor; let the window pass and exceed it again; change a privileged role and an ordinary one | One alert per window; an alert for the privileged change only | T, unit |
 
 ## 10. Audit evidence

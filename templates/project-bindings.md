@@ -214,7 +214,7 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `authorizationGuard`, `permissionCatalogue`, `roleStore`, `scopeResolver`, `sessionStore`, `auditRecorder`, `eventLogger`, `alertSink`, `clockSource`
+Shared: `authorizationGuard`, `permissionCatalogue`, `roleStore`, `scopeResolver`, `sessionStore`, `auditRecorder`, `auditContext`, `eventLogger`, `alertSink`, `clockSource`
 
 
 Decisions:

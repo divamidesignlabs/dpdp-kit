@@ -141,6 +141,8 @@ export interface ConsentAuditEvent {
   purposeId: string;
   resourceType: "consent";
   resourceId: string;
+  requestId?: string;
+  sourceAddress?: string | null;
 }
 
 export interface CaptureSession {
@@ -150,14 +152,31 @@ export interface CaptureSession {
   language: string;
   shownNoticeVersion?: string;
   shownNoticeHash?: string;
+  /** From `auditContext.fromRequest(req)` (13): carried into the audit events and the guard's denial. */
+  requestId?: string;
+  sourceAddress?: string | null;
 }
+
+/**
+ * The `auditRecorder` binding, as `createAuditRecorder` (13) returns it. Consent writes inside its transaction:
+ * `write(tx, event)`. The same recorder fits the access utility's guard and roleAdmin.
+ */
+export interface AuditWriter<Tx = unknown, E = ConsentAuditEvent> {
+  write(event: E, options?: { onFailure?: "closed" }): Promise<unknown>;
+  write(tx: Tx, event: E, options?: { onFailure?: "closed" }): Promise<unknown>;
+}
+
+/** The fields capture reads from a purposeRegister entry. `loadRegisters(...).purposeRegister` (27) fits as it is. */
+export interface ConsentPurpose { readonly id: string; readonly channels?: readonly string[] }
 
 export interface CaptureDeps<Tx = unknown> {
   consentStore: ConsentStore<Tx>;
   noticeRegistry: { current(language: string): Promise<{ version: string; hash: string; language: string }> };
-  purposeRegister: { list(filter?: { ground?: string }): Promise<{ id: string; channels?: string[] }[]> };
-  authorizationGuard: { require(actorId: string, permission: string, subjectId: string): unknown };
-  auditRecorder: { write(tx: Tx, event: ConsentAuditEvent): unknown };
+  purposeRegister: { list(filter: { ground: "consent" }): readonly ConsentPurpose[] | Promise<readonly ConsentPurpose[]> };
+  authorizationGuard: {
+    require(actorId: string, permission: string, subjectId: string, ctx?: { requestId?: string; sourceAddress?: string | null }): unknown;
+  };
+  auditRecorder: AuditWriter<Tx>;
   clockSource: ClockSource;
   subjectProfile?: { get(subjectId: string): Promise<{ isChild?: boolean; guardedAdult?: boolean } | null> };
 }

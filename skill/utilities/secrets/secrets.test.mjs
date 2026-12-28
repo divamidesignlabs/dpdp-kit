@@ -223,6 +223,16 @@ test("T23 a secret past its rotation period, or with no rotation record, raises 
   assert.throws(() => rotationDue(INVENTORY, {}, undefined), /clockSource/);
 });
 
+test("T22 rotationDays null (a key that cannot be rotated) needs a reason; checkRotation skips it", async () => {
+  const ledger = { ...INVENTORY[0], rotationDays: null, noRotationReason: "consent rows carry no key id; see the consent README" };
+  const d = setup({ inventory: [ledger, INVENTORY[1]] });
+  assert.deepEqual((await d.secretStore.checkRotation({})).map((x) => x.name), ["db-password"]);   // the ledger key is not due
+  assert.deepEqual(rotationDue([ledger], {}, new Date()), []);
+  for (const entry of [{ ...ledger, noRotationReason: undefined }, { ...ledger, noRotationReason: " " },
+    { ...INVENTORY[1], noRotationReason: "no reason needed" }, { ...ledger, rotationDays: 0 }])
+    assert.throws(() => setup({ inventory: [entry] }), (e) => e.code === "inventory_invalid");
+});
+
 test("concurrent reads of one name make a single provider call", async () => {
   const d = setup();
   const values = await Promise.all(Array.from({ length: 10 }, () => d.secretStore.read("db-password")));

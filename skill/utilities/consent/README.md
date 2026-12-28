@@ -23,7 +23,7 @@ submodules, copy the three code files into the project instead, and record that 
 // server/src/dpdp/consent.js (or .ts)
 import { createConsentStore, createConsentCapture, toHttp } from "../../../dpdp-kit/skill/utilities/consent/consent.mjs";
 // Bound helpers from .dpdp-kit/project-bindings.md:
-import { clockSource, secretStore, alertSink, auditRecorder, noticeRegistry, purposeRegister,
+import { clockSource, secretStore, alertSink, auditRecorder, auditContext, noticeRegistry, purposeRegister,
          authorizationGuard, subjectProfile } from "./bindings.js";
 import { consentAdapter } from "./consent-adapter.js";       // your database, see "Adapter" below
 
@@ -34,7 +34,8 @@ const { capture } = createConsentCapture({
 
 app.post("/api/consents", async (req, res) => {
   try {
-    const { status, body } = await capture(req.session, req.body);   // session from the server, never the body
+    const { requestId, sourceAddress } = auditContext.fromRequest(req);   // 13: links the audit records to the request
+    const { status, body } = await capture({ ...req.session, requestId, sourceAddress }, req.body);   // never the body
     res.status(status).json(body);
   } catch (error) {
     const { status, body } = toHttp(error);                          // 409, 400, 403, 404 or 500
@@ -49,13 +50,14 @@ app.post("/api/consents", async (req, res) => {
 | `alertSink` | `raise("consent-ledger-tampered", details)` |
 | `clockSource` | `now()` returns a `Date` |
 | `noticeRegistry` | `current(language)` returns `{ version, hash, language }` (control 01) |
-| `purposeRegister` | `list({ ground: "consent" })` returns `[{ id, channels? }]` (one item per purpose and channel, D1) |
-| `authorizationGuard` | `require(actorId, "consent:write", subjectId)`: throws, with a `status`, when refused |
-| `auditRecorder` | `write(tx, event)`: inside the same transaction as the consent rows |
+| `purposeRegister` | `list({ ground: "consent" })` returns `[{ id, channels? }]`, or a promise of it (one item per purpose and channel, D1). `loadRegisters(...).purposeRegister` (27) fits as it is |
+| `authorizationGuard` | `require(actorId, "consent:write", subjectId, { requestId, sourceAddress })`: throws, with a `status`, when refused. The access utility's guard (07) fits as it is |
+| `auditRecorder` | `write(tx, event)`: inside the same transaction as the consent rows. The 13 recorder with its defaults fits as it is (`AuditWriter`) |
 | `subjectProfile` (optional) | `get(subjectId)` returns `{ isChild?, guardedAdult? }`: turns on the guardian check |
 
 The session passed to `capture` holds `subjectId`, `actorId`, `actorType`, `language`, and the `shownNoticeVersion`
-and `shownNoticeHash` the server recorded when it showed the notice.
+and `shownNoticeHash` the server recorded when it showed the notice. Add `requestId` and `sourceAddress` from
+`auditContext.fromRequest(req)`: they are copied into every `consent.grant` / `consent.deny` record and the guard check.
 
 Schedule the tamper check daily, at start-up and after every restore (D2):
 
@@ -91,7 +93,7 @@ grant never allows an SMS.
 | Production | In the secret manager behind `secretStore` (control 26). Refuse to start when it is missing or shorter than 32 bytes: use `keyBytes(key) < 32`, the same rule as the utility |
 | Development | Generate one per developer into a git-ignored file or environment variable. Never share or commit it |
 | Tests | A fixed test-only key in the test code is fine: it protects nothing real |
-| Rotation | The chain is checked with one key, so rotating it breaks every existing row's check. Keep the key for as long as the records are kept (D3). To rotate anyway, add a `key_id` column, store it with each row and pick the key per row in `verifyChain`; this utility does not do that yet |
+| Rotation | The chain is checked with one key, so rotating it breaks every existing row's check. Keep the key for as long as the records are kept (D3). To rotate anyway, add a `key_id` column, store it with each row and pick the key per row in `verifyChain`; this utility does not do that yet. In `secretInventory` (26) record it as `rotationDays: null` with `noRotationReason`, so the rotation check does not alert on it |
 
 Never store the key in the database: that would let anyone who edits rows recompute the chain.
 

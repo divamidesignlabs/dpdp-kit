@@ -92,8 +92,8 @@ For large repos, assess in groups (01–05, 06–12, 13–18, 19–24, 25–32, 
 
 `utilities/` holds working code for controls whose rules are easy to get subtly wrong, with tests named by T-ID.
 Index and rules: `utilities/README.md`. Current utilities: `consent/` (02), `access/` (07), `audit/` (13),
-`secrets/` (26) and `registers/` (27). Utilities call each other only through bindings, so `access/`'s guard and
-`audit/`'s recorder plug straight into `consent/`. A utility is a reference for
+`secrets/` (26) and `registers/` (27). Utilities call each other only through bindings and work together with their default options
+(`utilities/integration.test.mjs` wires all five and must pass). A utility is a reference for
 the control, not a replacement for it: the control file stays the source of the duties.
 
 ## Master checklist

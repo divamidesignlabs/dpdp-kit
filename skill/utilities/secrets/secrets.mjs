@@ -79,13 +79,17 @@ export function validateInventory(inventory) {
     names.add(e.name);
     for (const f of ["purpose", "owner", "kind"]) if (!nonEmpty(e[f])) throw bad(`needs ${f}`);
     if (!isPositiveInt(e.minBytes)) throw bad("needs minBytes, a whole number of bytes");
-    if (!isPositiveInt(e.rotationDays)) throw bad("needs rotationDays, a whole number of days");
+    if (e.rotationDays === null) {                                                                        // D4 exception
+      if (!nonEmpty(e.noRotationReason)) throw bad("rotationDays null needs noRotationReason (why it cannot be rotated)");
+    } else if (!isPositiveInt(e.rotationDays)) throw bad("needs rotationDays, a whole number of days (or null with noRotationReason)");
+    else if (e.noRotationReason !== undefined) throw bad("noRotationReason is only for rotationDays null");
     if (e.encoding !== undefined && !SECRET_ENCODINGS.includes(e.encoding)) throw bad(`encoding must be one of ${SECRET_ENCODINGS.join(", ")}`);
     if (e.consumers !== undefined && !(Array.isArray(e.consumers) && e.consumers.every(nonEmpty))) throw bad("consumers must be a list of service names");
     if (e.required !== undefined && typeof e.required !== "boolean") throw bad("required must be true or false");
     // Copy known fields only; anything else in the register is ignored.
     return Object.freeze({
       name: e.name, purpose: e.purpose, owner: e.owner, kind: e.kind, minBytes: e.minBytes, rotationDays: e.rotationDays,
+      ...(e.rotationDays === null ? { noRotationReason: e.noRotationReason } : {}),
       encoding: e.encoding ?? "utf8", required: e.required ?? true,
       ...(e.consumers ? { consumers: Object.freeze([...e.consumers]) } : {}), ...(e.store ? { store: e.store } : {}),
     });
@@ -103,13 +107,15 @@ const DAY_MS = 86_400_000;
 
 /**
  * Secrets past their rotation period at `now`. `lastRotated` maps name to a Date or ISO string, taken from the
- * secret manager's metadata. A secret with no valid date is reported as `no_rotation_record`.
+ * secret manager's metadata. A secret with no valid date is reported as `no_rotation_record`. An entry with
+ * `rotationDays: null` (D4 exception, with its `noRotationReason`) is never due.
  */
 export function rotationDue(inventory, lastRotated, now) {
   const nowMs = now instanceof Date ? now.getTime() : NaN;
   if (Number.isNaN(nowMs)) throw new TypeError("rotationDue needs now as a Date (from clockSource)");
   const due = [];
   for (const e of inventory) {
+    if (e.rotationDays === null) continue;
     const raw = lastRotated?.[e.name];
     const last = raw instanceof Date ? raw.getTime() : typeof raw === "string" ? Date.parse(raw) : NaN;
     if (Number.isNaN(last)) { due.push({ name: e.name, owner: e.owner, reason: "no_rotation_record", dueAt: null }); continue; }

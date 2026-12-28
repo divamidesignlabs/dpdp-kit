@@ -3,16 +3,21 @@
 // section "TypeScript", after changing either file.
 
 export type ActorType = "user" | "staff" | "service" | "system";
-/** Event written for an allowed on-behalf or privileged use. `null`: the action writes its own audit event. */
+/**
+ * Event written for an allowed on-behalf or privileged use. `null`: the caller writes its own audit event (consent,
+ * role changes, and every list, search and export, whose data.list / data.export needs rowCount after the query).
+ */
 export type PermissionEvent =
-  | "data.read" | "data.list" | "data.create" | "data.update" | "data.delete" | "data.export" | "data.restrict"
+  | "data.read" | "data.create" | "data.update" | "data.delete" | "data.restrict"
   | "data.erase" | "data.disclose" | "config.change" | "notice.published";
 
 export declare const NOT_FOUND_BODY: Readonly<{ error: "not_found"; message: string }>;
 export declare const FORBIDDEN_BODY: Readonly<{ error: "forbidden"; message: string }>;
 export declare const PERMISSION_PATTERN: RegExp;
-export declare const ACTION_EVENTS: Readonly<Record<string, PermissionEvent>>;
+export declare const ACTION_EVENTS: Readonly<Record<string, PermissionEvent | null>>;
 export declare const PERMISSION_EVENTS: readonly PermissionEvent[];
+/** data.list and data.export: written by the caller after the query; refused in a catalogue entry. */
+export declare const CALLER_EVENTS: readonly ("data.list" | "data.export")[];
 export declare const ROLE_PERMISSIONS: Readonly<{ assign: "role:assign"; approve: "role:approve" }>;
 export declare const DEFAULT_DENIAL_ALERT: Readonly<DenialAlert>;
 
@@ -28,7 +33,7 @@ export declare function toHttp(error: unknown): { status: number; body: { error:
 /** The versioned file, as plain data (JSON or YAML parsed by the host). */
 export interface CatalogueDefinition {
   version: string;
-  permissions: Record<string, { self?: boolean; event?: PermissionEvent | null; description?: string }>;
+  permissions: Record<string, { self?: boolean; event?: PermissionEvent | null; purposeId?: string; description?: string }>;
   roles: Record<string, { permissions: string[]; privileged?: boolean; description?: string }>;
 }
 export interface Permission {
@@ -37,6 +42,8 @@ export interface Permission {
   /** Anyone may use it on their own record (actorId == subjectId). */
   readonly self: boolean;
   readonly event: PermissionEvent | null;
+  /** purposeRegister id for this permission's records; null: the guard's securityPurposeId. */
+  readonly purposeId: string | null;
 }
 export interface Role {
   readonly id: string;
@@ -88,8 +95,8 @@ export interface RoleRequest {
 }
 /** Role store adapter. `Tx` is whatever your driver uses for a transaction (a client, a connection, or nothing). */
 export interface RoleStore<Tx = unknown> {
-  /** Live, on every request (D4). null when the account does not exist. */
-  rolesFor(actorId: string): Promise<{ actorType: ActorType; roles: string[] } | null>;
+  /** Live, on every request (D4). null when the account does not exist. With `tx`: read inside that transaction. */
+  rolesFor(actorId: string, tx?: Tx): Promise<{ actorType: ActorType; roles: string[] } | null>;
   transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T>;
   assign(tx: Tx, actorId: string, roleId: string, meta: { grantedBy: string; requestedBy: string; at: string }): Promise<void>;
   /** false when the role was not held. */
@@ -100,19 +107,31 @@ export interface RoleStore<Tx = unknown> {
   closeRequest(tx: Tx, requestId: string, outcome: { status: "approved"; approverId: string; at: string }): Promise<boolean>;
 }
 
+/** The events this utility writes. Every field is one auditRecorder (13) accepts, so its recorder fits AuditWriter. */
 export interface AuditEvent {
   eventType: "authz.denied" | "role.assign" | "role.revoke" | PermissionEvent;
   outcome: "success" | "denied";
   actorId: string;
-  actorType?: ActorType;
+  actorType: ActorType;
+  resourceType: string;
+  purposeId: string;
   subjectId?: string;
-  resourceType?: string;
   resourceId?: string;
   requestId?: string;
-  failureCategory?: "unknown_permission" | "unknown_actor" | "no_permission" | "out_of_scope" | "check_error";
-  oldRoles?: string[];
-  newRoles?: string[];
+  sourceAddress?: string;
+  failureCategory?: string;
+  oldRoles?: readonly string[];
+  newRoles?: readonly string[];
   requestedBy?: string;
+}
+export interface AuditWriteOptions { onFailure?: "closed" }
+/**
+ * The `auditRecorder` binding, as `createAuditRecorder` (13) returns it: `write(event, options?)` outside a
+ * transaction, `write(tx, event, options?)` inside one. The same recorder fits the guard, roleAdmin and consent.
+ */
+export interface AuditWriter<Tx = unknown, E = AuditEvent> {
+  write(event: E, options?: AuditWriteOptions): Promise<unknown>;
+  write(tx: Tx, event: E, options?: AuditWriteOptions): Promise<unknown>;
 }
 export interface AlertSink { raise(name: string, details?: Record<string, unknown>): unknown }
 export interface ClockSource { now(): Date }
@@ -121,9 +140,13 @@ export interface DenialAlert { threshold: number; windowMinutes: number }
 
 // ---- Guard -----------------------------------------------------------------------------------------------------
 
-/** Only the id is read; actor type and roles always come from roleStore. */
-export type ActorRef = string | { id: string };
-export interface RequestContext { requestId?: string; resourceId?: string }
+/**
+ * Identity is the id; actor type and roles come from roleStore. `type` (from the server session) is used only to
+ * label a denial for an actor roleStore does not know; without it that denial is system / unattributed.
+ */
+export type ActorRef = string | { id: string; type?: ActorType };
+/** Pass the `auditContext.fromRequest(req)` fields. `purposeId` overrides the catalogue's and securityPurposeId. */
+export interface RequestContext { requestId?: string; sourceAddress?: string | null; resourceId?: string; purposeId?: string }
 export interface Decision {
   allowed: true;
   actorId: string;
@@ -138,8 +161,10 @@ export interface Decision {
 export interface GuardDeps {
   catalogue: Catalogue;
   roleStore: RoleStore<any>;
-  /** Denials and allowed decisions are written outside any transaction: `write(event)`. */
-  auditRecorder: { write(event: AuditEvent): unknown };
+  /** Denials (best effort) and allowed uses (`onFailure: "closed"`) are written outside any transaction. */
+  auditRecorder: AuditWriter<any>;
+  /** purposeRegister id for access control and security monitoring, e.g. "security-monitoring". Must be in the register. */
+  securityPurposeId: string;
   alertSink: AlertSink;
   clockSource: ClockSource;
   scopeResolver?: ScopeResolver;
@@ -151,19 +176,31 @@ export interface GuardDeps {
   auditAllowed?: "required" | "all";
 }
 
+export interface FindQuery<T> {
+  findOne(filter: Filter): Promise<T | null | undefined>;
+  exists(id: string | number): Promise<boolean>;
+  idField?: string;
+  /** The person the record belongs to: self and on-behalf are decided on it, and on-behalf reads are audited. */
+  subjectOf?: (record: T) => string;
+  /** The person, when `findOne` already filters on them. */
+  subjectId?: string;
+  requestId?: string;
+  sourceAddress?: string | null;
+  purposeId?: string;
+}
+
 export interface AuthorizationGuard {
   readonly catalogue: Catalogue;
+  readonly securityPurposeId: string;
   allows(actor: ActorRef, permission: string, subjectId?: string | null, ctx?: RequestContext): Promise<boolean>;
   /** Throws AccessError: 403 function-level, 404 object-level (another person's self-service record), 401 no actor. */
   require(actor: ActorRef, permission: string, subjectId?: string | null, ctx?: RequestContext): Promise<Decision>;
   isPublic(method: string, path: string): boolean;
-  findInScope<T>(
-    actor: ActorRef,
-    permission: string,
-    id: string | number,
-    query: { findOne(filter: Filter): Promise<T | null | undefined>; exists(id: string | number): Promise<boolean>; idField?: string; requestId?: string },
-  ): Promise<T>;
+  findInScope<T>(actor: ActorRef, permission: string, id: string | number, query: FindQuery<T>): Promise<T>;
+  /** The caller writes data.list / data.export after the query, with rowCount and subjectIds. */
   scopedFilter(actor: ActorRef, permission: string, filters: unknown, allowedFields: readonly string[], ctx?: RequestContext): Promise<Filter>;
+  /** Record an out-of-scope hit the app found itself, so it counts towards the R20 alert. */
+  recordDenial(actor: ActorRef, permission: string, category: string, ctx?: RequestContext & { subjectId?: string }): Promise<void>;
 }
 export declare function createAuthorizationGuard(deps: GuardDeps): AuthorizationGuard;
 
@@ -173,7 +210,9 @@ export interface RoleAdminDeps<Tx = unknown> {
   authorizationGuard: AuthorizationGuard;
   roleStore: RoleStore<Tx>;
   /** Written inside the role-change transaction: `write(tx, event)`. */
-  auditRecorder: { write(tx: Tx, event: AuditEvent): unknown };
+  auditRecorder: AuditWriter<Tx>;
+  /** purposeRegister id for access control; the purposeId of role events. */
+  securityPurposeId: string;
   alertSink: AlertSink;
   /** Ends every session of the person (D4). */
   sessionStore: { terminateAllFor(actorId: string): unknown };
@@ -181,11 +220,12 @@ export interface RoleAdminDeps<Tx = unknown> {
   /** D5. Default true: privileged roles need a second approver. */
   secondApprover?: boolean;
 }
+export type RoleContext = Pick<RequestContext, "requestId" | "sourceAddress">;
 export interface RoleAdmin {
-  assign(admin: ActorRef, targetId: string, roleId: string): Promise<{ status: "assigned" } | { status: "pending"; requestId: string }>;
-  approve(approver: ActorRef, requestId: string): Promise<{ status: "assigned" }>;
-  revoke(admin: ActorRef, targetId: string, roleId: string): Promise<{ revoked: boolean }>;
-  revokeAll(admin: ActorRef, targetId: string): Promise<{ revoked: string[] }>;
+  assign(admin: ActorRef, targetId: string, roleId: string, ctx?: RoleContext): Promise<{ status: "assigned" } | { status: "pending"; requestId: string }>;
+  approve(approver: ActorRef, requestId: string, ctx?: RoleContext): Promise<{ status: "assigned" }>;
+  revoke(admin: ActorRef, targetId: string, roleId: string, ctx?: RoleContext): Promise<{ revoked: boolean }>;
+  revokeAll(admin: ActorRef, targetId: string, ctx?: RoleContext): Promise<{ revoked: string[] }>;
 }
 export declare function createRoleAdmin<Tx = unknown>(deps: RoleAdminDeps<Tx>): RoleAdmin;
 

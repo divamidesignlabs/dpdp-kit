@@ -30,7 +30,7 @@ versions (R10) and separate values per environment (R12).
 | `useSecret` refetches once and retries when the use fails with an auth error | R17 | T19 |
 | `assertRequiredSecrets` throws one error naming every missing or invalid required secret and why | R15 | T16 |
 | `checkRotation` raises `secret-rotation-due` with names and owners for secrets past their period or with no record | R20 | T23 |
-| A bad inventory (no owner, purpose, kind, `minBytes` or `rotationDays`, or a duplicate name) stops start-up | R18 | T22 |
+| A bad inventory (no owner, purpose, kind, `minBytes` or `rotationDays`, `rotationDays: null` without `noRotationReason`, or a duplicate name) stops start-up | R18 | T22 |
 | The env provider refuses any environment but `development`, `local` and `test` unless D3 records the exception | R13 | T13 |
 | The file provider refuses a secret file that group or others can read beyond `maxMode` (default `0600`) | R13 | T13 |
 
@@ -81,7 +81,8 @@ export const secretInventory = [
   { name: "db-password", purpose: "app database", owner: "platform-lead", kind: "db-password",
     store: "aws-secrets-manager", consumers: ["api", "worker"], minBytes: 24, rotationDays: 90 },
   { name: "consent-ledger-hmac-key", purpose: "consent record chain (02)", owner: "security-lead", kind: "hmac-key",
-    store: "aws-secrets-manager", consumers: ["api"], minBytes: 32, encoding: "hex", rotationDays: 365 },
+    store: "aws-secrets-manager", consumers: ["api"], minBytes: 32, encoding: "hex", rotationDays: null,
+    noRotationReason: "consent rows carry no key id, so a new key breaks every existing row's check (02)" },
   { name: "mail-api-key", purpose: "transactional mail", owner: "platform-lead", kind: "api-key",
     store: "aws-secrets-manager", consumers: ["worker"], minBytes: 20, rotationDays: 90, required: false },
 ];
@@ -93,7 +94,8 @@ export const secretInventory = [
 | `purpose`, `owner`, `kind` | Yes | `owner` is a role. `kind`: `db-password`, `api-key`, `signing-key`, `encryption-key`, `hmac-key`, ... |
 | `minBytes` | Yes | Counted after decoding: 64 hex characters are 32 bytes; `é` is 2 bytes |
 | `encoding` | No | `utf8` (default), `hex` or `base64` (standard or URL-safe). A value that is not valid in it is refused |
-| `rotationDays` | Yes | D4 period |
+| `rotationDays` | Yes | D4 period in days. `null` only for a secret that cannot be rotated, with `noRotationReason` |
+| `noRotationReason` | When `rotationDays` is `null` | Why it cannot be rotated, and what replaces rotation. Refused on any other entry. Rotation checks skip the entry (control 26, D4) |
 | `consumers` | For `inventoryFor` | Services that may read it. An entry without `consumers` is readable by none |
 | `required` | No | Default `true`: `assertRequiredSecrets` refuses to start without it |
 | `store` | No | Where it lives (D2), for the register |
@@ -107,7 +109,7 @@ pass it to `checkRotation`.
 
 | Provider | Use for | Notes |
 |---|---|---|
-| `createMemoryProvider(values)` | Tests | `set` and `delete` simulate rotation |
+| `createMemoryProvider(values)` | Tests | `set` and `delete` simulate rotation. Typed for string values; pass `Uint8Array` seeds for bytes |
 | `createFileProvider({ dir, maxMode? })` | Kubernetes secret volumes, Docker secrets, Vault Agent or CSI driver files | One file per secret; one trailing newline removed; group or world access beyond `maxMode` refused |
 | `createEnvProvider({ env, environment })` | Local development only | Names map to `UPPER_SNAKE` (`db-password` to `DB_PASSWORD`). Refused unless `environment` is `development`, `local` or `test`, including when it is unset. Pass `allowInProduction: true` only when D3 records that the platform offers nothing else |
 
@@ -170,8 +172,12 @@ Schedule the rotation check daily. `lastRotated` comes from the secret manager's
 `DescribeSecret` `LastRotatedDate`, or the `updated_time` of the current Vault KV v2 version):
 
 ```js
-await secretStore.checkRotation({ "db-password": "2026-10-01T00:00:00Z", "consent-ledger-hmac-key": keyRotatedAt });
-// raises secret-rotation-due for anything past rotationDays, or with no date
+await secretStore.checkRotation({ "db-password": "2026-10-01T00:00:00Z", "mail-api-key": mailKeyRotatedAt });
+// raises secret-rotation-due for anything past rotationDays, or with no date; skips rotationDays: null
+
+**A secret that cannot be rotated.** The consent ledger key (02) signs a chain whose rows carry no key id, so a new
+key would break the check of every existing row. Its entry says `rotationDays: null` and `noRotationReason`, and it is
+rotated only after an exposure, together with a re-chain the team plans. Any other entry needs a period.
 ```
 
 ## Keep values out of logs (R14)

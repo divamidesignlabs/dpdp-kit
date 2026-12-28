@@ -59,7 +59,7 @@ and the date.
 | D1 | Static secret or identity? | Workload identity / short-lived dynamic credentials / stored secret | Workload identity (cloud IAM roles, Kubernetes service-account federation, CI OIDC to the cloud, IAM database auth) wherever the target supports it, because a secret that does not exist cannot leak; a stored secret only where it does not | Platform lead and security lead |
 | D2 | Which secret store? | Cloud native store / HashiCorp Vault / Kubernetes secrets | The cloud provider's native store (AWS Secrets Manager, Azure Key Vault, GCP Secret Manager) or HashiCorp Vault; Kubernetes secrets only with KMS envelope encryption | Platform lead |
 | D3 | How are secrets delivered to the app? | Mounted file / runtime fetch / environment variable | Runtime fetch or a mounted file; env vars only where the platform offers nothing else, because env vars leak into crash dumps, `/proc` and child processes | Platform lead |
-| D4 | How often are secrets rotated? | Per kind of secret | Static API keys and DB passwords every 90 days and on staff exit; encryption keys yearly with re-wrap; immediately after any exposure (policy) | Security lead |
+| D4 | How often are secrets rotated? | Per kind of secret | Static API keys and DB passwords every 90 days and on staff exit; encryption keys yearly with re-wrap; immediately after any exposure (policy). A key that cannot be rotated without breaking stored records (the consent ledger key, 02) is listed with `rotationDays: null` and a `noRotationReason`, and is replaced only after an exposure | Security lead |
 
 ## 5. Requirements
 
@@ -104,7 +104,7 @@ E examine, I interview (NIST SP 800-53A).
 |---|---|---|---|---|
 | R18 | `secretInventory` lists every secret: name, store, owner, consumer, purpose, kind, minimum bytes, rotation period, and last rotated (from the store's metadata) | MUST | S3 | T21, T22 |
 | R19 | Every secret is rotated within its D4 period, on staff exit, and immediately after any exposure | MUST | S3, P1 | T21 |
-| R20 | A secret past its D4 period, or with no rotation record, raises an alert through `alertSink` | SHOULD | P1 | T23 |
+| R20 | A secret past its D4 period, or with no rotation record, raises an alert through `alertSink` (an entry D4 records as not rotatable, `rotationDays: null`, is skipped) | SHOULD | P1 | T23 |
 
 ## 6. Configuration baseline
 
@@ -123,7 +123,8 @@ E examine, I interview (NIST SP 800-53A).
 
 `secretInventory` entry fields (machine-readable copy: `SecretInventoryEntry` in `../utilities/secrets/secrets.d.mts`):
 `name`, `store` (D2), `owner` (a role), `consumers` (services), `purpose`, `kind`, `minBytes`, `encoding`
-(`utf8`, `hex`, `base64`), `rotationDays` (D4), `required`. "Last rotated" comes from the store's metadata, not the file.
+(`utf8`, `hex`, `base64`), `rotationDays` (D4; `null` with `noRotationReason` for a key that cannot be rotated),
+`required`. "Last rotated" comes from the store's metadata, not the file.
 
 ## 7. Flow
 

@@ -14,15 +14,16 @@ import {
 const CATALOGUE = {
   version: "2026-12-01",
   permissions: {
-    "order:read": {}, "order:list": {}, "order:update": {}, "order:export": {},
-    "profile:read": { self: true }, "consent:write": { self: true, event: null },
-    "report:run": { event: "data.export" },
+    "order:read": {}, "order:list": {}, "order:update": {}, "order:export": {}, "order:delete": {},
+    "profile:read": { self: true, purposeId: "learner-support" }, "consent:write": { self: true, event: null },
+    "note:read": { self: true }, "report:run": { event: null },
     "role:assign": { event: null }, "role:approve": { event: null },
   },
   roles: {
-    "support-agent": { permissions: ["order:read", "order:list", "profile:read", "consent:write"] },
+    "support-agent": { permissions: ["order:read", "order:list", "profile:read", "consent:write", "note:read"] },
     "order-clerk": { permissions: ["order:read", "order:list", "order:update"] },
     analyst: { permissions: ["report:run", "order:export"], privileged: true },
+    "order-admin": { permissions: ["order:delete"], privileged: true },
     "role-admin": { permissions: ["role:assign"], privileged: true },
     "access-approver": { permissions: ["role:approve"], privileged: true },
   },
@@ -31,24 +32,52 @@ const ORDERS = [
   { id: "o1", tenantId: "t1", status: "open" }, { id: "o2", tenantId: "t2", status: "open" },
   { id: "o3", tenantId: "t1", status: "closed" }, { id: "o4", tenantId: "t2", status: "closed" },
 ];
-const TENANT = { s1: "t1", s2: "t1", svc: "t1", an1: "t1" };
+/** Records that belong to a person: a learner reads their own, staff read them inside their tenant. */
+const NOTES = [{ id: "n1", learnerId: "u1", tenantId: "t1" }, { id: "n2", learnerId: "u2", tenantId: "t1" }, { id: "n3", learnerId: "u3", tenantId: "t2" }];
+const TENANT = { s1: "t1", s2: "t1", svc: "t1", an1: "t1", oa1: "t1" };
+const SECURITY = "security-monitoring";
+
+/**
+ * Stand-in for the 13 recorder with its D2 default: when `down`, a data.read written without onFailure "closed" is
+ * buffered (no error), every other write throws `audit_unavailable`. `fail` throws a plain error (a non-kit recorder).
+ */
+function fakeRecorder(audit, writes) {
+  const r = {
+    fail: false, down: false,
+    async write(a, b, c) {
+      const inTx = b !== null && typeof b === "object" && "eventType" in b;
+      const [event, options] = inTx ? [b, c] : [a, b];
+      if (r.fail) throw new Error("audit down");
+      if (r.down) {
+        if (event.eventType === "data.read" && !inTx && options?.onFailure !== "closed") return { status: "buffered" };
+        throw Object.assign(new Error("audit store down"), { code: "audit_unavailable", status: 503 });
+      }
+      audit.push(event);
+      writes.push({ event, options, inTx });
+      return { status: "written" };
+    },
+  };
+  return r;
+}
 
 function setup({ denialAlert, auditAllowed, secondApprover } = {}) {
   const audit = [];
+  const writes = [];
   const alerts = [];
   const terminated = [];
   const errors = [];
   let now = Date.parse("2026-12-24T10:00:00.000Z");
   const roleStore = createMemoryRoleStore({
-    actors: { u1: "user", u2: "user", s1: "staff", s2: "staff", an1: "staff", a1: "staff", a2: "staff", ap1: "staff", job1: "service", svc: "service" },
-    assignments: [["s1", "support-agent"], ["s2", "order-clerk"], ["an1", "analyst"], ["a1", "role-admin"], ["a2", "role-admin"],
-      ["ap1", "access-approver"], ["svc", "order-clerk"]],
+    actors: { u1: "user", u2: "user", u3: "user", s1: "staff", s2: "staff", an1: "staff", oa1: "staff", a1: "staff", a2: "staff", ap1: "staff",
+      job1: "service", svc: "service" },
+    assignments: [["s1", "support-agent"], ["s2", "order-clerk"], ["an1", "analyst"], ["oa1", "order-admin"], ["a1", "role-admin"],
+      ["a2", "role-admin"], ["ap1", "access-approver"], ["svc", "order-clerk"]],
   });
   const d = {
-    audit, alerts, terminated, errors, roleStore,
+    audit, writes, alerts, terminated, errors, roleStore, securityPurposeId: SECURITY,
     tick: (ms) => { now += ms; },
     catalogue: loadCatalogue(CATALOGUE),
-    auditRecorder: { fail: false, write: async (a, b) => { if (d.auditRecorder.fail) throw new Error("audit down"); audit.push(b ?? a); } },
+    auditRecorder: fakeRecorder(audit, writes),
     alertSink: { raise: async (name, details) => { alerts.push({ name, ...details }); } },
     clockSource: { now: () => new Date(now) },
     eventLogger: { error: (message, fields) => { errors.push({ message, ...fields }); } },
@@ -56,6 +85,7 @@ function setup({ denialAlert, auditAllowed, secondApprover } = {}) {
     scopeResolver: createScopeResolver({
       order: async (actorId) => (TENANT[actorId] ? { tenantId: TENANT[actorId] } : null),
       report: async (actorId) => ({ tenantId: TENANT[actorId] }),
+      note: async (actorId) => (TENANT[actorId] ? { tenantId: TENANT[actorId] } : null),
     }),
     publicRoutes: loadPublicRoutes([{ method: "get", path: "/health", owner: "platform-lead", reason: "load balancer probe" }]),
     denialAlert, auditAllowed,
@@ -71,6 +101,11 @@ const orders = {
   exists: async (id) => ORDERS.some((o) => o.id === id),
   find: async (filter) => ORDERS.filter(match(filter)),
 };
+const notes = {
+  findOne: async (filter) => NOTES.find(match(filter)) ?? null,
+  exists: async (id) => NOTES.some((n) => n.id === id),
+  subjectOf: (note) => note.learnerId,
+};
 const rejectsWith = (p, status, code) => assert.rejects(p, (e) => e.status === status && (!code || e.code === code));
 const denied = (d) => d.audit.filter((e) => e.eventType === "authz.denied");
 
@@ -83,14 +118,25 @@ test("T01 the catalogue loads, is frozen, and refuses unknown permissions, bad i
   assert.throws(() => c.role("analyst").permissions.push("order:update"));
   const variants = [
     { ...CATALOGUE, version: undefined },
-    { ...CATALOGUE, roles: { x: { permissions: ["order:delete"] } } },
+    { ...CATALOGUE, roles: { x: { permissions: ["order:purge"] } } },
     { ...CATALOGUE, permissions: { ...CATALOGUE.permissions, "Order Read": {} } },
     { ...CATALOGUE, permissions: { ...CATALOGUE.permissions, "order:approve": {} } },            // no event derivable
     { ...CATALOGUE, permissions: { ...CATALOGUE.permissions, "order:purge": { event: "auth.signin" } } },
     { ...CATALOGUE, roles: { x: { permissions: [], superuser: true } } },
     { ...CATALOGUE, permissions: { ...CATALOGUE.permissions, "order:peek": { self: "yes", event: null } } },
+    { ...CATALOGUE, permissions: { ...CATALOGUE.permissions, "order:peek": { event: null, purposeId: "Learner support" } } },
   ];
   for (const v of variants) assert.throws(() => loadCatalogue(v), /permission catalogue/);
+  assert.equal(c.permission("profile:read").purposeId, "learner-support");
+  assert.equal(c.permission("order:read").purposeId, null);
+});
+
+test("T01 list, search and export permissions leave data.list / data.export to the caller; naming them is refused", () => {
+  const c = loadCatalogue({ ...CATALOGUE, permissions: { ...CATALOGUE.permissions, "order:search": {} } });
+  assert.deepEqual(["order:list", "order:search", "order:export"].map((p) => c.permission(p).event), [null, null, null]);
+  for (const event of ["data.list", "data.export"])
+    assert.throws(() => loadCatalogue({ ...CATALOGUE, permissions: { ...CATALOGUE.permissions, "report:run": { event } } }),
+      /rowCount and subjectIds only known after the query/);
 });
 
 test("T02 the route scan finds routes with no check outside the D3 list, and unknown permissions", () => {
@@ -123,9 +169,11 @@ test("T04 a permission not in the catalogue, or an error inside the check, is re
   assert.equal(denied(d).at(-1).failureCategory, "check_error");
   assert.ok(d.errors.length === 1 && !JSON.stringify(d.errors).includes("s2"));
 
-  d.auditRecorder.fail = true;                                    // an allowed on-behalf read that cannot be audited
-  assert.equal(await d.guard.allows("s1", "profile:read", "u1"), false);
-  d.auditRecorder.fail = false;
+  d.auditRecorder.down = true;                                    // an allowed on-behalf read that cannot be audited
+  assert.equal(await d.guard.allows("s1", "profile:read", "u1"), false);   // refused, not buffered (13 D2 vs 07 R04)
+  d.auditRecorder.down = false;
+  await d.guard.require("s1", "profile:read", "u1");
+  assert.deepEqual(d.writes.at(-1).options, { onFailure: "closed" });
   await rejectsWith(d.guard.require("nobody", "order:read"), 403);   // unknown actor
   await rejectsWith(d.guard.require(undefined, "order:read"), 401);
   await rejectsWith(d.guard.findInScope("job1", "order:read", "o1", orders), 403);
@@ -149,6 +197,18 @@ test("T05 roles, ids and tenant sent in the request do not change the decision",
   assert.deepEqual(filter, { status: "open", tenantId: "t1" });                    // scope wins, unknown fields dropped
   const deniedEvent = (await d.guard.allows(forgedActor, "order:read"), denied(d).at(-1));
   assert.equal(deniedEvent.actorType, "user");                                     // from the store, not the request
+});
+
+test("T05 a denial for an actor roleStore does not know uses the session's type, else system / unattributed", async () => {
+  const d = setup();
+  await rejectsWith(d.guard.require({ id: "ghost", type: "staff" }, "order:read"), 403);
+  assert.deepEqual([denied(d).at(-1).actorId, denied(d).at(-1).actorType, denied(d).at(-1).failureCategory], ["ghost", "staff", "unknown_actor"]);
+  await rejectsWith(d.guard.require({ id: "ghost2", type: "system" }, "order:read"), 403);   // system is never taken from a caller
+  await rejectsWith(d.guard.require("ghost3", "order:read"), 403);
+  for (const e of denied(d).slice(-2)) assert.deepEqual([e.actorId, e.actorType], ["unattributed", "system"]);
+  d.roleStore.failNext = true;                                                     // check error before the type is known
+  await d.guard.allows({ id: "s2", type: "staff" }, "order:read");
+  assert.deepEqual([denied(d).at(-1).actorId, denied(d).at(-1).actorType], ["s2", "staff"]);
 });
 
 test("T06 a job under its own identity is limited to its own permissions; a service acting for a user uses the user's", async () => {
@@ -184,6 +244,36 @@ test("T07 another person's self-service record returns 404, not 403", async () =
   assert.equal((await d.guard.require("u1", "consent:write", "u1")).self, true);
 });
 
+test("T07 a person's own record is self; another person's and a missing one give the same 404; staff reads are on behalf", async () => {
+  const d = setup();
+  assert.equal((await d.guard.findInScope("u1", "note:read", "n1", notes)).id, "n1");          // self, no role needed
+  assert.equal(d.audit.length, 0);                                                             // self: not an on-behalf use
+  const other = await d.guard.findInScope("u1", "note:read", "n2", notes).catch((e) => e);
+  const missing = await d.guard.findInScope("u1", "note:read", "n999", notes).catch((e) => e);
+  assert.deepEqual(toHttp(other), toHttp(missing));
+  assert.deepEqual(toHttp(other), { status: 404, body: { ...NOT_FOUND_BODY } });
+  assert.deepEqual(denied(d).map((e) => [e.actorId, e.failureCategory, e.subjectId]), [["u1", "out_of_scope", "u2"]]);   // n999 not logged
+  const read = await d.guard.findInScope("s1", "note:read", "n2", { ...notes, requestId: "req-9", sourceAddress: "203.0.113.9" });
+  assert.equal(read.id, "n2");
+  assert.deepEqual(d.audit.at(-1), { eventType: "data.read", outcome: "success", actorId: "s1", actorType: "staff", subjectId: "u2",
+    resourceType: "note", purposeId: SECURITY, resourceId: "n2", requestId: "req-9", sourceAddress: "203.0.113.9" });   // R08
+  await rejectsWith(d.guard.findInScope("s1", "note:read", "n3", notes), 404);               // another tenant's learner
+  assert.equal(denied(d).at(-1).failureCategory, "out_of_scope");
+  await rejectsWith(d.guard.findInScope("s2", "note:read", "n1", notes), 404);               // no role: only their own, so 404
+  await rejectsWith(d.guard.findInScope("u1", "order:read", "o1", { ...orders, subjectOf: () => "u1" }), 403);   // not a self permission
+  await d.guard.findInScope("s1", "note:read", "n1", { ...notes, subjectOf: undefined, subjectId: "u1" });   // subject known up front
+  assert.deepEqual([d.audit.at(-1).eventType, d.audit.at(-1).subjectId], ["data.read", "u1"]);
+});
+
+test("T07 a denial the app finds in its own query is recorded and counts towards the alert", async () => {
+  const d = setup({ denialAlert: { threshold: 2, windowMinutes: 10 } });
+  await d.guard.recordDenial({ id: "s2", type: "staff" }, "order:read", "out_of_scope", { resourceId: "o2", requestId: "r-1" });
+  assert.deepEqual(denied(d).at(-1), { eventType: "authz.denied", outcome: "denied", actorId: "s2", actorType: "staff", resourceType: "order",
+    purposeId: SECURITY, resourceId: "o2", requestId: "r-1", failureCategory: "out_of_scope" });
+  await d.guard.recordDenial("s2", "order:read", "out_of_scope");
+  assert.deepEqual(d.alerts.map((a) => [a.name, a.actorId]), [["authz-denied-threshold", "s2"]]);
+});
+
 test("T08 a caller without the action's permission gets 403 whatever record it names", async () => {
   const d = setup();
   for (const id of ["o1", "o2", "o999"]) {
@@ -197,10 +287,12 @@ test("T08 a caller without the action's permission gets 403 whatever record it n
 test("T09 staff on another person's record: refused without a role, audited with both ids with one; own record is self", async () => {
   const d = setup();
   await rejectsWith(d.guard.require("s2", "profile:read", "u1"), 404);              // clerk has no profile role
-  const decision = await d.guard.require("s1", "profile:read", "u1", { requestId: "req-1" });
+  const decision = await d.guard.require("s1", "profile:read", "u1", { requestId: "req-1", sourceAddress: "203.0.113.9" });
   assert.deepEqual([decision.onBehalf, decision.self], [true, false]);
   assert.deepEqual(d.audit.at(-1), { eventType: "data.read", outcome: "success", actorId: "s1", actorType: "staff",
-    subjectId: "u1", resourceType: "profile", requestId: "req-1" });
+    subjectId: "u1", resourceType: "profile", purposeId: "learner-support", requestId: "req-1", sourceAddress: "203.0.113.9" });
+  await d.guard.require("s1", "profile:read", "u1", { purposeId: "grievance-handling" });   // a per-call purpose wins
+  assert.equal(d.audit.at(-1).purposeId, "grievance-handling");
   const count = d.audit.length;
   const own = await d.guard.require("s2", "profile:read", "s2");                    // staff, but self
   assert.deepEqual([own.self, own.onBehalf, d.audit.length], [true, false, count]);
@@ -296,20 +388,22 @@ test("T15 if ending sessions fails, the role is already gone and the error reach
 
 test("T17 denials, role changes, privileged actions and D8 reads carry canonical fields and no personal data", async () => {
   const d = setup();
-  await d.guard.allows("s1", "order:update", undefined, { requestId: "r1", resourceId: "o1" });
-  await d.guard.require("an1", "report:run");                                           // privileged action
+  await d.guard.allows("s1", "order:update", undefined, { requestId: "r1", resourceId: "o1", sourceAddress: "203.0.113.9" });
+  await d.guard.require("oa1", "order:delete", undefined, { resourceId: "o3" });       // privileged action
   await d.guard.require("s1", "profile:read", "u1");                                    // D8 read of another person
-  await d.roles.assign("a1", "s1", "order-clerk");
+  await d.roles.assign("a1", "s1", "order-clerk", { requestId: "r2", sourceAddress: "203.0.113.9" });
   const [denial, privileged, read, role] = d.audit;
-  assert.deepEqual(denial, { eventType: "authz.denied", outcome: "denied", actorId: "s1", actorType: "staff",
-    resourceType: "order", resourceId: "o1", requestId: "r1", failureCategory: "no_permission" });
-  assert.deepEqual([privileged.eventType, privileged.actorId, privileged.resourceType], ["data.export", "an1", "report"]);
+  assert.deepEqual(denial, { eventType: "authz.denied", outcome: "denied", actorId: "s1", actorType: "staff", resourceType: "order",
+    purposeId: SECURITY, resourceId: "o1", requestId: "r1", sourceAddress: "203.0.113.9", failureCategory: "no_permission" });
+  assert.deepEqual([privileged.eventType, privileged.actorId, privileged.resourceType, privileged.purposeId], ["data.delete", "oa1", "order", SECURITY]);
   assert.deepEqual([read.eventType, read.actorId, read.subjectId], ["data.read", "s1", "u1"]);
   assert.deepEqual(role, { eventType: "role.assign", outcome: "success", actorId: "a1", actorType: "staff", subjectId: "s1",
-    resourceType: "role", resourceId: "order-clerk", oldRoles: ["support-agent"], newRoles: ["support-agent", "order-clerk"] });
-  const allowed = ["eventType", "outcome", "actorId", "actorType", "subjectId", "resourceType", "resourceId", "requestId",
-    "failureCategory", "oldRoles", "newRoles", "requestedBy"];
+    resourceType: "role", resourceId: "order-clerk", purposeId: SECURITY, requestId: "r2", sourceAddress: "203.0.113.9",
+    oldRoles: ["support-agent"], newRoles: ["support-agent", "order-clerk"] });
+  const allowed = ["eventType", "outcome", "actorId", "actorType", "subjectId", "resourceType", "resourceId", "purposeId", "requestId",
+    "sourceAddress", "failureCategory", "oldRoles", "newRoles", "requestedBy"];
   for (const e of d.audit) for (const k of Object.keys(e)) assert.ok(allowed.includes(k), `unexpected field ${k}`);
+  for (const e of d.audit) assert.ok(e.purposeId, `${e.eventType} has no purposeId`);   // the 13 recorder requires it (D6)
   await d.guard.require("s2", "order:read");                                            // ordinary own-scope use
   assert.equal(d.audit.length, 4);                                                      // D8 default: not logged
   const all = setup({ auditAllowed: "all" });
@@ -326,6 +420,36 @@ test("T17 an approved privileged role records who asked and who approved", async
   await d.roles.revoke("a1", "s2", "analyst");
   assert.deepEqual([d.audit.at(-1).eventType, d.audit.at(-1).oldRoles, d.audit.at(-1).newRoles],
     ["role.revoke", ["order-clerk", "analyst"], ["order-clerk"]]);
+});
+
+test("T17 the guard and roleAdmin need securityPurposeId, the purpose of denials and role events", () => {
+  const d = setup();
+  assert.throws(() => createAuthorizationGuard({ ...d, securityPurposeId: undefined }), /securityPurposeId/);
+  assert.throws(() => createAuthorizationGuard({ ...d, securityPurposeId: "security monitoring" }), /securityPurposeId/);
+  assert.throws(() => createRoleAdmin({ ...d, authorizationGuard: d.guard, securityPurposeId: undefined }), /securityPurposeId/);
+});
+
+test("T17 a denial that cannot be recorded is logged and alerted once, and still counts", async () => {
+  const d = setup({ denialAlert: { threshold: 2, windowMinutes: 10 } });
+  d.auditRecorder.down = true;                                    // the 13 recorder: it has raised audit-write-failed itself
+  await d.guard.allows("u1", "order:read");
+  assert.equal(d.errors.at(-1).message, "authz denial could not be recorded");
+  assert.deepEqual(d.alerts, []);                                 // no second audit-write-failed from the guard
+  d.auditRecorder.down = false;
+  d.auditRecorder.fail = true;                                    // a recorder that throws without alerting
+  await d.guard.allows("u1", "order:read");
+  assert.deepEqual(d.alerts.map((a) => a.name), ["audit-write-failed", "authz-denied-threshold"]);
+  assert.equal(d.errors.length, 2);
+});
+
+test("T17 old and new roles are read inside the change's transaction, so concurrent changes record the truth", async () => {
+  const d = setup();
+  await Promise.all([d.roles.assign("a1", "u1", "order-clerk"), d.roles.assign("a1", "u1", "support-agent")]);
+  const [first, second] = d.audit.filter((e) => e.eventType === "role.assign");
+  assert.deepEqual(first.newRoles, first.oldRoles.concat(first.resourceId));
+  assert.deepEqual(second.oldRoles, first.newRoles);                                   // not the stale empty list
+  assert.deepEqual([...second.newRoles].sort(), ["order-clerk", "support-agent"]);
+  assert.ok(d.writes.filter((w) => w.event.eventType === "role.assign").every((w) => w.inTx));
 });
 
 test("T18 denials for one actor at the threshold raise one alert per window", async () => {
