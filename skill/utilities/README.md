@@ -21,13 +21,14 @@ Do not edit a utility inside a host project's `dpdp-kit/` submodule. Fix it in t
 
 ## Rules for every utility
 
-1. **Three files per control**, in `utilities/<subject>/`:
+1. **Three files per control**, in `utilities/<subject>/`, plus its types:
    - `<subject>.mjs`: the code;
+   - `<subject>.d.mts`: TypeScript types, so TypeScript projects need no `allowJs`;
    - `<subject>.test.mjs`: the tests;
-   - `README.md`: how to wire it, which bindings it calls, and any SQL.
-   Add a file only when a reviewer cannot follow the code without it.
+   - `README.md`: how to wire it (import path, bindings, SQL, driver notes).
+   Add another file only when a reviewer cannot follow the code without it.
 2. **Plain JavaScript, no dependencies.** Node 18 or later and the standard library only. `.mjs` makes it an ES module
-   in any project. Types go in JSDoc.
+   in any project. Check the `.d.mts` with `tsc --strict` against a small sample before committing.
 3. **Bindings are passed in, never imported.** Each external helper is a parameter named exactly as in
    `reference/conventions.md` (`clockSource`, `secretStore`, `auditRecorder`, ...). No globals, no environment
    variables read inside the utility.

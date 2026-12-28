@@ -16,7 +16,7 @@
 | Owner (control) | DPO or the authorised privacy contact |
 | Owner (implementation) | Engineering lead of the product |
 | Bindings | `consentStore`, `noticeRegistry`, `purposeRegister`, `subjectProfile`, `authorizationGuard`, `contactSource`, `guardianVerifier`, `consentManagerGateway`, `auditRecorder`, `alertSink`, `secretStore`, `clockSource` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`) |
-| Reference utility | `../utilities/consent/` (`consent.mjs` and `consent.test.mjs`; tests named by T-ID) |
+| Reference utility | `../utilities/consent/` (`consent.mjs`, types in `consent.d.mts`, tests in `consent.test.mjs` named by T-ID) |
 | Related controls | 01 Privacy Notice, 03 Consent Withdrawal, 04 Purpose Restriction, 05 Remove Unnecessary Fields, 07 Role-Based Access, 13 CRUD Logs, 15 Log Retention, 20 DPO Details, 32 Children's Data |
 
 ## 1. Objective
@@ -165,8 +165,10 @@ Only `Granted` permits processing. Every arrow appends a record; none edits an e
 5. **Screens:** nothing pre-selected, equal Yes and No, D4 handling, labels naming each purpose, keyboard support.
 6. **Other channels:** guardian consent through `guardianVerifier` (see 32), proxy marking (D6), Consent Manager intake
    through `consentManagerGateway` (D7).
-7. **One check:** expose `consentStore.hasConsent(subjectId, purposeId, channel?)` for 03 and 04.
-8. **Tamper check:** schedule `consentStore.verifyChain()` and copy its head hash outside the database (D2).
+7. **One check:** expose `consentStore.hasConsent(subjectId, purposeId, channel?)` for 03 and 04. Omit `channel` only
+   for per-purpose items (channel `any`); a grant on one channel never allows another.
+8. **Tamper check:** schedule `consentStore.verifyChain({ anchoredHead })` with the head copied out last time, then
+   copy the new head outside the database (D2). The anchor is what catches deletion of the newest rows.
 9. **Tests:** turn each T-case in §9 into a test that keeps its T-ID. Report each R-ID as Met, Partly met or Not met,
    with proof.
 
@@ -229,9 +231,9 @@ Cases marked "unit" are implemented in `../utilities/consent/consent.test.mjs`.
 | T09 | R10 | Grant, then deny the same item | Two records; the first byte-for-byte unchanged; second links to the first | T, unit |
 | T10 | R11, R12 | Save with `subjectId`, `at`, `noticeVersion`, `proxy`, `source` in the body; read the record | Every §6 required field present; server values stored; body values ignored | T, unit |
 | T11 | R10 | Run UPDATE, DELETE and TRUNCATE as the application's database user, and UPDATE as the owner | All rejected | T, database |
-| T12 | R14 | Edit a record directly, recompute the chain **without** the key, run `verifyChain`; repeat with a wrong key | Detected; `consent-ledger-tampered` alert raised | T, unit |
+| T12 | R14 | Edit a record directly, recompute the chain **without** the key, run `verifyChain`; repeat with a wrong key; delete the newest row and check against the anchored head | Detected each time; `consent-ledger-tampered` alert raised | T, unit |
 | T13 | R13 | Save two items with one invalid; force a database failure on the second insert; force the audit write to fail | Nothing stored in each case; the screen shows an error | T unit, rendered UI |
-| T14 | R15 | `hasConsent` with no record, and after `denied`, `withdrawn`, `expired` | false each time | T, unit |
+| T14 | R15 | `hasConsent` with no record, and after `denied`, `withdrawn`, `expired`; and for another channel than the one granted | false each time | T, unit |
 | T15 | R16 | Request or change another person's records with your own session | 404 (see 07) | T, unit and end to end |
 | T16 | R17 | Compare the configured retention for consent records with D3 | Match | E |
 | T17 | R18 | Submit consent for a child before guardian verification, then with a verified guardian | Refused; then stored with all four guardian fields and `proxy: true` | T, unit |

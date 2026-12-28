@@ -6,6 +6,7 @@ Plain JavaScript, no dependencies, Node 18 or later.
 | File | What it is |
 |---|---|
 | `consent.mjs` | Record specification, keyed hash chain, `consentStore`, in-memory adapter, server-side `capture()` |
+| `consent.d.mts` | TypeScript types for `consent.mjs`: no `allowJs` and no hand-written types needed |
 | `consent.test.mjs` | One test per verification case a unit test can prove, named by T-ID |
 | `README.md` | This page |
 
@@ -13,8 +14,14 @@ Run the tests: `node --test skill/utilities/consent/consent.test.mjs`
 
 ## Wire it up
 
+**Import path:** relative from *your* file to `dpdp-kit/skill/utilities/consent/consent.mjs`. From a file in
+`server/src/dpdp/` that is `../../../dpdp-kit/skill/utilities/consent/consent.mjs`. Importing makes the running app
+depend on the `dpdp-kit` submodule being present wherever it is built and deployed. If the deploy does not check out
+submodules, copy the three code files into the project instead, and record that in `.dpdp-kit/project-bindings.md`.
+
 ```js
-import { createConsentStore, createConsentCapture, toHttp } from "../dpdp-kit/skill/utilities/consent/consent.mjs";
+// server/src/dpdp/consent.js (or .ts)
+import { createConsentStore, createConsentCapture, toHttp } from "../../../dpdp-kit/skill/utilities/consent/consent.mjs";
 // Bound helpers from .dpdp-kit/project-bindings.md:
 import { clockSource, secretStore, alertSink, auditRecorder, noticeRegistry, purposeRegister,
          authorizationGuard, subjectProfile } from "./dpdp/bindings.js";
@@ -38,7 +45,7 @@ app.post("/api/consents", async (req, res) => {
 
 | Binding | Called as |
 |---|---|
-| `secretStore` | `read("consent-ledger-hmac-key")`: at least 32 random bytes, never stored in the database |
+| `secretStore` | `read("consent-ledger-hmac-key")`: at least 32 random bytes (a Buffer, or 64 hex characters), never stored in the database |
 | `alertSink` | `raise("consent-ledger-tampered", details)` |
 | `clockSource` | `now()` returns a `Date` |
 | `noticeRegistry` | `current(language)` returns `{ version, hash, language }` (control 01) |
@@ -50,9 +57,30 @@ app.post("/api/consents", async (req, res) => {
 The session passed to `capture` holds `subjectId`, `actorId`, `actorType`, `language`, and the `shownNoticeVersion`
 and `shownNoticeHash` the server recorded when it showed the notice.
 
-Schedule `consentStore.verifyChain()` daily and after every restore. Copy the returned `head` to storage the
-application cannot overwrite (write-once bucket or external log): that is D2's external anchor, and it also catches
-deletion of the newest rows.
+Schedule the tamper check daily and after every restore (D2):
+
+```js
+const anchoredHead = await anchorStore.latest();                 // the head you copied out last time, if any
+const result = await consentStore.verifyChain({ anchoredHead });  // alerts on a changed row or a missing anchored row
+if (result.ok) await anchorStore.append(result.head);            // write-once bucket or external log
+```
+
+The links alone cannot show that the newest rows were deleted; comparing with `anchoredHead` does.
+
+`hasConsent(subjectId, purposeId)` without a channel reads only the per-purpose record (channel `"any"`, D1 per
+purpose, or a purpose with no channel such as partner sharing). Pass the channel for per-channel items: an email
+grant never allows an SMS.
+
+## TypeScript
+
+`consent.d.mts` gives full types; no `allowJs` is needed. The adapter is generic over your transaction type:
+
+```ts
+import { createConsentStore, type ConsentAdapter, type ConsentRow } from "../../../dpdp-kit/skill/utilities/consent/consent.mjs";
+const adapter: ConsentAdapter<MyTx> = { /* six methods, see below */ };
+```
+
+Requires `"moduleResolution": "node16"`, `"nodenext"` or `"bundler"`.
 
 ## Adapter
 
@@ -68,8 +96,25 @@ methods:
 | `history(subjectId)` | `... WHERE subject_id = $1 ORDER BY id` |
 | `allRows()` | `SELECT * FROM consent_records ORDER BY id` (page it for large tables) |
 
-In SQLite, `transaction` uses `BEGIN IMMEDIATE`, which takes the write lock. Store `at` exactly as given, as text:
-turning it into a database timestamp and back can change it and break the hash.
+**SQLite with better-sqlite3 or `node:sqlite`:** these drivers are synchronous, and `db.transaction()` cannot take an
+async function. Open the transaction yourself, and queue callers so two transactions never interleave on the one
+connection:
+
+```js
+let queue = Promise.resolve();
+transaction(work) {
+  const run = queue.then(async () => {
+    db.exec("BEGIN IMMEDIATE");                       // write lock: serialises chain writers
+    try { const out = await work(db); db.exec("COMMIT"); return out; }
+    catch (e) { db.exec("ROLLBACK"); throw e; }
+  });
+  queue = run.catch(() => {});
+  return run;
+},
+```
+
+Store `at` exactly as given, as text: turning it into a database timestamp and back can change it and break the
+hash.
 
 ## Table (PostgreSQL)
 
@@ -102,7 +147,8 @@ CREATE TRIGGER consent_records_no_truncate BEFORE TRUNCATE ON consent_records
 ```
 
 SQLite has no roles: use `BEFORE UPDATE` and `BEFORE DELETE` triggers that `RAISE(ABORT, ...)`, and re-create them
-on every start.
+on every start. The application's own connection can still drop a trigger; the keyed chain and the anchor are what
+detect that, so on SQLite T11 can only show the triggers refuse ordinary UPDATE and DELETE.
 
 ## Other stacks
 

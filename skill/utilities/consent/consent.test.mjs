@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  ConsentError, REQUIRED_FIELDS, createConsentCapture, createConsentStore, createMemoryAdapter, toHttp,
+  ConsentError, REQUIRED_FIELDS, computeRowHash, createConsentCapture, createConsentStore, createMemoryAdapter, keyBytes, toHttp,
 } from "./consent.mjs";
 
 const KEY = "test-only-key-0123456789abcdef0123456789abcdef";
@@ -22,7 +22,8 @@ function setup({ adapter = createMemoryAdapter(), profiles = {}, denyAuth = fals
     noticeRegistry: { current: async (language) => ({ ...NOTICE, language }) },
     purposeRegister: {
       list: async ({ ground }) => (ground === "consent"
-        ? [{ id: "course-offers", channels: ["email", "sms"] }, { id: "partner-offers", channels: ["email"] }] : []),
+        ? [{ id: "course-offers", channels: ["email", "sms"] }, { id: "partner-offers", channels: ["email"] }, { id: "partner-sharing" }]
+        : []),
     },
     authorizationGuard: {
       require: async () => { if (denyAuth) throw Object.assign(new Error("not found"), { status: 404, code: "not_found" }); },
@@ -112,6 +113,27 @@ test("T12 an edited record fails the keyed check and raises an alert; a wrong ke
   assert.equal((await wrongKey.verifyChain()).ok, false);
 });
 
+test("T12 deleting the newest rows passes the links but fails against the anchored head", async () => {
+  const adapter = createMemoryAdapter();
+  const d = setup({ adapter });
+  await d.capture(session(), { choices: [offers("denied")] });
+  await d.capture(session(), { choices: [offers("granted")] });
+  const { head } = await d.consentStore.verifyChain();
+  adapter._dropNewest(1);                                   // removes the "granted": every remaining link is valid
+  assert.equal((await d.consentStore.verifyChain()).ok, true);
+  const result = await d.consentStore.verifyChain({ anchoredHead: head });
+  assert.deepEqual([result.ok, result.reason], [false, "anchor_missing"]);
+  assert.equal(d.alerts.at(-1)?.name, "consent-ledger-tampered");
+});
+
+test("a key under 32 bytes is refused, counting hex strings as bytes", () => {
+  const rec = { subjectId: "s" };
+  assert.throws(() => computeRowHash("0123456789abcdef0123456789abcdef", "genesis", rec), /32 bytes/);   // 16 bytes
+  assert.doesNotThrow(() => computeRowHash("ab".repeat(32), "genesis", rec));                         // 32 bytes
+  assert.doesNotThrow(() => computeRowHash(Buffer.alloc(32, 7), "genesis", rec));
+  assert.deepEqual([keyBytes("ab".repeat(16)), keyBytes("x".repeat(40)), keyBytes(Buffer.alloc(32))], [16, 40, 32]);
+});
+
 test("T13 one invalid item among several: nothing stored", async () => {
   const d = setup();
   await rejectsWith(d.capture(session(), { choices: [offers(), { purposeId: "bogus", channel: "email", state: "granted" }] }), 400);
@@ -146,6 +168,16 @@ test("T14 hasConsent is false for no record, denied, withdrawn and expired", asy
   }
 });
 
+test("T14 hasConsent without a channel reads only the per-purpose record, never another channel's grant", async () => {
+  const d = setup();
+  await d.capture(session(), { choices: [offers("granted")] });                       // course-offers on email
+  assert.equal(await d.consentStore.hasConsent("subj-1", "course-offers", "email"), true);
+  assert.equal(await d.consentStore.hasConsent("subj-1", "course-offers", "sms"), false);
+  assert.equal(await d.consentStore.hasConsent("subj-1", "course-offers"), false);
+  await d.capture(session(), { choices: [{ purposeId: "partner-sharing", channel: "any", state: "granted" }] });
+  assert.equal(await d.consentStore.hasConsent("subj-1", "partner-sharing"), true);
+});
+
 test("T15 another person's records: the authorization guard's refusal is passed through", async () => {
   const d = setup({ denyAuth: true });
   await rejectsWith(d.capture(session(), { choices: [offers()] }), 404);
@@ -162,6 +194,18 @@ test("T17 consent for a child is refused until a verified guardian is supplied",
     [row.guardianSubjectId, row.verificationMethod, row.verificationRef, row.verifiedBy, row.proxy, row.actorId],
     ["g-9", "token", "v-77", "guardianVerifier", true, "g-9"],
   );
+});
+
+test("T17 a guardian result cannot overwrite server fields, and must belong to the person acting", async () => {
+  const d = setup({ profiles: { "subj-1": { isChild: true } } });
+  const verified = { guardianSubjectId: "g-9", verificationMethod: "token", verificationRef: "v-77", verifiedBy: "guardianVerifier" };
+  const extra = { ...verified, actorId: "someone", actorType: "service", proxy: false, subjectId: "other", at: "2020-01-01T00:00:00Z", state: "granted" };
+  await d.capture(session({ actorId: "g-9" }), { choices: [offers("denied")] }, { guardian: extra });
+  const [row] = await stored(d);
+  assert.deepEqual([row.actorId, row.actorType, row.proxy, row.subjectId, row.at, row.state],
+    ["g-9", "user", true, "subj-1", "2026-12-24T10:00:00.000Z", "denied"]);
+  await rejectsWith(d.capture(session({ actorId: "intruder" }), { choices: [offers()] }, { guardian: verified }), 403, "guardian_mismatch");
+  await rejectsWith(d.capture(session({ actorId: "g-9" }), { choices: [offers()] }, { guardian: { guardianSubjectId: "g-9" } }), 403, "guardian_unverified");
 });
 
 test("T18 staff capture stores actor, person and proxy marker; other proxies are refused", async () => {

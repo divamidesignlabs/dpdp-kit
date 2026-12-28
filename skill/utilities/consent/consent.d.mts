@@ -1,0 +1,164 @@
+// Types for consent.mjs, so TypeScript projects can import it without allowJs or hand-written types.
+// Keep in step with consent.mjs; consent.test.mjs does not check this file, the README's tsc command does.
+
+export type ConsentState = "granted" | "denied" | "withdrawn" | "expired";
+export type CaptureState = "granted" | "denied";
+export type ConsentSource = "direct" | "consentManager";
+export type ActorType = "user" | "staff" | "service";
+
+export declare const STATES: readonly ConsentState[];
+export declare const CAPTURE_STATES: readonly CaptureState[];
+export declare const SOURCES: readonly ConsentSource[];
+export declare const ANY_CHANNEL: "any";
+export declare const ACTOR_TYPES: readonly ActorType[];
+export declare const REQUIRED_FIELDS: readonly (keyof ConsentRecord)[];
+export declare const GUARDIAN_FIELDS: readonly (keyof GuardianVerification)[];
+export declare const HASHED_FIELDS: readonly (keyof ConsentRecord)[];
+export declare const CLIENT_FIELDS: readonly ("purposeId" | "channel" | "state")[];
+export declare const GENESIS: "genesis";
+
+export interface GuardianVerification {
+  guardianSubjectId: string;
+  verificationMethod: string;
+  verificationRef: string;
+  verifiedBy: string;
+}
+
+export interface ConsentRecord {
+  subjectId: string;
+  purposeId: string;
+  channel: string;
+  state: ConsentState;
+  noticeVersion: string;
+  noticeHash: string;
+  language: string;
+  source: ConsentSource;
+  consentManagerId?: string | null;
+  proxy: boolean;
+  actorId: string;
+  actorType: ActorType;
+  guardianSubjectId?: string | null;
+  verificationMethod?: string | null;
+  verificationRef?: string | null;
+  verifiedBy?: string | null;
+  /** ISO-8601 UTC from clockSource, stored exactly as hashed. */
+  at: string;
+}
+
+/** A row as the adapter stores it: the record with nulls for absent optional fields, plus id and chain hashes. */
+export interface StoredConsent extends ConsentRecord {
+  id: number | string;
+  prevHash: string;
+  rowHash: string;
+}
+
+/** The row consentStore hands to `insert`: every hashed field (null when absent) plus the chain hashes. */
+export type ConsentRow = Omit<StoredConsent, "id">;
+
+export interface ChainResult {
+  ok: boolean;
+  checked: number;
+  head?: string;
+  brokenAt?: number | string | null;
+  reason?: "link" | "hash" | "anchor_missing";
+}
+
+export declare class ConsentError extends Error {
+  constructor(status: number, code: string, message: string);
+  status: number;
+  code: string;
+}
+
+export declare function toHttp(error: unknown): { status: number; body: { error: string; message: string } };
+export declare function keyBytes(key: unknown): number;
+export declare function canonicalize(record: Partial<ConsentRecord>): string;
+export declare function computeRowHash(key: string | Uint8Array, prevHash: string, record: Partial<ConsentRecord>): string;
+export declare function verifyChain(
+  key: string | Uint8Array,
+  rows: readonly StoredConsent[],
+  options?: { anchoredHead?: string },
+): ChainResult;
+export declare function validateRecord(record: ConsentRecord): void;
+export declare function parseChoices(body: unknown): { purposeId: string; channel: string; state: CaptureState }[];
+export declare function pickGuardian(verified: unknown, actorId: string): GuardianVerification;
+
+/** Storage adapter. `Tx` is whatever your driver uses for a transaction (a client, a connection, or nothing). */
+export interface ConsentAdapter<Tx = unknown> {
+  transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T>;
+  lastRow(tx: Tx): Promise<StoredConsent | null>;
+  insert(tx: Tx, row: ConsentRow): Promise<StoredConsent>;
+  latest(subjectId: string, purposeId: string, channel?: string): Promise<StoredConsent | null>;
+  history(subjectId: string): Promise<StoredConsent[]>;
+  allRows(): Promise<StoredConsent[]>;
+}
+
+export interface SecretStore { read(name: string): string | Uint8Array | null | undefined | Promise<string | Uint8Array | null | undefined> }
+export interface AlertSink { raise(name: string, details?: Record<string, unknown>): unknown }
+export interface ClockSource { now(): Date }
+
+export interface ConsentStore<Tx = unknown> {
+  appendAll(
+    records: ConsentRecord[],
+    options?: { onAppended?: (tx: Tx, saved: StoredConsent[]) => unknown },
+  ): Promise<StoredConsent[]>;
+  append(record: ConsentRecord, options?: { onAppended?: (tx: Tx, saved: StoredConsent[]) => unknown }): Promise<StoredConsent>;
+  latest(subjectId: string, purposeId: string, channel?: string): Promise<StoredConsent | null>;
+  hasConsent(subjectId: string, purposeId: string, channel?: string): Promise<boolean>;
+  history(subjectId: string): Promise<StoredConsent[]>;
+  verifyChain(options?: { anchoredHead?: string }): Promise<ChainResult>;
+}
+
+export declare function createConsentStore<Tx = unknown>(deps: {
+  adapter: ConsentAdapter<Tx>;
+  secretStore: SecretStore;
+  alertSink: AlertSink;
+  clockSource: ClockSource;
+  keyName?: string;
+}): ConsentStore<Tx>;
+
+export interface MemoryAdapter extends ConsentAdapter<object> {
+  _tamper(id: number | string, changes: Partial<StoredConsent>): void;
+  _dropNewest(count?: number): void;
+}
+export declare function createMemoryAdapter(options?: { failInsertAt?: number }): MemoryAdapter;
+
+export interface ConsentAuditEvent {
+  eventType: "consent.grant" | "consent.deny";
+  outcome: "success";
+  actorId: string;
+  actorType: ActorType;
+  subjectId: string;
+  purposeId: string;
+  resourceType: "consent";
+  resourceId: string;
+}
+
+export interface CaptureSession {
+  subjectId: string;
+  actorId: string;
+  actorType: ActorType;
+  language: string;
+  shownNoticeVersion?: string;
+  shownNoticeHash?: string;
+}
+
+export interface CaptureDeps<Tx = unknown> {
+  consentStore: ConsentStore<Tx>;
+  noticeRegistry: { current(language: string): Promise<{ version: string; hash: string; language: string }> };
+  purposeRegister: { list(filter?: { ground?: string }): Promise<{ id: string; channels?: string[] }[]> };
+  authorizationGuard: { require(actorId: string, permission: string, subjectId: string): unknown };
+  auditRecorder: { write(tx: Tx, event: ConsentAuditEvent): unknown };
+  clockSource: ClockSource;
+  subjectProfile?: { get(subjectId: string): Promise<{ isChild?: boolean; guardedAdult?: boolean } | null> };
+}
+
+export declare function createConsentCapture<Tx = unknown>(
+  deps: CaptureDeps<Tx>,
+  options?: { allowAssisted?: boolean },
+): {
+  capture(
+    session: CaptureSession,
+    body: unknown,
+    ctx?: { guardian?: GuardianVerification },
+  ): Promise<{ status: 201; body: { saved: number } }>;
+};

@@ -10,6 +10,8 @@ export const STATES = Object.freeze(["granted", "denied", "withdrawn", "expired"
 /** What a person can choose on a capture screen. `withdrawn` belongs to control 03, `expired` to a job (D5). */
 export const CAPTURE_STATES = Object.freeze(["granted", "denied"]);
 export const SOURCES = Object.freeze(["direct", "consentManager"]);
+/** Channel value for a per-purpose item (D1 per purpose), and for purposes with no channel, such as sharing. */
+export const ANY_CHANNEL = "any";
 export const ACTOR_TYPES = Object.freeze(["user", "staff", "service"]);
 
 /** Fields every stored record must hold, non-null (R11). */
@@ -67,13 +69,26 @@ export function canonicalize(record) {
   return JSON.stringify(HASHED_FIELDS.map((f) => (record[f] === undefined ? null : record[f])));
 }
 
+/**
+ * Strength of a key in bytes: a Buffer's length, a hex string's decoded length, otherwise the UTF-8 length.
+ * A 32-character hex string is only 16 bytes, so it is refused.
+ */
+export function keyBytes(key) {
+  if (Buffer.isBuffer(key) || key instanceof Uint8Array) return key.length;
+  if (typeof key !== "string") return 0;
+  return /^(?:[0-9a-fA-F]{2})+$/.test(key) ? key.length / 2 : Buffer.byteLength(key, "utf8");
+}
+
 export function computeRowHash(key, prevHash, record) {
-  if (!key || key.length < 32) throw new Error("consent ledger key must be at least 32 bytes");
+  if (keyBytes(key) < 32) throw new Error("consent ledger key must be at least 32 bytes (64 hex characters)");
   return createHmac("sha256", key).update(prevHash).update("\n").update(canonicalize(record)).digest("hex");
 }
 
-/** Check every link, oldest row first. */
-export function verifyChain(key, rows) {
+/**
+ * Check every link, oldest row first. With `anchoredHead` (a head copied outside the database earlier, D2), also
+ * fail if that row is gone: that is how deleting the newest rows is caught, which the links alone cannot show.
+ */
+export function verifyChain(key, rows, { anchoredHead } = {}) {
   let prev = GENESIS;
   let checked = 0;
   for (const row of rows) {
@@ -85,6 +100,8 @@ export function verifyChain(key, rows) {
     prev = row.rowHash;
     checked += 1;
   }
+  if (anchoredHead && anchoredHead !== GENESIS && !rows.some((r) => r.rowHash === anchoredHead))
+    return { ok: false, checked, brokenAt: null, reason: "anchor_missing" };
   return { ok: true, checked, head: prev };
 }
 
@@ -151,13 +168,23 @@ export function createConsentStore({ adapter, secretStore, alertSink, clockSourc
   return {
     appendAll,
     append: async (record, opts) => (await appendAll([record], opts))[0],
+    /** Newest record for the item. Without `channel`, the newest on any channel: for display, never for a decision. */
     latest: (subjectId, purposeId, channel) => adapter.latest(subjectId, purposeId, channel),
-    /** The one check controls 03 and 04 call. No record, denied, withdrawn or expired: false (R15). */
-    hasConsent: async (subjectId, purposeId, channel) => (await adapter.latest(subjectId, purposeId, channel))?.state === "granted",
+    /**
+     * The one check controls 03 and 04 call. No record, denied, withdrawn or expired: false (R15).
+     * Without `channel` it reads the per-purpose record (channel "any", D1 per purpose), never another channel's:
+     * an email grant must not allow an SMS.
+     */
+    hasConsent: async (subjectId, purposeId, channel = ANY_CHANNEL) =>
+      (await adapter.latest(subjectId, purposeId, channel))?.state === "granted",
     history: (subjectId) => adapter.history(subjectId),
-    /** Run from a scheduled job; copy the returned `head` outside the database (D2). Alerts on a broken link. */
-    async verifyChain() {
-      const result = verifyChain(await key(), await adapter.allRows());
+    /**
+     * Run from a scheduled job (D2). Pass the head you anchored last time; copy the returned `head` outside the
+     * database for next time. Alerts on a broken link, a wrong key or a missing anchored row.
+     * @param {{ anchoredHead?: string }} [options]
+     */
+    async verifyChain(options = {}) {
+      const result = verifyChain(await key(), await adapter.allRows(), options);
       if (!result.ok) await alertSink.raise("consent-ledger-tampered", { rowId: result.brokenAt, reason: result.reason, at: clockSource.now().toISOString() });
       return result;
     },
@@ -195,12 +222,27 @@ export function createMemoryAdapter({ failInsertAt } = {}) {
     allRows: async () => rows.map(copy),
     /** Test-only: edit a row as an attacker with database access would. */
     _tamper(id, changes) { rows = rows.map((r) => (r.id === id ? Object.freeze({ ...r, ...changes }) : r)); },
+    /** Test-only: delete the newest rows, which leaves every remaining link valid. */
+    _dropNewest(count = 1) { rows = rows.slice(0, rows.length - count); },
   };
 }
 
 // ---- 5. Server-side capture (R01–R19) -------------------------------------------------------------------------
 
 const itemKey = (purposeId, channel) => `${purposeId}:${channel}`;
+
+/**
+ * Copy only the four guardian fields from a guardianVerifier result, so nothing else in it can replace a server-set
+ * field. The verified guardian must be the person acting in this session.
+ */
+export function pickGuardian(verified, actorId) {
+  const out = Object.fromEntries(GUARDIAN_FIELDS.map((f) => [f, verified?.[f]]));
+  if (GUARDIAN_FIELDS.some((f) => typeof out[f] !== "string" || out[f] === ""))
+    throw new ConsentError(403, "guardian_unverified", "guardian verification is incomplete");
+  if (out.guardianSubjectId !== actorId)
+    throw new ConsentError(403, "guardian_mismatch", "the verified guardian must be the person giving consent");
+  return out;
+}
 
 /** Read only what the person chooses; everything else in the body is ignored (R12). */
 export function parseChoices(body) {
@@ -241,11 +283,12 @@ export function createConsentCapture(deps, { allowAssisted = true } = {}) {
     if (!session?.subjectId || !session.actorId) throw new ConsentError(401, "unauthenticated", "sign in first");
     await authorizationGuard.require(session.actorId, "consent:write", session.subjectId);              // R16
 
+    const guardian = ctx.guardian ? pickGuardian(ctx.guardian, session.actorId) : null;                // R18
     const proxy = session.actorId !== session.subjectId;                                                // R19
-    if (proxy && !(allowAssisted && session.actorType === "staff") && !ctx.guardian)
+    if (proxy && !(allowAssisted && session.actorType === "staff") && !guardian)
       throw new ConsentError(403, "proxy_not_allowed", "only the person, recorded staff or a verified guardian may choose");
     const profile = subjectProfile ? await subjectProfile.get(session.subjectId) : null;
-    if ((profile?.isChild || profile?.guardedAdult) && !ctx.guardian)                                   // R18
+    if ((profile?.isChild || profile?.guardedAdult) && !guardian)                                       // R18
       throw new ConsentError(403, "guardian_unverified", "a verified parent or guardian must give this consent");
 
     const notice = await noticeRegistry.current(session.language);
@@ -255,7 +298,7 @@ export function createConsentCapture(deps, { allowAssisted = true } = {}) {
     const choices = parseChoices(body);
     const allowed = new Set();
     for (const p of await purposeRegister.list({ ground: "consent" }))
-      for (const ch of p.channels?.length ? p.channels : ["any"]) allowed.add(itemKey(p.id, ch));
+      for (const ch of p.channels?.length ? p.channels : [ANY_CHANNEL]) allowed.add(itemKey(p.id, ch));
     const unknown = choices.find((c) => !allowed.has(itemKey(c.purposeId, c.channel)));                 // R03, R09
     if (unknown) throw new ConsentError(400, "unknown_item", `unknown consent item ${unknown.purposeId}/${unknown.channel}`);
 
@@ -263,7 +306,7 @@ export function createConsentCapture(deps, { allowAssisted = true } = {}) {
     const rows = choices.map((c) => ({
       ...c, subjectId: session.subjectId, noticeVersion: notice.version, noticeHash: notice.hash, language: notice.language,
       source: "direct", consentManagerId: null, proxy, actorId: session.actorId, actorType: session.actorType,
-      ...(ctx.guardian ?? {}), at,
+      ...(guardian ?? {}), at,
     }));
 
     const saved = await consentStore.appendAll(rows, {                                                  // R10, R13
