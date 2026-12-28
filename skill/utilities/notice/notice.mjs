@@ -131,20 +131,24 @@ export function createMemoryAdapter() {
   let rows = [];
   let down = false;
   let queue = Promise.resolve();
+  let open = null;                                       // the transaction in progress, like one database connection
   const check = () => { if (down) throw new Error("simulated notice store failure"); };
+  // A single-connection adapter cannot read outside the open transaction: reading without it would wait forever.
+  const read = (tx) => { check(); if (open && tx !== open) throw new Error("read outside the open transaction: pass tx"); };
   return {
     transaction(work) {
       const run = queue.then(async () => {
         check();
         const snapshot = rows.slice();
-        try { return await work({}); } catch (e) { rows = snapshot; throw e; }
+        open = {};
+        try { return await work(open); } catch (e) { rows = snapshot; throw e; } finally { open = null; }
       });
       queue = run.catch(() => {});
       return run;
     },
-    latest: async () => { check(); return rows.at(-1) ?? null; },
+    latest: async (tx) => { read(tx); return rows.at(-1) ?? null; },
     get: async (version) => { check(); return rows.find((r) => r.version === version) ?? null; },
-    list: async () => { check(); return rows.slice(); },
+    list: async (tx) => { read(tx); return rows.slice(); },
     async insert(_tx, stored) {
       check();
       if (rows.some((r) => r.version === stored.version || r.seq === stored.seq)) throw new Error("version already exists");
@@ -411,7 +415,7 @@ export function createNoticeRegistry(deps, options) {
     if (!docs.length || docs.some(([l, d]) => !normaliseLanguage(l) || typeof d?.text !== "string" || !d.text.trim() || (d.hash !== undefined && typeof d.hash !== "string")))
       throw new NoticeError(400, "bad_content", "documents maps each language to { text, hash? }: the full text that was shown");
     return adapter.transaction(async (tx) => {
-      const all = await adapter.list();
+      const all = await adapter.list(tx);
       if (all.some((s) => !s.legacy)) throw new NoticeError(409, "kit_versions_exist", "import older notices before the first publish");
       if (all.some((s) => s.version === version)) throw new NoticeError(409, "version_exists", `version ${version} is already stored`);
       const prev = await adapter.latest(tx);

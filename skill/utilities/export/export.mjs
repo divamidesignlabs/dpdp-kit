@@ -100,11 +100,15 @@ export function exportableFields(fields, exclude = []) {
   return [...new Set(fields)].filter((f) => !isSecretField(f) && !exclude.includes(f));
 }
 
-/** A JSON value with every secret-named key removed, at any depth (R05: a blob column can hold a password hash). */
-function withoutSecrets(v) {
-  if (Array.isArray(v)) return v.map(withoutSecrets);
+/**
+ * A JSON value with every secret-named key removed (R05: a blob column can hold a password hash) and every
+ * sealed `v1:` value withheld (18 R11: 18 keeps sealed values inside JSON, e.g. a pending request's changes), at any depth.
+ */
+function withoutSecrets(v, onSealed = () => {}) {
+  if (isSealedValue(v)) { onSealed(); return WITHHELD; }
+  if (Array.isArray(v)) return v.map((x) => withoutSecrets(x, onSealed));
   if (v && typeof v === "object" && !(v instanceof Date) && !(v instanceof Uint8Array))
-    return Object.fromEntries(Object.entries(v).filter(([k]) => !isSecretField(k)).map(([k, x]) => [k, withoutSecrets(x)]));
+    return Object.fromEntries(Object.entries(v).filter(([k]) => !isSecretField(k)).map(([k, x]) => [k, withoutSecrets(x, onSealed)]));
   return v;
 }
 
@@ -121,11 +125,11 @@ function exportValue(value, { store, field, dateOnly, isCiphertext, withheld }) 
   if (typeof value === "string" && /^\s*[[{]/.test(value)) {                                           // JSON stored as text
     let parsed;
     try { parsed = JSON.parse(value); } catch { return value; }
-    const clean = JSON.stringify(withoutSecrets(parsed));
+    const clean = JSON.stringify(withoutSecrets(parsed, () => withheld.add(`${store}.${field}`)));
     return clean === JSON.stringify(parsed) ? value : clean;
   }
   if (["string", "number", "boolean"].includes(typeof value)) return value;
-  return JSON.stringify(withoutSecrets(value));
+  return JSON.stringify(withoutSecrets(value, () => withheld.add(`${store}.${field}`)));
 }
 
 // ---- 4. The access summary (s.11(1)) --------------------------------------------------------------------------

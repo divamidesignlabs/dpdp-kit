@@ -209,6 +209,7 @@ or delete (R18):
 |---|---|
 | `transaction(work)` | `BEGIN`; `SELECT pg_advisory_xact_lock(hashtext('notice_versions'))`; run `work`; `COMMIT`, or `ROLLBACK` if it throws |
 | `latest(tx?)` | `SELECT ... FROM notice_versions ORDER BY seq DESC LIMIT 1`, with its variants |
+| `list(tx?)` | All versions oldest first. `importVersion` calls it inside `transaction` with the transaction: read through it (a single-connection queue adapter that ignores it waits forever) |
 | `get(version)` | `... WHERE version = $1`, with its variants |
 | `list()` | `... ORDER BY seq`, with variants |
 | `insert(tx, stored)` | One `notice_versions` row and one `notice_variants` row per language, in `tx` |

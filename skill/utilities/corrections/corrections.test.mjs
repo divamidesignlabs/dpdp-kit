@@ -252,7 +252,7 @@ test("T03 approving a field held at its source records the decision and writes n
   await a.submit(self(), change("grade", "A"));
   await a.review(reviewer("r1"), "rr-1", { decision: "approve" });
   const out = await a.review(reviewer("r2"), "rr-1", { decision: "approve" });
-  assert.deepEqual([out.body.outcome, out.body.applied, out.body.atSource], ["fulfilled", ["grade"], ["grade"]]);
+  assert.deepEqual([out.body.outcome, out.body.applied, out.body.atSource], ["fulfilled", [], ["grade"]]);   // never listed as applied
   assert.equal(a.correctionStore.value("main", "u1", "grade"), "B");           // the exams team corrects it at the source
   const [entry] = await historyOf(a);
   assert.deepEqual([entry.field, entry.oldValue, entry.newValue, entry.reviewerIds], ["grade", "B", "A", ["r1", "r2"]]);

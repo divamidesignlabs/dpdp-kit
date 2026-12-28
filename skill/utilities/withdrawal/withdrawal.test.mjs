@@ -460,6 +460,9 @@ test("T21 a rightsRequestId must be an open withdrawal row of this person; anyth
       (e) => e.status === 409 && e.code === "bad_rights_request");
   assert.equal(await t.consentStore.hasConsent("u1", "course-offers", "email"), true);               // nothing withdrawn
   assert.equal(t.audit("consent.withdraw", "consent").length, 0);
+  // A bad reference is reported as such even when there is nothing to withdraw (or for withdraw-all).
+  await assert.rejects(t.w.withdraw(me(), { purposeId: "partner-sharing" }, { rightsRequestId: other }), (e) => e.code === "bad_rights_request");
+  await assert.rejects(t.w.withdrawAll(me(), { rightsRequestId: other }), (e) => e.code === "bad_rights_request");
 });
 
 test("T05 the link key is used as the bytes keyBytes counted: a hex secret is decoded, as 26 stores it", async () => {

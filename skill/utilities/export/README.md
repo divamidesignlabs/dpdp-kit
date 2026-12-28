@@ -96,7 +96,8 @@ register, and it is the `purposeId` of every `data.export` event. Each `data.exp
   JSON stored as text) are removed too. Only the allowed keys are copied out of what the reader returns; anything else
   in the row is dropped. A store with no reader refuses the file.
 - **Sealed values** in the kit's own format (`v1:<base64url>`, 18's correction history and pending values) are
-  withheld: the file shows `{ "withheld": "reviewer-only" }` and `manifest.withheld` names each `store.field`. 18 R11
+  withheld, also when they sit inside a JSON column (18's pending `changes`): the file shows `{ "withheld": "reviewer-only" }`
+  in their place and `manifest.withheld` names each `store.field`. 18 R11
   keeps that history for reviewers, so 19 neither decrypts nor exports it. To leave those columns out entirely, list
   them in `excludeFields`.
 - **Part 2** (`processing`): one row per data class and purpose, with purpose text, ground, kind, operations and the

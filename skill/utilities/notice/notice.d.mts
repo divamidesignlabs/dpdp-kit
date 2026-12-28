@@ -153,8 +153,8 @@ export interface NoticeAdapter<Tx = unknown> {
   transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T>;
   latest(tx?: Tx): Promise<StoredNotice | null>;
   get(version: string): Promise<StoredNotice | null>;
-  /** Oldest first. */
-  list(): Promise<readonly StoredNotice[]>;
+  /** Oldest first. Inside `transaction` (importVersion) it is given the transaction: a single-connection adapter must read through it. */
+  list(tx?: Tx): Promise<readonly StoredNotice[]>;
   insert(tx: Tx, stored: StoredNotice): Promise<unknown>;
 }
 export interface MemoryAdapter extends NoticeAdapter<object> {

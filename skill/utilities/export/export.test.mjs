@@ -432,6 +432,17 @@ test("T06 a value in the kit's sealed v1: format (18's history) is withheld and 
   assert.ok(!JSON.stringify(doc).includes(sealed));
 });
 
+test("T06 sealed values inside a JSON column (18's pending changes) are withheld too", async () => {
+  const sealed = "v1:Q0lQSEVSVEVYVF9GUk9NXzE4X3NlYWxfZnVuY3Rpb24";
+  const changes = JSON.stringify([{ field: "email", value: sealed, keyId: "k1" }]);
+  const s = setup({ readers: { "notes-db": async () => [{ data: { noteText: changes } }] } });
+  const doc = json(await s.exporter.exportMine(me()));
+  assert.ok(!JSON.stringify(doc).includes(sealed));
+  assert.deepEqual(JSON.parse(doc.personalData.find((p) => p.store === "notes-db").records[0].values.noteText),
+    [{ field: "email", value: { ...WITHHELD }, keyId: "k1" }]);
+  assert.deepEqual(doc.manifest.withheld, ["notes-db.noteText"]);
+});
+
 test("T06 secret names are matched on whole words of the column, also inside JSON values; ordinary fields pass", async () => {
   assert.deepEqual(exportableFields(["sessions.created_at", "sessions.language", "passport_number", "hashtag", "sessions.token", "session_id",
     "users.password_hash", "apiKey", "refreshToken", "otp_code", "users.mfa_secret", "authCookie"]),

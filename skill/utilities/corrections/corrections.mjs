@@ -457,7 +457,7 @@ export function createCorrections(deps, options = {}) {
       const status = !toApply.length ? "declined" : toApply.length < fields.length ? "partly_applied" : "applied";
       await store.updatePending(tx, requestId, { reviews, status, decidedAt: now() });
       const notes = reviews.map((r) => r.note).filter(Boolean);
-      return { waiting: false, p, status, applied: toApply.map((c) => c.field), atSource,
+      return { waiting: false, p, status, applied: toApply.map((c) => c.field).filter((f) => !atSource.includes(f)), atSource,
         declined: Object.entries(declined).map(([field, reasonCode]) => ({ field, reasonCode, note: notes.at(-1) ?? null })) };
     });
 

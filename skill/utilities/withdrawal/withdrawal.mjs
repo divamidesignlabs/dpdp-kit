@@ -403,6 +403,7 @@ export function createWithdrawal(deps, options) {
     async withdraw(session, body, ctx = {}) {
       const trace = await begin(session, WITHDRAW_PERMISSION);
       const { purposeId, channel } = parseRequest(body);
+      await checkRightsRequest(session, ctx);                                                          // a bad reference is reported as such first
       const grants = await grantedFor(session.subjectId, purposeId, channel);
       if (!grants.length) throw new WithdrawalError(409, "nothing_to_withdraw", "This consent is not currently given, so there is nothing to withdraw.");   // R10
       return commit(session, trace, grants, ctx);
@@ -411,6 +412,7 @@ export function createWithdrawal(deps, options) {
     /** Withdraw every consent the person has currently given (D3 "withdraw all"). */
     async withdrawAll(session, ctx = {}) {
       const trace = await begin(session, WITHDRAW_PERMISSION);
+      await checkRightsRequest(session, ctx);
       const newest = new Map();
       for (const r of await consentStore.history(session.subjectId)) newest.set(`${r.purposeId}\n${r.channel}`, r);   // oldest first
       const grants = [...newest.values()].filter((r) => r.state === "granted");
