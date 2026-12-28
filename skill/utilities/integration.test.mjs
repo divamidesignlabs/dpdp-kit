@@ -108,9 +108,9 @@ test("a staff on-behalf read is allowed and audited with a purposeId; a denial i
   assert.deepEqual([read.actorId, read.subjectId, read.purposeId, read.requestId], ["s1", "u2", "learner-support", "req-s1"]);
   await assert.rejects(a.authorizationGuard.require("u1", "note:list"), (e) => e.status === 403);
   const [denial] = a.records("authz.denied");
-  assert.deepEqual([denial.actorId, denial.actorType, denial.purposeId, denial.failureCategory], ["u1", "user", "learner-support", "no_permission"]);
+  assert.deepEqual([denial.actorId, denial.actorType, denial.purposeId, denial.failureCategory], ["u1", "user", SECURITY, "no_permission"]);   // denials: security purpose
   await assert.rejects(a.authorizationGuard.require("u1", "order:refund"), (e) => e.status === 403);
-  assert.equal(a.records("authz.denied").at(-1).purposeId, SECURITY);       // no catalogue purpose: securityPurposeId
+  assert.equal(a.records("authz.denied").at(-1).purposeId, SECURITY);       // denials always use securityPurposeId
   await a.authorizationGuard.allows("u1", "__proto__");                     // a malformed permission is still recorded
   assert.deepEqual([a.records("authz.denied").at(-1).resourceType, a.records("authz.denied").at(-1).failureCategory], ["unknown", "unknown_permission"]);
   assert.deepEqual(a.alerts, []);

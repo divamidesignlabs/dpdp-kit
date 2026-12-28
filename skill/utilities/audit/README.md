@@ -30,8 +30,9 @@ Each line is enforced in `audit.mjs` and proved by the test named in brackets.
 - `actorType: "system"` is accepted only with `actorId: "unattributed"`, and every such write raises
   `audit-unattributed-write` (T12).
 - `actorId: "anonymous"` (`ANONYMOUS`) is accepted only with `actorType: "user"`, an outcome of `failure` or `denied`,
-  and `auth.signin`, `auth.recovery` or `data.create` (sign-up): a request with no session on a public route (07's D3
-  list). It is not alerted and may carry `identifierHash` (T12). See "Public routes".
+  and `auth.signin`, `auth.recovery` or `data.create` with `resourceType: "account"` (a refused sign-up): a request
+  with no session on a public route (07's D3 list). Any other failure with no actor is `system` / `unattributed` and
+  alerts. It is not alerted and may carry `identifierHash` (T12). See "Public routes".
 - `oldRoles` and `newRoles` (lists of at most `LIMITS.roles` role ids) and `requestedBy` (an opaque ID) are accepted on
   `role.assign` and `role.revoke` only (07). `oldValue`, `newEmail` and other value-like keys are still refused (T07).
 - A `config.change` with `resourceType: "audit-config"` raises `audit-config-changed` (T06).
@@ -258,6 +259,10 @@ CREATE TABLE audit_records (
   CHECK (actor_id <> 'anonymous' OR actor_type = 'user')
 );
 CREATE INDEX audit_by_subject ON audit_records (subject_id, at);
+-- Existing table: ALTER TABLE audit_records ADD COLUMN old_roles JSONB, ADD COLUMN new_roles JSONB,
+--   ADD COLUMN requested_by TEXT, ADD CONSTRAINT audit_anonymous_user CHECK (actor_id <> 'anonymous' OR actor_type = 'user');
+-- SQLite cannot add a CHECK to an existing table: rebuild it (CREATE new, INSERT ... SELECT, rename) in one
+-- transaction, or rely on the recorder's own check until the next schema rebuild.
 CREATE INDEX audit_by_request ON audit_records (request_id);
 CREATE TABLE audit_export_manifests (
   export_manifest_id TEXT PRIMARY KEY, subject_ids JSONB NOT NULL, at TIMESTAMPTZ(3) NOT NULL

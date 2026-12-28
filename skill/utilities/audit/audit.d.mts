@@ -28,6 +28,8 @@ export declare const UNATTRIBUTED: "unattributed";
 /** actorId for a failed sign-in, recovery or sign-up with no session on a public route; actorType "user"; not alerted. */
 export declare const ANONYMOUS: "anonymous";
 export declare const ANONYMOUS_EVENT_TYPES: readonly ("auth.signin" | "auth.recovery" | "data.create")[];
+/** The only resourceType an anonymous data.create may carry: a refused sign-up. */
+export declare const ANONYMOUS_SIGNUP_RESOURCE: "account";
 export declare const ROLE_EVENT_TYPES: readonly ("role.assign" | "role.revoke")[];
 export declare const CANONICAL_FIELDS: readonly (keyof AuditRecord)[];
 export declare const SERVER_FIELDS: readonly ("eventId" | "at")[];

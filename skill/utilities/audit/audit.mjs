@@ -36,6 +36,8 @@ export const UNATTRIBUTED = "unattributed";
 export const ANONYMOUS = "anonymous";
 /** The only events an anonymous actor may have, and only with outcome failure or denied. */
 export const ANONYMOUS_EVENT_TYPES = Object.freeze(["auth.signin", "auth.recovery", "data.create"]);
+/** The only resourceType an anonymous data.create may carry: a refused sign-up. */
+export const ANONYMOUS_SIGNUP_RESOURCE = "account";
 
 /** Every stored record has all twelve keys (R07). `eventId` and `at` are set by the recorder, never by the caller. */
 export const CANONICAL_FIELDS = Object.freeze([
@@ -153,8 +155,9 @@ export function buildRecord(event, { requirePurposeId = true, redact = (s) => s,
   if (!isId(event.actorId)) throw invalid("actorId must be an opaque ID from the server session or service credential");
   if ((event.actorType === "system") !== (event.actorId === UNATTRIBUTED))
     throw invalid(`actorType system is only for actorId "${UNATTRIBUTED}", and "${UNATTRIBUTED}" only for system`);
-  if (event.actorId === ANONYMOUS && (event.actorType !== "user" || event.outcome === "success" || !ANONYMOUS_EVENT_TYPES.includes(event.eventType)))
-    throw invalid(`actorId "${ANONYMOUS}" is only for a failed or denied ${ANONYMOUS_EVENT_TYPES.join(", ")} by actorType user on a public route`);
+  if (event.actorId === ANONYMOUS && (event.actorType !== "user" || event.outcome === "success" || !ANONYMOUS_EVENT_TYPES.includes(event.eventType)
+      || (event.eventType === "data.create" && event.resourceType !== ANONYMOUS_SIGNUP_RESOURCE)))
+    throw invalid(`actorId "${ANONYMOUS}" is only for a failed or denied auth.signin, auth.recovery, or data.create of resourceType "${ANONYMOUS_SIGNUP_RESOURCE}" (sign-up), by actorType user on a public route`);
   r.actorId = event.actorId;
   r.actorType = event.actorType;
   r.subjectId = nullableId(event, "subjectId");

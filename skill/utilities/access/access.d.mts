@@ -57,6 +57,8 @@ export interface Catalogue {
   role(id: string): Role | null;
   permissionIds(): string[];
   roleIds(): string[];
+  /** Every purposeId a permission names. */
+  purposeIds(): string[];
 }
 export declare function loadCatalogue(def: CatalogueDefinition): Catalogue;
 
@@ -165,6 +167,8 @@ export interface GuardDeps {
   auditRecorder: AuditWriter<any>;
   /** purposeRegister id for access control and security monitoring, e.g. "security-monitoring". Must be in the register. */
   securityPurposeId: string;
+  /** Optional: `loadRegisters(...).purposeRegister`; the guard refuses to start if a purpose it writes under is missing. */
+  purposeRegister?: { get(purposeId: string): unknown };
   alertSink: AlertSink;
   clockSource: ClockSource;
   scopeResolver?: ScopeResolver;

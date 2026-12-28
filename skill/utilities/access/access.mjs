@@ -98,6 +98,8 @@ export function loadCatalogue(def) {
     role: (id) => roles.get(id) ?? null,
     permissionIds: () => [...permissions.keys()],
     roleIds: () => [...roles.keys()],
+    /** Every purposeId a permission names (for the start-up register check). */
+    purposeIds: () => [...new Set([...permissions.values()].map((p) => p.purposeId).filter(Boolean))],
   });
 }
 
@@ -207,13 +209,24 @@ const fromCtx = (ctx = {}) => ({ resourceId: ctx.resourceId, requestId: ctx.requ
  * @param {"required"|"all"} [deps.auditAllowed]  D8. "required" (default): privileged actions and every on-behalf use,
  *        which R08 always needs. "all": every allowed decision
  */
+/** Start-up check: every purpose the guard writes under exists in the purpose register (07 §6, 27). */
+function checkPurposesExist(purposeRegister, ids) {
+  const missing = [...new Set(ids)].filter((id) => {
+    const found = purposeRegister.get(id);
+    if (found && typeof found.then === "function") throw new Error("purposeRegister.get must be synchronous here: pass loadRegisters(...).purposeRegister");
+    return !found;
+  });
+  if (missing.length) throw new Error(`authorizationGuard: purposes not in purposeRegister: ${missing.join(", ")}`);
+}
+
 export function createAuthorizationGuard(deps) {
   const { catalogue, roleStore, auditRecorder, securityPurposeId, alertSink, clockSource, scopeResolver, eventLogger,
-    publicRoutes = loadPublicRoutes([]), denialAlert = DEFAULT_DENIAL_ALERT, auditAllowed = "required" } = deps;
+    purposeRegister, publicRoutes = loadPublicRoutes([]), denialAlert = DEFAULT_DENIAL_ALERT, auditAllowed = "required" } = deps;
   if (!catalogue || !roleStore || !auditRecorder || !alertSink || !clockSource)
     throw new Error("authorizationGuard needs catalogue, roleStore, auditRecorder, alertSink and clockSource");
   if (!isPurposeId(securityPurposeId))
     throw new Error("authorizationGuard needs securityPurposeId: the purposeRegister id for access control and security monitoring");
+  if (purposeRegister) checkPurposesExist(purposeRegister, [securityPurposeId, ...catalogue.purposeIds()]);
   if (!["required", "all"].includes(auditAllowed)) throw new Error("auditAllowed must be required or all");
   const denials = new Map();   // actorId -> timestamps (ms) inside the window; per process, the SIEM rule is 16's
 
@@ -243,7 +256,8 @@ export function createAuthorizationGuard(deps) {
       eventType: "authz.denied", outcome: "denied", ...actorFields(actor, knownType),
       subjectId: subjectGiven(subjectId) ? subjectId : undefined,
       resourceType: PERMISSION_PATTERN.test(String(permissionId)) ? permissionId.split(":")[0] : "unknown",
-      purposeId: ctx.purposeId ?? perm?.purposeId ?? securityPurposeId, ...fromCtx(ctx), failureCategory: category,
+      purposeId: securityPurposeId, ...fromCtx(ctx), failureCategory: category,          // denials: security purpose
+
     });
     try {
       await auditRecorder.write(event);

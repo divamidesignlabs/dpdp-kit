@@ -429,6 +429,20 @@ test("T17 the guard and roleAdmin need securityPurposeId, the purpose of denials
   assert.throws(() => createRoleAdmin({ ...d, authorizationGuard: d.guard, securityPurposeId: undefined }), /securityPurposeId/);
 });
 
+test("T17 every purpose the guard writes under must exist in the purpose register, when one is passed", () => {
+  const d = setup();
+  const known = (ids) => ({ get: (id) => (ids.includes(id) ? { id } : undefined) });
+  assert.doesNotThrow(() => createAuthorizationGuard({ ...d, purposeRegister: known([SECURITY, "learner-support"]) }));
+  assert.throws(() => createAuthorizationGuard({ ...d, purposeRegister: known(["learner-support"]) }), new RegExp(SECURITY));
+  assert.throws(() => createAuthorizationGuard({ ...d, purposeRegister: known([SECURITY]) }), /learner-support/);
+});
+
+test("T17 a denial is recorded under the security purpose, whatever purpose the permission or call names", async () => {
+  const d = setup();
+  await d.guard.allows("u2", "profile:read", "u1", { purposeId: "grievance-handling" });   // permission purpose learner-support
+  assert.deepEqual([d.audit.at(-1).eventType, d.audit.at(-1).purposeId], ["authz.denied", SECURITY]);
+});
+
 test("T17 a denial that cannot be recorded is logged and alerted once, and still counts", async () => {
   const d = setup({ denialAlert: { threshold: 2, windowMinutes: 10 } });
   d.auditRecorder.down = true;                                    // the 13 recorder: it has raised audit-write-failed itself

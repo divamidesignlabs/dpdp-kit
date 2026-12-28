@@ -241,6 +241,7 @@ test("T12 a failed sign-in with no session on a public route is user / anonymous
   await rejectsInvalid(d.audit.write({ ...signin, outcome: "success", failureCategory: undefined }), /anonymous/);
   await rejectsInvalid(d.audit.write({ ...signin, actorType: "staff" }), /anonymous/);
   await rejectsInvalid(d.audit.write({ ...signin, eventType: "data.update", changedFields: ["status"] }), /anonymous/);
+  await rejectsInvalid(d.audit.write({ ...signin, eventType: "data.create", resourceType: "consent-manager-message" }), /anonymous/);
   const signedIn = d.context.fromRequest(req(), { publicRoute: true });           // a session always wins
   assert.deepEqual([signedIn.actorId, signedIn.actorType], ["u-17", "user"]);
   const forged = d.context.fromRequest(req({ session: { actorId: ANONYMOUS, actorType: "user" } }));

@@ -47,10 +47,11 @@ refused, the denial still counts for R20, `eventLogger.error` is called, and `al
 unless the 13 recorder already raised it (its errors carry `code` `audit_unavailable` or `invalid_audit_event`).
 
 **Every record has a `purposeId`** (13 D6, required by the 13 recorder's default): the call's `ctx.purposeId`, else the
-permission's catalogue `purposeId`, else the guard's `securityPurposeId`. Denials and role events use the same rule
-(role events: `securityPurposeId`). `securityPurposeId` is the purposeRegister id for access control and security
-monitoring, for example `security-monitoring`: add it to `purposeRegister` (27), or the trail names a purpose you never
-registered.
+permission's catalogue `purposeId`, else the guard's `securityPurposeId`. Denials and role events always use
+`securityPurposeId` (conventions.md): a refusal is security monitoring, not the purpose the caller tried to use.
+`securityPurposeId` is the purposeRegister id for access control and security monitoring, for example
+`security-monitoring`. Pass `purposeRegister` (from `loadRegisters`, 27) to the guard and it refuses to start when
+`securityPurposeId` or any catalogue `purposeId` is not registered.
 
 **Request context.** Every call takes `ctx` (`require`, `allows`, `scopedFilter`) or the same fields in its query
 object (`findInScope`): `{ requestId, sourceAddress, resourceId?, purposeId? }`. Pass the `auditContext.fromRequest(req)`
@@ -121,6 +122,7 @@ export const scopeResolver = createScopeResolver({
 export const authorizationGuard = createAuthorizationGuard({
   catalogue: permissionCatalogue, roleStore, auditRecorder, alertSink, clockSource, scopeResolver, eventLogger, publicRoutes,
   securityPurposeId: "security-monitoring",                         // must be in purposeRegister
+  purposeRegister,                                                  // optional: checks the purposes exist at start-up
   denialAlert: { threshold: 20, windowMinutes: 10 },              // the team's value from 16
 });
 export const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, sessionStore, clockSource,
@@ -161,6 +163,10 @@ const note = await authorizationGuard.findInScope(req.session.actorId, "note:rea
   subjectOf: (note) => note.learnerId, requestId, sourceAddress,
 });
 ```
+
+For a caller with only a `self: true` permission and no role, `findOne` runs by id without a scope filter and the
+owner check refuses afterwards: the answer is the right 404 and a logged denial, but the record has been read. Keep
+`findOne` free of side effects (no read counters or "last viewed" updates); record those after `findInScope` returns.
 
 `subjectId` instead of `subjectOf` is for a query that already filters on the person (`findOne` adds
 `learnerId: subjectId` itself); never pass a subject taken from the URL to a query that does not.
