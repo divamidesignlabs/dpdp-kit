@@ -384,6 +384,9 @@ test("T13 a dry run reaches test accounts only, and the last dry run must be wit
   assert.equal((await a.breach.get(id)).affectedQuery.droppedNonTest, 2);
   await a.breach.send(a.ctx("im1"), id);
   assert.deepEqual([...new Set(a.sent.map((s) => s.to))].sort(), ["c1", "g1"]);
+  const g = setup({ profiles: { c1: { isChild: true, guardianSubjectId: "g2", registeredChannels: [] } } });   // g2 is not a test account
+  assert.equal((await g.breach.send(g.ctx("im1"), await g.ready({ input: { dryRun: true } }))).skipped, 1);
+  assert.ok(!g.sent.some((s) => s.to === "g2"), "a dry run never reaches a real account");
   assert.deepEqual(await a.breach.checkReadiness(), { ok: true, problems: [], lastDryRun: T0.toISOString(), provisional: [] });
   a.tick(366 * 24 * HOUR);
   assert.ok((await a.breach.checkReadiness()).problems.includes("dry-run-overdue"));
