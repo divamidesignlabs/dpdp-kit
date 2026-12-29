@@ -28,7 +28,7 @@ Run the tests: `node --test skill/utilities/ratelimit/ratelimit.test.mjs`
 | `createAuthThrottle(...).signin(req, input, verify, ctx)` | Address refusal (429) → lock → CAPTCHA at 3 failures or on a stuffing address → your `verify()`, **on every attempt that got this far, the locked and CAPTCHA-refused ones too** (its result is then ignored) → reset on success, or count the failure, lock at 10, tell the owner, write `auth.lock` | R02, R08–R12, R15, R17, R19, R27 |
 | `.unlock(actor, identifier, accountId, ctx)` | Staff unlock with `account:unlock`; tells the owner; writes `auth.unlock` | R19, R27 |
 | `.gate(req, policyName, { captchaToken, failureStatus })` | CAPTCHA on every try, then the limit, for `signup`, `password-reset`, `public-form`. A reset never touches sign-in counters | R08, R16, R18 |
-| `.otpSend`, `.otpVerify` | 3 sends per identifier and the per-address limit after CAPTCHA; a code void after 5 minutes or 5 checks per identifier, counted across codes, and per code (`codeRef`); no CAPTCHA on checks. `otpVerify` without `check` counts only, for 31, where `identityVerifier` checks the code (`requests/README.md`, "Identity checks") | R13 |
+| `.otpSend`, `.otpVerify` | 3 sends per identifier and the per-address limit after CAPTCHA; a code void after 5 minutes or 5 checks per identifier, counted across codes, and per code (`codeRef`); no CAPTCHA on checks. `otpVerify` without `check` counts only, for 31, where `identityVerifier` checks the code (`requests/README.md`, "Identity checks"). A password step-up on the same route has no typed identifier: count it with `rateLimiter.consume("otp-verify", "request:" + requestId)` | R13 |
 | `inspectGraphql(documents, { guardedFields, maxDepth, maxFields })` | Counts each batched operation and alias of a guarded field as one attempt; refuses over the depth or field cap (400) | R07 |
 | `clampPageSize(requested, max)`, `tooManyRequests(seconds, now)`, `toHttp(error, now?)` | Page cap; the 429 reply with `Retry-After`, `Cache-Control: no-store` and `retryAt`; errors to `{ status, headers, body }`. A thrown 429 (any utility's, with `retryAfterSeconds`) becomes the same reply, with `retryAt` when you pass `clockSource.now()` | R17, R21 |
 
@@ -120,6 +120,9 @@ app.post("/api/login", async (req, res) => {
 // Signup, reset and public forms: the endpoint's own failure status for "CAPTCHA required" (R16).
 const g = await authThrottle.gate(req, "password-reset", { captchaToken: req.body.captchaToken, failureStatus: 400 });
 if (!g.allowed) return res.status(g.status).set(g.headers).json(g.body);
+// Sign-up: `gate` takes no identifier, so hash the typed email yourself BEFORE the session transaction opens (the
+// hasher reads secretStore: another binding, never inside a transaction), then pass it to 14's success record.
+const identifierHash = await identifierHasher.hash(req.body.email);
 // Staff unlock: the actor from the server session, never the body.
 await authThrottle.unlock({ id: req.session.actorId, type: req.session.actorType }, account.email, account.id, auditContext.fromRequest(req));
 ```

@@ -389,7 +389,8 @@ export function createSessions(deps, options = {}) {
 
     /**
      * End one session by its `sessionRef` (R16). `ctx` is the caller from auditContext. The owner may always; anyone
-     * else needs `session:terminate` from authorizationGuard (which audits on-behalf use); unknown and refused are 404.
+     * else needs `session:terminate` from authorizationGuard (which audits on-behalf use). An unknown or ended ref is
+     * 404; a caller without the permission gets the guard's 403 (refs are opaque, so this reveals nothing usable).
      */
     async endSession(ctx, sessionRef) {
       if (!isId(ctx?.actorId)) throw new SessionError(401, "no_session", "sign in to continue");
