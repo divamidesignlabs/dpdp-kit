@@ -1,0 +1,189 @@
+// Types for masking.mjs, so TypeScript projects can import it without allowJs or hand-written types.
+// Keep in step with masking.mjs. masking.test.mjs does not check this file: run the commands in README.md,
+// section "TypeScript", after changing either file.
+
+export type MaskRule = "keep" | "name" | "email" | "phone" | "birthDate" | "pincode" | "token" | "null" | "text" | "file";
+export type ScanKind = "email" | "mobile" | "aadhaar" | "pan";
+/** As 07 types it: `system` only for an unattributed write (13). */
+export type ActorType = "user" | "staff" | "service" | "system";
+
+export declare const MASK_RULES: readonly MaskRule[];
+export declare const SCAN_KINDS: readonly ScanKind[];
+export declare const PRODUCTION: "production";
+export declare const RECORD_PERMISSION: "nonprod-refresh:record";
+export declare const APPROVE_PERMISSION: "nonprod-refresh:approve";
+export declare const DEFAULT_SYNTHETIC: Readonly<{
+  emailDomain: string;
+  allowedEmailDomains: readonly string[];
+  reservedTlds: readonly string[];
+  phonePrefix: string;
+  textPlaceholder: string;
+  filePlaceholder: string;
+}>;
+
+export declare class MaskingError extends Error {
+  constructor(status: number, code: string, message: string, problems?: string[]);
+  status: number;
+  code: string;
+  /** Names and paths only, never values. */
+  problems: string[];
+}
+export declare function toHttp(error: unknown): { status: number; body: { error: string; message: string; problems?: string[] } };
+
+// ---- Masking plan and masker -----------------------------------------------------------------------------------
+
+/** `{ version, stores: { <store name>: { <field as written in dataInventory>: <rule> } } }`. */
+export interface MaskingPlan {
+  version: string;
+  stores: Readonly<Record<string, Readonly<Record<string, MaskRule>>>>;
+}
+/** The fields read from dataInventory. `loadRegisters(...).dataInventory` (27) fits as it is. */
+export interface InventorySource {
+  list(): readonly { readonly class: string; readonly store: { readonly name: string }; readonly fields: readonly string[] }[];
+}
+export declare function checkMaskingPlan(plan: MaskingPlan, dataInventory: InventorySource): { ok: boolean; problems: string[] };
+
+export interface MaskerOptions {
+  plan: MaskingPlan;
+  /** D5. Default "example.test". */
+  emailDomain?: string;
+  /** D5. 1-6 digits starting 6-9. Default "99999". */
+  phonePrefix?: string;
+  textPlaceholder?: string;
+  filePlaceholder?: string;
+}
+export type Row = Readonly<Record<string, unknown>>;
+export interface Masker {
+  readonly version: string;
+  /** Throws MaskingError 422 `unplanned_column` / `unplanned_store`, 500 `masker_closed`. */
+  maskRow(storeName: string, row: Row, options?: { table?: string }): Record<string, unknown>;
+  counts(): Record<string, number>;
+  /** Zero and drop the per-run key. */
+  close(): void;
+  readonly closed: boolean;
+}
+export declare function createMasker(deps: { dataInventory: InventorySource }, options: MaskerOptions): Masker;
+
+// ---- Scanner -------------------------------------------------------------------------------------------------------
+
+export interface ScanOptions {
+  allowedEmailDomains?: readonly string[];
+  reservedTlds?: readonly string[];
+  phonePrefix?: string;
+}
+export interface TextHit { kind: ScanKind; line: number; column: number }
+export interface RowHit { kind: ScanKind; row: number; column: string }
+export declare function verhoeffValid(digits: string): boolean;
+export declare function scanText(text: string, options?: ScanOptions): TextHit[];
+export declare function scanRows(rows: readonly Row[], options?: ScanOptions): RowHit[];
+export declare function sampleRows<T>(rows: readonly T[], size?: number): T[];
+
+// ---- Start-up guard ------------------------------------------------------------------------------------------------
+
+export interface AlertSink { raise(name: string, details?: Record<string, unknown>): unknown }
+export interface ClockSource { now(): Date }
+
+/** D3: an environment allowed to hold real data, treated as production until `endsOn`. */
+export interface RealDataException { environment: string; owner: string; endsOn: string; reason: string }
+export interface NonProdGuardOptions {
+  /** Hostnames, database, bucket and account names of production, matched as whole tokens; ".x" matches subdomains. */
+  productionMarkers: readonly string[];
+  productionKeyIds?: readonly string[];
+  exceptions?: readonly RealDataException[];
+  /** Default domains: DEFAULT_SYNTHETIC.allowedEmailDomains. */
+  allowedRecipients?: { addresses?: readonly string[]; domains?: readonly string[] };
+}
+export interface RuntimeSettings {
+  environment: string;
+  /** Connection strings and base URLs by setting name. Values are never echoed. */
+  endpoints?: Readonly<Record<string, string>>;
+  keyIds?: Readonly<Record<string, string>>;
+  outbound?: "sink" | "allowList" | "live";
+}
+export interface GuardResult { environment: string; treatAsProduction: boolean; exception: RealDataException | null }
+export interface NonProdGuard {
+  /** Throws MaskingError 500 `nonprod_unsafe` with the setting names. */
+  check(runtime: RuntimeSettings): Promise<GuardResult>;
+  allowsRecipient(address: string): boolean;
+}
+export declare function createNonProdGuard(deps: { clockSource: ClockSource; alertSink: AlertSink }, options: NonProdGuardOptions): NonProdGuard;
+
+// ---- Refresh record ------------------------------------------------------------------------------------------------
+
+export interface TableCheck { rows: number; sampled: number; sampleHits: number }
+export interface RefreshEntry {
+  environment: string;
+  sourceSnapshot: string;
+  maskingVersion: string;
+  /** The data owner (D2): holds APPROVE_PERMISSION and is not the actor. */
+  approverId: string;
+  /** ISO-8601 UTC. */
+  maskedAt: string;
+  unmaskedDeletedAt: string;
+  tables: Readonly<Record<string, TableCheck>>;
+  scan: { at: string; hits: number; tickets?: readonly string[] };
+}
+export interface RefreshRecord {
+  readonly id: string;
+  readonly environment: string;
+  readonly sourceSnapshot: string;
+  readonly maskingVersion: string;
+  readonly approverId: string;
+  readonly maskedAt: string;
+  readonly unmaskedDeletedAt: string;
+  readonly tables: Readonly<Record<string, TableCheck>>;
+  readonly scan: { readonly at: string; readonly hits: number; readonly tickets: readonly string[] };
+  readonly doneBy: string;
+  readonly at: string;
+}
+export interface RefreshAdapter<Tx = unknown> {
+  transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T>;
+  insert(tx: Tx, row: RefreshRecord): Promise<void>;
+  list(since: string | null): Promise<RefreshRecord[]>;
+}
+export interface MemoryRefreshAdapter extends RefreshAdapter<object> {
+  _setDown(value: boolean): void;
+}
+export declare function createMemoryAdapter(): MemoryRefreshAdapter;
+
+/** The data.create event this utility writes. Every field is one auditRecorder (13) accepts. */
+export interface RefreshAuditEvent {
+  eventType: "data.create";
+  outcome: "success";
+  actorId: string;
+  actorType: ActorType;
+  resourceType: "nonprod-refresh";
+  resourceId: string;
+  purposeId: string;
+  requestId?: string;
+  sourceAddress?: string;
+}
+/** The `auditRecorder` binding, as `createAuditRecorder` (13) returns it. */
+export interface AuditWriter<Tx = unknown, E = RefreshAuditEvent> {
+  write(event: E, options?: { onFailure?: "closed" }): Promise<unknown>;
+  write(tx: Tx, event: E, options?: { onFailure?: "closed" }): Promise<unknown>;
+}
+export type ActorRef = string | { id: string; type?: ActorType };
+export interface RequestContext { requestId?: string; sourceAddress?: string | null }
+/** The two guard calls used. `createAuthorizationGuard(...)` (07) fits as it is. */
+export interface RefreshGuard {
+  require(actor: ActorRef, permission: string, subjectId?: string | null, ctx?: RequestContext): Promise<{ actorId: string; actorType: ActorType }>;
+  allows(actor: ActorRef, permission: string): Promise<boolean>;
+}
+export interface RefreshLogDeps<Tx = unknown> {
+  adapter: RefreshAdapter<Tx>;
+  auditRecorder: AuditWriter<Tx>;
+  authorizationGuard: RefreshGuard;
+  alertSink: AlertSink;
+  clockSource: ClockSource;
+}
+export interface RefreshLog {
+  readonly sampleSize: number;
+  /** Throws 403 (guard), 400 `refresh_record_incomplete`, 503 `audit_unavailable`. */
+  record(actor: ActorRef, entry: RefreshEntry, ctx?: RequestContext): Promise<RefreshRecord>;
+  list(since?: string): Promise<RefreshRecord[]>;
+}
+export declare function createRefreshLog<Tx = unknown>(
+  deps: RefreshLogDeps<Tx>,
+  options: { purposeId: string; sampleSize?: number },
+): RefreshLog;
