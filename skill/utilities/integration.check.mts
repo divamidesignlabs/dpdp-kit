@@ -1,4 +1,4 @@
-// Type check for the kit-level wiring: the eleven utilities with their default options, bound to each other with no
+// Type check for the kit-level wiring: the fifteen utilities with their default options, bound to each other with no
 // adapter, wrapper or cast. Not run; only compiled. See README.md, "Use the utilities together".
 // tsc --strict --noEmit --target es2022 --module nodenext --moduleResolution nodenext skill/utilities/integration.check.mts
 
@@ -15,7 +15,11 @@ import {
 import { createMemoryAdapter as withdrawalMemory, createWithdrawal } from "./withdrawal/withdrawal.mjs";
 import { createCorrections, createMemoryCorrectionStore, loadFieldRules } from "./corrections/corrections.mjs";
 import { createAccessExport } from "./export/export.mjs";
-import type { DisclosureLog, ProcessorNotifier } from "./shared-bindings.mjs";
+import { createMemoryAdapter as sessionMemory, createSessions } from "./session/session.mjs";
+import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter } from "./ratelimit/ratelimit.mjs";
+import { createAttemptRecorder, createIdentifierHasher } from "./attempts/attempts.mjs";
+import { createCsrfGuard, createSecurityHeaders } from "./webguard/webguard.mjs";
+import type { DisclosureLog, ProcessorNotifier, RateLimiter } from "./shared-bindings.mjs";
 
 declare const registerFiles: { dataInventory: unknown; purposeRegister: unknown; recipientRegister: unknown };
 declare const permissionsJson: Parameters<typeof loadCatalogue>[0];
@@ -43,10 +47,14 @@ const authorizationGuard = createAuthorizationGuard({
   catalogue: loadCatalogue(permissionsJson), roleStore, auditRecorder, alertSink, clockSource,
   securityPurposeId: "security-monitoring", scopeResolver: createScopeResolver({}),
 });
+// 09's real sessionStore (batch 3), and a host store that still takes only (actorId).
+const { sessionStore, sessionGuard } = createSessions({ adapter: sessionMemory(), clockSource, alertSink, auditRecorder, authorizationGuard,
+  securityPurposeId: "security-monitoring" });
 const roleAdmin = createRoleAdmin({
-  authorizationGuard, roleStore, auditRecorder, alertSink, clockSource, securityPurposeId: "security-monitoring",
-  sessionStore: { terminateAllFor: async (_actorId: string) => {} },
+  authorizationGuard, roleStore, auditRecorder, alertSink, clockSource, securityPurposeId: "security-monitoring", sessionStore,
 });
+void createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, clockSource, securityPurposeId: "s",
+  sessionStore: { terminateAllFor: async (_actorId: string) => {} } });
 
 const consentStore = createConsentStore({ adapter: consentMemory(), secretStore, alertSink, clockSource });
 const consent = createConsentCapture({
@@ -74,7 +82,11 @@ const identityVerifier = {
   verify: async (input: { subjectId: string | null; strength: string; proof?: unknown; session?: unknown }) =>
     ({ verified: input.proof === "ok", subjectId: input.subjectId ?? undefined, method: input.strength, ref: "v-1" }),
 };
-const rateLimiter = { consume: async (_policy: string, _key: string) => ({ allowed: true, retryAfterSeconds: 0 }) };
+// 12's real rateLimiter (batch 3): one object for 12's flows and for 18, 19 and 31, typed once in shared-bindings.
+const clientAddressResolver = createClientAddressResolver({ trustedProxies: ["10.0.0.0/8"] });
+const rateLimiter: RateLimiter = createRateLimiter({ store: createMemoryStore(), clockSource, alertSink, authorizationGuard, auditRecorder });
+// A host's own { consume } still fits 18 and 19 (they take Pick<RateLimiter, "consume">).
+const ownLimiter = { consume: async (_policy: string, _key: string) => ({ allowed: true, retryAfterSeconds: 0 }) };
 // One object of the shared type (28): 03, 17 and 18 each take it as it is.
 const processorNotifier: ProcessorNotifier = {
   stop: async (_r, _n) => ({ confirmed: true }),
@@ -151,6 +163,32 @@ void requestRegister.verify("RQ-1", "id-checked", { actorId: "s1", actorType: "s
 void requestRegister.open({ type: "erasure", subjectId: "u1", channel: "in-app" }, { actorId: "u1", actorType: "user" }, { onVerified: async () => {} });
 void requestRegister.close("RQ-1", "refused", { reasonCode: "ground_not_covered", basis: "s.11(1)" }, ctx);
 
+void createAccessExport({ identityVerifier, authorizationGuard, rateLimiter: ownLimiter, requestRegister, auditRecorder, clockSource, alertSink,
+  dataInventory: registers.dataInventory, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
+  disclosureLog, contactSource, storeReaders: {} }, { purposeId: "privacy-duties" });
+
+// ---- Batch 3: 09, 10, 12 and 14 with their default options --------------------------------------------------------
+
+const auditContext3 = createAuditContext({ clientAddressResolver });           // 12's resolver fits 13's context
+const identifierHasher = createIdentifierHasher({ secretStore });           // one hasher for 12 and 14
+const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher,
+  captchaVerifier: { verify: async (_t: string, _a: string, _ip?: string) => true }, notifier, auditRecorder, alertSink, clockSource,
+  authorizationGuard }, { securityPurposeId: "security-monitoring" });
+const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink }, { purposeId: "security-monitoring" });
+declare const httpReq: { method: string; path: string; headers: Record<string, string>; socket: { remoteAddress: string }; body: { identifier: string } };
+const publicCtx = auditContext3.fromRequest(httpReq, { publicRoute: true });
+void authThrottle.signin(httpReq, { identifier: httpReq.body.identifier }, async () => ({ ok: false, accountId: null }), publicCtx)
+  .then((out) => attempts.record(publicCtx, out.status === 200
+    ? { flow: "signin", channel: "web", identifier: httpReq.body.identifier, outcome: "success", accountId: out.accountId, priorFailures: out.priorFailures }
+    : { flow: "signin", channel: "web", identifier: httpReq.body.identifier, outcome: "failure", category: out.failureCategory, accountId: out.accountId }));
+void attempts.recordRefusal(publicCtx, { eventType: "request.open", resourceType: "request", category: "rate_limited" });
+void sessionStore.terminateAllFor("u1", { ctx: auditContext3.fromRequest(httpReq) });
+void sessionGuard.check("sid", { userInitiated: true }, publicCtx);
+const csrfGuard = createCsrfGuard({ auditRecorder, eventLogger: { warn: async () => {}, error: async () => {} } },
+  { allowedOrigins: ["https://app.example.in"], securityPurposeId: "security-monitoring" });
+void csrfGuard.verify(httpReq, { csrfToken: "t" }, auditContext3.fromRequest(httpReq));
+void createSecurityHeaders({ alertSink, clockSource }, { reportUri: "/csp-reports" }).html("bm9uY2Utbm9uY2Utbm9uY2U=");
+
 // The retired shapes no longer fit (each line must fail to compile).
 const correctionDeps = { correctionFieldRules: loadFieldRules(fieldRules, registers.dataInventory), correctionStore: createMemoryCorrectionStore(),
   authorizationGuard, auditRecorder, requestRegister, notifier, contactSource, clockSource, secretStore, alertSink, rateLimiter,
@@ -159,6 +197,10 @@ const correctionDeps = { correctionFieldRules: loadFieldRules(fieldRules, regist
 createCorrections({ ...correctionDeps, processorNotifier: { correct: async (_r: string, _s: string, _c: object) => {} } }, { purposeId: "p" });
 // @ts-expect-error a rateLimiter answering { refused } instead of { allowed, retryAfterSeconds? }
 createCorrections({ ...correctionDeps, processorNotifier, rateLimiter: { consume: async () => ({ refused: false }) } }, { purposeId: "p" });
+// @ts-expect-error 14's retired recordLock: lock records are 12's
+void attempts.recordLock;
+// @ts-expect-error 14's retired rateLimiter dependency (12 owns counting)
+void createAttemptRecorder({ auditRecorder, identifierHasher, alertSink, rateLimiter }, { purposeId: "p", policies: {} });
 // @ts-expect-error export's old identityVerifier.requireRecent(session)
 createAccessExport({ identityVerifier: { requireRecent: async () => true }, authorizationGuard, rateLimiter, requestRegister, auditRecorder,
   clockSource, dataInventory: registers.dataInventory, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,

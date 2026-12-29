@@ -96,6 +96,8 @@ export interface SessionAuditEvent {
   purposeId: string;
   requestId?: string;
   sourceAddress?: string;
+  /** Why the session ended (END_REASONS): the optional audit field 13 accepts on these three events. */
+  endReason: EndReason;
 }
 /** 13's `createAuditRecorder(...)` result fits as it is. */
 export interface AuditWriter {
@@ -158,7 +160,7 @@ export interface SessionStore {
   logout(sessionId: string | null | undefined, ctx?: SessionContext): Promise<{ ended: boolean; headers: typeof END_HEADERS; redirectTo: string }>;
   list(actorId: string, options?: { currentSessionId?: string }): Promise<SessionListEntry[]>;
   endSession(ctx: SessionContext, sessionRef: string): Promise<{ ended: true }>;
-  /** The conventions call: `terminateAllFor(actorId)`. 07's roleAdmin passes the actorId only. */
+  /** The conventions call. 07's roleAdmin passes the admin as `ctx`, so the records name who removed the role. */
   terminateAllFor(actorId: string, options?: { reason?: "account-change" | "idp-logout" | "admin"; ctx?: SessionContext }): Promise<{ ended: number }>;
 }
 

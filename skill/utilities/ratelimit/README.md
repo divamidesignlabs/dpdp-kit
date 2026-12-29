@@ -33,8 +33,10 @@ Run the tests: `node --test skill/utilities/ratelimit/ratelimit.test.mjs`
 
 **Every sign-in failure looks the same** (R15): `401 { error: "sign_in_failed", message, captchaRequired }` for a
 wrong password, an unknown identifier, a locked identifier and a missing CAPTCHA. Send `status`, `headers` and `body`
-only; `failureCategory` (`bad_credential`, `unknown_account`, `account_locked`, `captcha_required`, `rate_limited`)
-is for 14's record and never goes in the reply. Your `verify()` must take the same time for unknown identifiers
+only; `failureCategory` (`bad_credential`, `unknown_account`, `account_locked`, `captcha_required`, `rate_limited`,
+all in 14's `FAILURE_CATEGORIES`), `accountId` (on a failure: the account `verify()` named, or null) and
+`priorFailures` (on a success: the identifier's count just before the reset) are for 14's record and never go in the
+reply. Your `verify()` must take the same time for unknown identifiers
 (compare against a dummy hash); the utility cannot prove timing, test it end to end (T04).
 
 ## Wire it up
@@ -48,7 +50,8 @@ out submodules, copy the code files into the project instead, and record that in
 import { createRateLimiter, createClientAddressResolver, createRouteTable, createAuthThrottle, tooManyRequests, toHttp }
   from "../../../dpdp-kit/skill/utilities/ratelimit/ratelimit.mjs";
 // Bound helpers from .dpdp-kit/project-bindings.md (the 13 recorder and 07 guard with their defaults fit as they are):
-import { clockSource, alertSink, auditRecorder, authorizationGuard, identifierHasher, captchaVerifier, notifier } from "./bindings.js";
+import { clockSource, alertSink, auditRecorder, authorizationGuard, captchaVerifier, notifier } from "./bindings.js";
+import { identifierHasher, attempts } from "./attempts.js";      // 14: one hasher for 12's counters and 14's records
 import { counterStore } from "./counter-store.js";            // shared by every instance, see "Adapter" below
 import { rateLimitPolicies, routes } from "./ratelimit-config.js";   // D1-D4 answers and the route inventory
 
@@ -82,9 +85,12 @@ app.post("/api/login", async (req, res) => {
     const out = await authThrottle.signin(req, { identifier: req.body.identifier, captchaToken: req.body.captchaToken },
       () => verifyCredentials(req.body.identifier, req.body.password),          // { ok, accountId }; same timing if unknown
       ctx);
-    await recordAttempt(req, out);                                             // 14: auth.signin with out.failureCategory
+    const base = { flow: "signin", channel: "web", identifier: req.body.identifier };   // 14 records 12's result, counts nothing
+    await attempts.record(ctx, out.status === 200
+      ? { ...base, outcome: "success", accountId: out.accountId, priorFailures: out.priorFailures }
+      : { ...base, outcome: "failure", category: out.failureCategory, accountId: out.accountId });
     if (out.status === 200) return startSession(req, res, out.accountId);     // 06, 09
-    res.status(out.status).set(out.headers ?? {}).json(out.body);             // never out.failureCategory
+    res.status(out.status).set(out.headers ?? {}).json(out.body);             // never out.failureCategory or accountId
   } catch (error) { const { status, headers, body } = toHttp(error); res.status(status).set(headers).json(body); }
 });
 // Signup, reset and public forms: the endpoint's own failure status for "CAPTCHA required" (R16).
@@ -105,7 +111,7 @@ Pass the same `rateLimiter` to 18 (`createCorrections`) and 19 (`createAccessExp
 | `alertSink` | `raise(name, details)`: `rate-limit-provisional { provisional }`, `rate-limit-store-down { policy, mode }` (once per outage), `captcha-degraded { action }`, `credential-stuffing { bucket, identifiers }`, `rate-limit-audit-failed { eventType, code }`, `account-notice-failed { templateId }`. No identifier or address in clear except the counting bucket |
 | `auditRecorder` | `write(event)` for `auth.lock` (actor `service` / `serviceActorId`), `auth.unlock` and `config.change`, each with `purposeId` = `securityPurposeId`, `identifierHash` (never the identifier), `requestId` and `sourceAddress` from `ctx`. 13's recorder with its defaults fits (`AuditWriter`) |
 | `authorizationGuard` | `require(actor, "account:unlock", accountId, ctx)` and `require(actor, "rate-limit:configure", null, ctx)`. Add both to 07's catalogue with `event: null` (this utility writes the record) |
-| `identifierHasher` | `hash(typed)` (owner 14: NFKC, trim, lowercase, keyed HMAC) |
+| `identifierHasher` | `hash(typed)`: 14's `createIdentifierHasher({ secretStore })`, the **same object** passed to 14's recorder, so the counter key `id:<hash>` and the record's `identifierHash` match. Never a raw identifier |
 | `captchaVerifier` | `verify(token, action, ip?)` returns `true` only on a pass, `false` on a failed check, and **throws** when the provider cannot be reached. A verifier that returns `false` on an outage still fails closed, but D7 degraded mode then never starts |
 | `notifier` | `send(accountId, "account-locked", { lockedUntil })` and `send(accountId, "account-unlocked", {})`. The templates carry the recovery path; a send failure raises an alert and never changes the sign-in reply |
 
@@ -137,7 +143,7 @@ non-standard policy is an exemption and needs `exemption: { caller, reason }` an
 
 ### What stays the host's job
 
-Credential checks with equal timing (06), 14's record of each attempt, request time limits (the server's
+Credential checks with equal timing (06), passing each result to 14's `attempts.record` (above), request time limits (the server's
 `requestTimeout`) and body limits (10), parsing GraphQL (pass `parse(query)` output to `inspectGraphql`), provider
 spend caps and billing alerts (D6), gateway limits, the proxy configuration that `trustedProxies` mirrors, the other
 stuffing alerts of 16, and listing every route in the inventory.

@@ -92,9 +92,10 @@ For large repos, assess in groups (01–05, 06–12, 13–18, 19–24, 25–32, 
 
 `utilities/` holds working code for controls whose rules are easy to get subtly wrong, with tests named by T-ID.
 Index and rules: `utilities/README.md`. Current utilities: `notice/` (01), `consent/` (02), `withdrawal/` (03),
-`access/` (07), `audit/` (13), `erasure/` (17), `corrections/` (18), `export/` (19), `secrets/` (26), `registers/`
-(27) and `requests/` (31). Utilities call each other only through bindings and work together with their default
-options (`utilities/integration.test.mjs` wires all eleven and must pass). A utility is a reference for
+`access/` (07), `session/` (09), `webguard/` (10), `ratelimit/` (12), `audit/` (13), `attempts/` (14), `erasure/`
+(17), `corrections/` (18), `export/` (19), `secrets/` (26), `registers/` (27) and `requests/` (31). Utilities call
+each other only through bindings and work together with their default options (`utilities/integration.test.mjs`
+wires all fifteen and must pass). A utility is a reference for
 the control, not a replacement for it: the control file stays the source of the duties.
 
 ## Master checklist
@@ -123,12 +124,12 @@ load it by default; read only the section you need when the user asks a legal or
 | 06 | `06-integrate-sso-mfa.md` | sign-up and login, passwords, SSO/IdP, OTP, second factor, step-up, account recovery, account linking | Feature |
 | 07 | `07-implement-role-based-access.md` | roles, permissions, guards, list/search scoping, staff access to records (v2; utility `utilities/access/`) | Feature |
 | 08 | `08-unique-ids-only.md` | user/actor identifiers, shared or service accounts, IDs in URLs, logs and tokens | Feature |
-| 09 | `09-auto-logout-control.md` | session timeout, idle logout, logout, session cookies | Feature |
-| 10 | `10-sqli-xss-protection.md` | queries, rendering user content, HTML/URL output, CSP, CSRF, CSV exports | Feature |
+| 09 | `09-auto-logout-control.md` | session timeout, idle logout, logout, session cookies (v2; utility `utilities/session/`) | Feature |
+| 10 | `10-sqli-xss-protection.md` | queries, rendering user content, HTML/URL output, CSP, CSRF, CSV exports (v2; utility `utilities/webguard/`) | Feature |
 | 11 | `11-oauth2-token-protection.md` | OAuth2/OIDC flows, JWT issue and verify, refresh tokens, token storage | Feature |
-| 12 | `12-enable-rate-limits.md` | rate limits, lockout, throttling, OTP limits, CAPTCHA triggers | Feature |
+| 12 | `12-enable-rate-limits.md` | rate limits, lockout, throttling, OTP limits, CAPTCHA triggers (v2; utility `utilities/ratelimit/`) | Feature |
 | 13 | `13-enable-crud-logs.md` | audit trail of create/read/update/delete on personal data, log fields (v2; utility `utilities/audit/`) | Feature |
-| 14 | `14-track-failed-attempts.md` | failed logins, failed OTP or permission checks, attempt records | Feature |
+| 14 | `14-track-failed-attempts.md` | failed logins, failed OTP or permission checks, attempt records (v2; utility `utilities/attempts/`) | Feature |
 | 15 | `15-retain-logs-12-months.md` | log retention, archive, expiry jobs, log location, clock sync | Infra |
 | 16 | `16-forward-logs-to-siem.md` | log shipping, central log store, SIEM, detection alerts | Infra |
 | 17 | `17-enable-delete-pipeline.md` | erasure, account deletion, retention schedules, the one-year minimum, inactivity erasure, backups (v2; utility `utilities/erasure/`) | Feature |

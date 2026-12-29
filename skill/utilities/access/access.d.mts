@@ -218,13 +218,19 @@ export interface RoleAdminDeps<Tx = unknown> {
   /** purposeRegister id for access control; the purposeId of role events. */
   securityPurposeId: string;
   alertSink: AlertSink;
-  /** Ends every session of the person (D4). */
-  sessionStore: { terminateAllFor(actorId: string): unknown };
+  /**
+   * Ends every session of the person (D4). Called as `terminateAllFor(targetId, { ctx })` with the admin's actorId,
+   * actorType, requestId and sourceAddress, so 09's records name the admin. 09's `sessionStore` fits as it is; a
+   * store that takes only `(actorId)` still fits.
+   */
+  sessionStore: { terminateAllFor(actorId: string, options?: { ctx?: SessionEndContext }): unknown };
   clockSource: ClockSource;
   /** D5. Default true: privileged roles need a second approver. */
   secondApprover?: boolean;
 }
 export type RoleContext = Pick<RequestContext, "requestId" | "sourceAddress">;
+/** What roleAdmin passes to `sessionStore.terminateAllFor` as `ctx`. */
+export interface SessionEndContext { actorId: string; actorType: ActorType; requestId?: string; sourceAddress?: string | null }
 export interface RoleAdmin {
   assign(admin: ActorRef, targetId: string, roleId: string, ctx?: RoleContext): Promise<{ status: "assigned" } | { status: "pending"; requestId: string }>;
   approve(approver: ActorRef, requestId: string, ctx?: RoleContext): Promise<{ status: "assigned" }>;

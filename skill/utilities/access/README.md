@@ -195,7 +195,7 @@ app.get("/api/orders", async (req, res) => {                     // wrap in the 
 | `auditRecorder` | The 13 recorder with its defaults: `write(event, { onFailure: "closed" })` for allowed uses, `write(event)` for denials, `write(tx, event)` inside a role change. The type is `AuditWriter` |
 | `securityPurposeId` | The purposeRegister id for access control and security monitoring, e.g. `security-monitoring`. Required by the guard and `roleAdmin` |
 | `alertSink` | `raise("authz-denied-threshold", { actorId, count, windowMinutes })`, `raise("privileged-role-change", { change, roleId, actorId, subjectId })` |
-| `sessionStore` | `terminateAllFor(actorId)`: end every session and refresh token of the person (control 09) |
+| `sessionStore` | `terminateAllFor(actorId, { ctx: { actorId, actorType, requestId?, sourceAddress? } })`: end every session and refresh token of the person, with the admin as `ctx` so 09's `session.terminate` records name who removed the role. 09's `createSessions(...).sessionStore` fits as it is |
 | `clockSource` | `now()` returns a `Date` |
 | `eventLogger` (optional) | `error(message, fields)` when a check fails with an error; no ids or personal data |
 
@@ -225,7 +225,7 @@ copied into the guard check and the role event.
   someone else approved) are written in one transaction; if the audit write fails, the role change is rolled back.
   The old roles are read inside that transaction (`rolesFor(targetId, tx)`), so two changes at once record the truth.
 - A removed role stops working on the next request because `rolesFor` is read live, and `sessionStore.terminateAllFor`
-  ends the person's sessions (D4). If `terminateAllFor` throws, the role is already gone and the error reaches the
+  ends the person's sessions (D4), naming the admin. If `terminateAllFor` throws, the role is already gone and the error reaches the
   caller so it can retry.
 
 Access reviews (D7, R18) are not in this utility: list holders with

@@ -75,6 +75,13 @@ app.post("/api/rights-requests", async (req, res) => {
 });
 ```
 
+`rateLimiter` is 12's `createRateLimiter(...)` (type `RateLimiter`, re-exported by `requests.d.mts` from
+`../shared-bindings.d.mts`). A signed-out request is counted by `ctx.sourceAddress` (an IPv6 address by its /64).
+When `clientAddressResolver` finds no usable address, `ctx.sourceAddress` is null and `consume` throws 400
+(`rate_key_missing`), which `toHttp` passes through: such a request is refused, never counted in one shared bucket.
+To record the 429 as well, call 14's `attempts.recordRefusal(ctx, { eventType: "request.open", resourceType:
+"request", category: "rate_limited" })`; 13 accepts it as `anonymous` on this public route.
+
 The other steps, in order:
 
 ```js

@@ -195,6 +195,18 @@ test("T07 dataClasses carries data class ids for 17's processing log; values in 
   assert.equal(d.records().length, 1);
 });
 
+test("T07 endReason says why a session ended, on session end events only; a value-like code is refused", async () => {
+  const d = setup();
+  const ctx = d.context.fromRequest(req());
+  const end = base(ctx, { eventType: "session.terminate", resourceType: "session", resourceId: "sref-1", endReason: "account-change" });
+  await d.audit.write(end);
+  await d.audit.write({ ...end, eventType: "auth.signout", endReason: "logout" });
+  assert.deepEqual(d.records().map((r) => r.endReason), ["account-change", "logout"]);
+  await rejectsInvalid(d.audit.write({ ...end, eventType: "data.read", resourceType: "contact" }), /endReason belongs/);
+  await rejectsInvalid(d.audit.write({ ...end, endReason: "Ended by asha@example.in" }), /endReason must/);
+  assert.equal(d.records().length, 2);
+});
+
 test("T08 an eventType outside the closed list is refused", async () => {
   const d = setup();
   const ctx = d.context.fromRequest(req());
@@ -270,6 +282,22 @@ test("T12 a failed sign-in with no session on a public route is user / anonymous
   const refusedSignup = { ...signin, eventType: "data.create", resourceType: "user" };
   assert.equal((await custom.write(refusedSignup)).status, "written");
   await rejectsInvalid(custom.write({ ...refusedSignup, resourceType: "account" }), /anonymous/);
+  // A public refusal (12's rate limit, 10's CSRF check) and a refresh token sent with no session: anonymous, not alerted.
+  const refusal = { ...ctx, outcome: "denied", purposeId: "account-security" };
+  const alertsBefore = d.alerts.length;
+  await d.audit.write({ ...refusal, eventType: "request.open", resourceType: "request", failureCategory: "rate_limited" });
+  await d.audit.write({ ...refusal, eventType: "authz.denied", resourceType: "endpoint", failureCategory: "csrf_origin" });
+  await d.audit.write({ ...signin, eventType: "token.refresh", resourceType: "token", failureCategory: "token_refused" });
+  assert.deepEqual(d.records().slice(2).map((r) => [r.eventType, r.actorId, r.failureCategory]),
+    [["request.open", ANONYMOUS, "rate_limited"], ["authz.denied", ANONYMOUS, "csrf_origin"], ["token.refresh", ANONYMOUS, "token_refused"]]);
+  assert.equal(d.alerts.length, alertsBefore);
+  // Other anonymous uses are still refused: a refusal that is not denied, another category, a bare prefix, a success.
+  await rejectsInvalid(d.audit.write({ ...refusal, eventType: "request.open", resourceType: "request", outcome: "failure", failureCategory: "rate_limited" }), /anonymous/);
+  await rejectsInvalid(d.audit.write({ ...refusal, eventType: "authz.denied", resourceType: "endpoint", failureCategory: "no_permission" }), /anonymous/);
+  await rejectsInvalid(d.audit.write({ ...refusal, eventType: "authz.denied", resourceType: "endpoint", failureCategory: "csrf_" }), /anonymous/);
+  await rejectsInvalid(d.audit.write({ ...refusal, eventType: "token.refresh", resourceType: "token", outcome: "success", failureCategory: undefined }), /anonymous/);
+  await rejectsInvalid(d.audit.write({ ...refusal, eventType: "data.update", resourceType: "profile", failureCategory: "write_failed" }), /anonymous/);
+  assert.equal(d.records().length, 5);
   const signedIn = d.context.fromRequest(req(), { publicRoute: true });           // a session always wins
   assert.deepEqual([signedIn.actorId, signedIn.actorType], ["u-17", "user"]);
   const forged = d.context.fromRequest(req({ session: { actorId: ANONYMOUS, actorType: "user" } }));

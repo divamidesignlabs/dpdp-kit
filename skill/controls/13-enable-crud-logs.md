@@ -110,7 +110,7 @@ Machine-readable copy: `CANONICAL_FIELDS`, `OPTIONAL_FIELDS`, `LIST_FIELDS` and 
 | `eventId` | Yes | `auditRecorder` | Unique; a caller cannot set it |
 | `eventType` | Yes | Server code | Closed list only (R10) |
 | `outcome` | Yes | Server code | `success`, `failure` (with `failureCategory`) or `denied` |
-| `actorId`, `actorType` | Yes | `auditContext`, from the session or service credential | `user`, `staff`, `service`; `system` only with `unattributed` (R14). On a public route (07's D3 list), a failed sign-in or recovery or a refused sign-up with no session is `user` / `anonymous`, not alerted (see conventions) |
+| `actorId`, `actorType` | Yes | `auditContext`, from the session or service credential | `user`, `staff`, `service`; `system` only with `unattributed` (R14). On a public route (07's D3 list), a failed sign-in, recovery or token refresh, a refused sign-up, or a rate-limit or CSRF refusal (`denied`) with no session is `user` / `anonymous`, not alerted (see conventions) |
 | `subjectId` | Yes, `null` when no person | Server code | Opaque ID (see 08) |
 | `resourceType`, `resourceId` | Yes (`resourceId` may be `null` for lists) | Server code | Opaque ID, never a name or email |
 | `purposeId` | Yes (D6) | Server code, from `purposeRegister` | Jobs use the job's registered purpose |

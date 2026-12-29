@@ -411,7 +411,8 @@ const AUDITABLE_ACTORS = ["user", "staff", "service"];
  * The `csrfGuard` binding for cookie-session routes (R17, D4). Strategy "synchronizer" (default): an allowed `Origin`
  * (or `Referer`) AND the session's token in the `x-csrf-token` header or `_csrf` form field. "origin-only": the origin
  * check alone. A refusal is 403 and is recorded as `authz.denied` (failureCategory `csrf_*`) through `auditRecorder`
- * under `securityPurposeId`; with no attributable actor it goes to `eventLogger.warn` instead (R20).
+ * under `securityPurposeId`, also for `anonymous` on a public route; with no actor at all (system / unattributed) it
+ * goes to `eventLogger.warn` instead (R20).
  */
 export function createCsrfGuard({ auditRecorder, eventLogger }, { allowedOrigins, securityPurposeId, strategy = "synchronizer",
   tokenHeader = "x-csrf-token", tokenField = "_csrf" }) {
@@ -444,7 +445,7 @@ export function createCsrfGuard({ auditRecorder, eventLogger }, { allowedOrigins
   }
 
   async function record(category, ctx) {
-    if (AUDITABLE_ACTORS.includes(ctx?.actorType) && typeof ctx.actorId === "string" && ctx.actorId !== "anonymous") {
+    if (AUDITABLE_ACTORS.includes(ctx?.actorType) && typeof ctx.actorId === "string") {        // anonymous too: 13 accepts csrf_*
       try {
         await auditRecorder.write({
           eventType: "authz.denied", outcome: "denied", actorId: ctx.actorId, actorType: ctx.actorType,

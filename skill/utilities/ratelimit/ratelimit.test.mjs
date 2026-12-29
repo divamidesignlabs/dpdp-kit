@@ -7,12 +7,12 @@
 // route inventory's completeness in T01 (every route of the app is listed).
 
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
 import { test } from "node:test";
 import { createAuditRecorder, createMemoryAdapter as createAuditAdapter } from "../audit/audit.mjs";
 import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "../access/access.mjs";
 import { loadRegisters } from "../registers/registers.mjs";
 import { createMemoryAdapter as createRequestAdapter, createRequestRegister } from "../requests/requests.mjs";
+import { createIdentifierHasher } from "../attempts/attempts.mjs";
 import {
   POLICY_NAMES, RateLimitError, addressBucket, clampPageSize, createAuthThrottle, createClientAddressResolver, createMemoryStore,
   createRateLimiter, createRouteTable, inspectGraphql, normalisePath, resolvePolicies, toHttp, tooManyRequests,
@@ -42,8 +42,8 @@ function setup({ policies, storeFailure, storeTimeoutMs, captchaDown, store = cr
   const rateLimiter = createRateLimiter({ store, clockSource, alertSink, authorizationGuard, auditRecorder },
     { policies, storeFailure, storeTimeoutMs, securityPurposeId: SECURITY });
   const clientAddressResolver = createClientAddressResolver({ trustedProxies: ["10.0.0.0/8"] });
-  // 14's identifierHasher rule: NFKC, trim, lowercase, then a keyed HMAC.
-  const identifierHasher = { hash: async (s) => createHmac("sha256", KEY).update(norm(s)).digest("hex") };
+  // 14's real identifierHasher (NFKC, trim, lowercase, keyed HMAC): the one object 12 counts on and 14 records.
+  const identifierHasher = createIdentifierHasher({ secretStore: { read: async () => KEY } });
   const captcha = { mode: "check", calls: [] };
   const captchaVerifier = { verify: async (token, action) => {
     captcha.calls.push(action);
@@ -118,7 +118,7 @@ test("T03 ten failures lock the identifier for 15 minutes; the right password is
   const during = await s.signin("asha@example.in", "right");
   assert.deepEqual([during.status, during.failureCategory], [401, "account_locked"]);
   s.advance(2_000);                                                                        // no admin action
-  assert.deepEqual(await s.signin("asha@example.in", "right"), { status: 200, accountId: "u1" });
+  assert.deepEqual(await s.signin("asha@example.in", "right"), { status: 200, accountId: "u1", priorFailures: 0 });   // the window has passed
 });
 
 test("T04 wrong password, unknown identifier and locked identifier get the same status and body", async () => {
@@ -135,6 +135,7 @@ test("T04 wrong password, unknown identifier and locked identifier get the same 
   const lockedUnknown = await s.signin("nobody@example.in", "right");
   for (const r of [unknown, locked, lockedUnknown]) assert.deepEqual(answer(r), answer(wrong));
   assert.deepEqual([wrong, unknown, locked].map((r) => r.failureCategory), ["bad_credential", "unknown_account", "account_locked"]);   // for 14 only
+  assert.deepEqual([wrong, unknown, locked].map((r) => r.accountId), ["u1", null, null]);          // for 14's subjectId; never in the body
   assert.ok(!("failureCategory" in wrong.body));
 });
 
@@ -144,7 +145,8 @@ test("T05 differently typed forms of one identifier share one counter; successes
   const key = `id:${await s.identifierHasher.hash("user@example.com")}`;
   assert.equal((await s.rateLimiter.peek("signin", key)).count, 3);
   assert.equal((await s.signin("USER@example.com", "wrong", { captchaToken: "" })).failureCategory, "captcha_required");
-  assert.equal((await s.signin("user@example.com", "right")).status, 200);
+  const ok = await s.signin("user@example.com", "right");
+  assert.deepEqual([ok.status, ok.priorFailures], [200, 3]);                                // 14 records the success with priorFailures 3
   for (let i = 0; i < 5; i++) await s.signin("user@example.com", "right");
   assert.equal((await s.rateLimiter.peek("signin", key)).count, 0);                       // a success resets; successes never count
 });
@@ -399,6 +401,10 @@ test("T19 with the counter store down, guarded policies fail closed and others o
   const outside = createMemoryStore();
   assert.throws(() => outside.get(undefined, "k"), /outside its open transaction/);       // every read takes the open tx
   assert.deepEqual(toHttp(new RateLimitError(503, "limiter_unavailable", "busy")).headers, { "Cache-Control": "no-store", "Retry-After": "30" });
+  // Another utility's outage (14 D4 "closed") stays a 503 with a generic message, never a 500 or the raw text.
+  const other = Object.assign(new Error("audit store down: host db-7"), { status: 503, code: "audit_unavailable" });
+  assert.deepEqual([toHttp(other).status, toHttp(other).body.error], [503, "audit_unavailable"]);
+  assert.ok(!JSON.stringify(toHttp(other)).includes("db-7"));
 });
 
 // ---- T20-T22 records, configuration, exemptions -----------------------------------------------------------------

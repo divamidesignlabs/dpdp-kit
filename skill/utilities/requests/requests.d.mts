@@ -2,6 +2,9 @@
 // Keep in step with requests.mjs. requests.test.mjs does not check this file: run the command in README.md,
 // section "TypeScript", after changing either file.
 
+/** The one rateLimiter of 12 (../shared-bindings.d.mts): the intake calls `consume("rights-request", key)` (README). */
+export type { RateLimiter } from "../shared-bindings.mjs";
+
 export type RequestType =
   | "access" | "correction" | "erasure" | "withdrawal" | "objection" | "grievance" | "nomination" | "nominee_action";
 export type RequestStatus = "received" | "verifying" | "in_progress" | "on_hold" | "closed";

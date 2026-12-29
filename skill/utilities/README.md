@@ -8,8 +8,12 @@ utility shows **how**, with tests that prove each verification case.
 | 01 Show Privacy Notice | [`notice/`](notice/README.md) | `noticeRegistry`: hash-pinned versions per language from the registers, `markShown` (what counts as shown, R23) feeding consent capture, re-notice, coverage check, table SQL |
 | 02 Capture Consent | [`consent/`](consent/README.md) | Tamper-evident consent records (keyed hash chain), server-side capture, table SQL |
 | 03 Consent Withdrawal | [`withdrawal/`](withdrawal/README.md) | One-call withdrawal with the same permission as giving, processor stops with stored confirmations, erasure hand-over (storing 17's `jobIds`) once processors confirmed, signed withdraw links, task table SQL |
-| 07 Role-Based Access | [`access/`](access/README.md) | Deny-by-default guard, scope helpers (same 404 for out of scope), role assignment with a second approver |
+| 07 Role-Based Access | [`access/`](access/README.md) | Deny-by-default guard, scope helpers (same 404 for out of scope), role assignment with a second approver; a removed role ends the person's sessions, naming the admin |
+| 09 Auto Logout | [`session/`](session/README.md) | `sessionStore` and `sessionGuard`: idle and absolute timeouts per tier checked server-side, validated `timeoutConfig`, hashed 256-bit IDs and `__Host-` cookie, logout and clearing headers, `terminateAllFor`, sessions list, refresh check for 11, table SQL |
+| 10 SQLi, XSS and CSRF | [`webguard/`](webguard/README.md) | `csrfGuard` (origin and synchroniser token, refusals audited), `securityHeaders` (strict CSP with nonce, `nosniff`, safe downloads), CORS allow list, the `sql` tag and `sortClause`, `validateInput` and body limits, `safeUrl`, `safeCell`, sanitiser start-up check; framework jobs listed |
+| 12 Enable Rate Limits | [`ratelimit/`](ratelimit/README.md) | `rateLimiter` (named policies, sliding window or token bucket, IPv6 /64, D4 store failure, bounds, `configure`), `clientAddressResolver`, route table, sign-in / OTP / CAPTCHA flows with the lock at 10 and `auth.lock` / `auth.unlock`, GraphQL alias counting, counter-store SQL |
 | 13 Enable CRUD Logs | [`audit/`](audit/README.md) | `auditRecorder` and `auditContext`: canonical fields, closed event list, D2 failure policy, export manifests, append-only table SQL |
+| 14 Track Failed Attempts | [`attempts/`](attempts/README.md) | `identifierHasher` (the one keyed hash 12 counts on), the `failureCategory` list, one recorder for every channel fed from 12's sign-in result (no counters of its own), refusal records, D4 buffer and replay |
 | 17 Enable Delete Pipeline | [`erasure/`](erasure/README.md) | `erasureQueue` (restrict now, erase after the r.8(3) minimum, never on doubt), `retentionSchedule`, `legalHoldRegister` per class, processor restrict/erase, closes the 31 row, backup replay, table SQL |
 | 18 Allow User Corrections | [`corrections/`](corrections/README.md) | Field rules checked against `dataInventory`, direct or reviewed changes (two reviewers, never self), staff-assisted requests verified by 31, encrypted append-only history, propagation to copies and recipients, table SQL |
 | 19 Downloadable Data | [`export/`](export/README.md) | Access summary (data, processing, sharing without suppressed or lawful-request rows), formula-safe CSV/sheets, step-up, one 31 row per download, single-use links |
@@ -39,7 +43,7 @@ Do not edit a utility inside a host project's `dpdp-kit/` submodule. Fix it in t
    Add another file only when a reviewer cannot follow the code without it. Kit-level checks that bind several
    utilities together live in this folder (`integration.test.mjs`, `integration.check.mts`), with
    `shared-bindings.d.mts`: types only, the binding shapes several utilities share (`ProcessorNotifier`,
-   `DisclosureRow`), which their `.d.mts` files import and re-export. No `.mjs` imports anything at run time. Copying
+   `DisclosureRow`, `RateLimiter`), which their `.d.mts` files import and re-export. No `.mjs` imports anything at run time. Copying
    a utility that uses it into a project? Copy `shared-bindings.d.mts` beside its folder.
 2. **Plain JavaScript, no dependencies.** Node 18 or later and the standard library only. `.mjs` makes it an ES module
    in any project. After changing the code or its types, run the type check in the utility's README (a `tsc
@@ -66,8 +70,21 @@ const auditRecorder = createAuditRecorder({ adapter, clockSource, alertSink }); 
 const secretStore = createSecretStore({ provider, inventory: secretInventory, alertSink, clockSource });   // 26
 const authorizationGuard = createAuthorizationGuard({ catalogue, roleStore, scopeResolver, auditRecorder, alertSink,
   clockSource, securityPurposeId: "security-monitoring" });                          // 07; the purpose is in the register
+const { sessionStore, sessionGuard } = createSessions({ adapter: sessionAdapter, clockSource, alertSink, auditRecorder,
+  authorizationGuard, timeoutConfig, securityPurposeId: "security-monitoring" });  // 09
 const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, sessionStore, clockSource,
-  securityPurposeId: "security-monitoring" });
+  securityPurposeId: "security-monitoring" });                                       // a removed role ends sessions, naming the admin
+const clientAddressResolver = createClientAddressResolver({ trustedProxies });      // 12; 13's auditContext takes it too
+const auditContext = createAuditContext({ clientAddressResolver });                  // 13
+const rateLimiter = createRateLimiter({ store: counterStore, clockSource, alertSink, authorizationGuard, auditRecorder },
+  { policies: rateLimitPolicies, securityPurposeId: "security-monitoring" });       // 12: the one rateLimiter
+const identifierHasher = createIdentifierHasher({ secretStore });                    // 14: ONE hasher for 12 and 14
+const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier, notifier,
+  auditRecorder, alertSink, clockSource, authorizationGuard }, { securityPurposeId: "security-monitoring" });   // 12 counts, locks
+const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink, redactionFilter },
+  { purposeId: "security-monitoring" });                                             // 14 records 12's result
+const csrfGuard = createCsrfGuard({ auditRecorder, eventLogger }, { allowedOrigins, securityPurposeId: "security-monitoring" });   // 10
+const securityHeaders = createSecurityHeaders({ alertSink, clockSource }, { reportUri: "/csp-reports" });             // 10
 const retentionSchedule = createRetentionSchedule(retentionScheduleFile);           // 17: one source of periods
 const noticeRegistry = createNoticeRegistry({ adapter: noticeAdapter, purposeRegister: registers.purposeRegister,
   recipientRegister: registers.recipientRegister, retentionSchedule, contactSource, authorizationGuard,
@@ -98,15 +115,18 @@ Pass `auditContext.fromRequest(req)`'s `requestId` and `sourceAddress` into each
 
 The host bindings these share have one shape each (`reference/conventions.md`, "Standard calls"):
 `identityVerifier.verify({ subjectId, strength, proof?, session? })` → `{ verified, subjectId?, method?, ref? }`;
-`rateLimiter.consume(policyName, key)` → `{ allowed, retryAfterSeconds? }`; `processorNotifier.stop / restrict / erase /
+`rateLimiter.consume(policyName, key)` → `{ allowed, retryAfterSeconds? }` (the one `RateLimiter` of
+`shared-bindings.d.mts`: pass 12's object to 18, 19 and 31); `processorNotifier.stop / restrict / erase /
 correct(recipientId, { ..., noticeId })` → `{ confirmed, ref? }`; `contactSource.current()` → `{ role, name, email,
 phone?, address?, isDpo }`. Type `processorNotifier` and `disclosureLog` once with `ProcessorNotifier` and
 `DisclosureLog` from `shared-bindings.d.mts` and pass the same objects to 03, 17, 18 and 19. A request opened by any
 utility uses one of 31's default `INTAKE_CHANNELS` (18: `in-app`, 19: `self-service`, staff: `assisted`), and the desk
-routes verified requests with `onVerified` (`requests/README.md`, "Routing"). 31's `requestRegister` is called with `ctx` on every call; an audit record's `requestId` is
+routes verified requests with `onVerified` (`requests/README.md`, "Routing"). A sign-in goes through 12's
+`authThrottle.signin`, and its result goes to 14's `attempts.record` (`failureCategory`, `accountId`,
+`priorFailures`; `attempts/README.md`): 12 counts and locks, 14 only records. 31's `requestRegister` is called with `ctx` on every call; an audit record's `requestId` is
 the HTTP request ID, and `rightsRequestId` names the 31 row an action serves.
 
-- `integration.test.mjs` wires all eleven this way with in-memory adapters and proves the contracts fit: every event
+- `integration.test.mjs` wires all fifteen this way with in-memory adapters and proves the contracts fit: every event
   carries a `purposeId`, role changes carry old and new roles, an on-behalf read is refused when the audit store is
   down, and lists are audited by the caller with `rowCount`. For batch 2: the real notice registry's `markShown`
   feeds consent capture; a withdrawal through the desk goes to the real erasure queue, whose `runErasure` closes the
@@ -114,6 +134,10 @@ the HTTP request ID, and `rightsRequestId` names the 31 row an action serves.
   refusals carry a reason and basis; staff download their own data self-service with a step-up proof; a 31 refusal
   reaches the export caller unchanged; the notice states 17's retention periods; a verified erasure request is routed
   to 17 by `onVerified`; and one disclosure log feeds 18 and 19, with 18's sealed history withheld from 19's file.
+  For batch 3: the real `sessionStore` and `rateLimiter` replace the stubs; sign-in failures through 12's flow are
+  recorded by 14 with one count, one lock record and one answer for unknown and locked accounts; a signed-out rights
+  request is limited by the real `rateLimiter` and its refusal recorded as `anonymous` without an alert; a role
+  removal ends the person's sessions with the admin named; a CSRF refusal is an `authz.denied` record.
 - `integration.check.mts` is the same wiring in strict TypeScript, with no cast. After changing any `.d.mts`, run:
 
 ```bash

@@ -105,14 +105,20 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `permissionCatalogue` | Register: versioned permission catalogue and role matrix (owner 07) |
 | `roleStore` | Runtime: role assignments and approval requests, read live (owner 07) |
 | `scopeResolver` | Query filter per actor and resource (owner 07) |
-| `sessionStore` | Server-side session and refresh state (owner 09) |
+| `sessionStore` | Server-side session and refresh state: create, refresh check, logout, list, end one, end all (owner 09) |
+| `sessionGuard` | Checks the presented session on every authenticated request: idle and absolute limits, user-initiated activity only (owner 09) |
+| `timeoutConfig` | Idle and absolute timeouts per tier (`user`, `staff`) and the warning lead time; validated at start-up (owner 09) |
 | `tokenIssuer` / `tokenValidator` | Issue and verify tokens the product issues (owner 11) |
 | `secretStore` | Vault or secret manager, including signing and hashing keys (owner 26) |
 | `secretInventory` | Register: every secret's name, store, owner, consumers, purpose, kind, minimum bytes, encoding and rotation period; never values (owner 26) |
-| `rateLimiter` | Counters and limits (owner 12) |
-| `clientAddressResolver` | The real client address behind trusted proxies (owner 12) |
+| `rateLimiter` | Counters, limits and locks (owner 12). One object, typed once as `RateLimiter` in `utilities/shared-bindings.d.mts`; other controls use only `consume` |
+| `clientAddressResolver` | The real client address behind trusted proxies, and its counting bucket (IPv4 address or IPv6 /64) (owner 12) |
 | `identifierHasher` | Normalises a typed identifier (NFKC, trim, lowercase) and returns a keyed HMAC, key from `secretStore` (owner 14; 08 and 12 use it) |
 | `captchaVerifier` | Server-side CAPTCHA token check (owner 29) |
+| `csrfGuard` | Origin and synchroniser-token check for cookie-session routes; records refusals (owner 10) |
+| `securityHeaders` | Response headers: strict CSP with a nonce, `nosniff`, safe downloads (owner 10) |
+| `htmlSanitizer` | The project's HTML sanitiser for user rich text (DOMPurify, sanitize-html, bleach); checked at start-up by 10 |
+| `urlGuard` | Allows user-supplied links only with `https:` or `mailto:` (owner 10; `safeUrl` in `utilities/webguard/`) |
 | `auditRecorder` | Writes audit events with the canonical fields; fills `eventId` and `at` itself (owner 13) |
 | `auditContext` | Builds the actor part of an audit event (`actorId`, `actorType`, `requestId`, `sourceAddress`) from the server session, `clientAddressResolver` and the server's request ID; carries it into jobs and queues (owner 13) |
 | `eventLogger` | Application security-event logger |
@@ -132,7 +138,9 @@ Use these exact signatures so the same call reads the same everywhere:
 - `auditRecorder.write(event, { onFailure: "closed" }?)`, or `write(tx, event)` inside a transaction (owner 13).
 - `auditContext.fromRequest(req, { publicRoute? })`, `.forJob(serviceId, { requestId? })`, `.carry(ctx)`, `.resume(carried)`
   (owner 13). Pass its `requestId` and `sourceAddress` into the guard, `roleAdmin` and consent calls below.
-- `clientAddressResolver.resolve(req)`, `.bucket(req)` (owner 12).
+- `clientAddressResolver.resolve(req)` returns the socket peer or the nearest address added by a trusted proxy hop, or
+  null when there is no usable one (never a shared "unknown"); `.bucket(req)` returns that address, or its IPv6 /64
+  (owner 12). 13's `auditContext` takes the same resolver, so records and counters see one address.
 - `redactionFilter.text(string)` returns the string, and `redactionFilter.clean(object)` a copy of the object, with
   secrets and personal data removed.
 - `authorizationGuard.require(actorId, permission, subjectId?, ctx?)` throws (403 function-level, 404 object-level, 401
@@ -143,7 +151,19 @@ Use these exact signatures so the same call reads the same everywhere:
   `.recordDenial(actorId, permission, category, ctx?)` records a denial the app found itself (owner 07).
 - `scopeResolver.filterFor(actorId, resource)` returns a non-empty filter; `roleStore.rolesFor(actorId, tx?)` returns
   `{ actorType, roles }` (owner 07).
-- `sessionStore.terminateAllFor(actorId)` ends every session and refresh token of a person (owner 09).
+- `sessionStore.terminateAllFor(actorId, { reason?, ctx? })` ends every session and refresh token of a person and
+  returns `{ ended }`. `reason` is `account-change` (default), `idp-logout` or `admin`; `ctx` (`auditContext` output)
+  names who did it in the `session.terminate` records, otherwise the session service. 07's `roleAdmin` passes the
+  admin as `ctx`; a store that takes only `(actorId)` still fits. Also `.create({ actorId, actorType }, ctx?)` after
+  sign-in (a new ID every time), `.forRefresh(sessionId, { lifetimeSeconds }, ctx?)` for 11 before every refresh,
+  `.logout(sessionId, ctx?)` (ends only the presented session; returns the clearing headers and a fixed redirect),
+  `.list(actorId, { currentSessionId? })` and `.endSession(ctx, sessionRef)` (the owner, or staff with
+  `session:terminate`) (owner 09).
+- `sessionGuard.check(sessionId, { userInitiated? }, ctx?)` on every authenticated request: 401 with clearing headers
+  when the session is missing, ended or past a limit; only `userInitiated: true` resets the idle timer.
+  `.extend(sessionId, ctx?)` is the warning's "continue". Both are 503 when the store cannot be read (owner 09).
+- `timeoutConfig` is `{ user: { idleMinutes, absoluteMinutes }, staff: { ... }, warnBeforeSeconds }`; a bad value stops
+  start-up, a `"TBD — owner"` value runs on the 09 default and is listed as provisional (owner 09).
 - `consentStore.hasConsent(subjectId, purposeId, channel?)`, `.latest(subjectId, purposeId, channel?)`,
   `.append(record)`, `.appendAll(records)` (all or nothing), `.history(subjectId)`,
   `.verifyChain({ anchoredHead? })`. The scheduled check is `verifyAndAnchor(consentStore, anchorStore)`, with
@@ -186,8 +206,14 @@ Use these exact signatures so the same call reads the same everywhere:
   `.erase(recipientId, { subjectId, classId, noticeId })` (17), `.correct(recipientId, { subjectId, classIds, fields, requestId, noticeId })` (18; the host sends
   the current values). Each returns `{ confirmed, ref? }`: "not confirmed" is `confirmed: false`, never a throw; a
   throw is a transport error. `noticeId` makes a repeat idempotent.
-- `rateLimiter.consume(policyName, key)` returns `{ allowed, retryAfterSeconds? }`. The caller refuses with 429 when
-  `allowed === false`; a thrown error with status 429 also refuses (owner 12).
+- `rateLimiter.consume(policyName, key, { limit?, cost? }?)` returns `{ allowed, retryAfterSeconds? }`. The caller
+  refuses with 429 when `allowed === false`; a thrown error with status 429 also refuses. It throws 400 for an empty
+  or over-long key (so a signed-out caller with no `sourceAddress` is refused, never pooled) and 503 when the counter
+  store fails on a guarded policy (12 D4). A key that is a bare IP address is counted by its IPv6 /64. `limit` and
+  `cost` are for 12's own flows. 12's flows also use `.record`, `.peek`, `.reset`, `.lock`, `.unlock`, `.acquire` and
+  `.configure(actor, policyName, changes, ctx?)` (staff with `rate-limit:configure`, logged as `config.change`); its
+  sign-in flow `createAuthThrottle(...).signin(req, { identifier, captchaToken? }, verify, ctx)` returns the reply
+  plus `failureCategory`, `accountId` and `priorFailures` for 14's `attempts.record` (owner 12).
 - `notifier.send(subjectId, templateId, data, { channels? })`.
 - `contactSource.current()` returns `{ role, name, email, phone?, address?, isDpo }`; `email` is required, and every
   copy (notice, acknowledgement, reply, export) takes only these fields (owner 20). **Migrating from batch 1:** a host
@@ -214,8 +240,17 @@ Use these exact signatures so the same call reads the same everywhere:
   `rotationDays: null` and a `noRotationReason` is skipped (owner 26).
 - `eventLogger.write(event)` for structured security events; `eventLogger.warn(message, fields)` and `.error(...)`
   for operational messages with no `eventType`.
-- `identifierHasher.hash(typedIdentifier)`.
-- `captchaVerifier.verify(token, action, ip?)` returns a boolean.
+- `identifierHasher.hash(typedIdentifier)`. One object is passed to 12 (which counts on `id:<hash>`) and 14 (which
+  records `identifierHash`), so counters and records match; 12 never keys on the raw identifier (owner 14).
+- `captchaVerifier.verify(token, action, ip?)` returns true on a pass and false on a failed check, and throws an error
+  with status 503 when the provider cannot be reached, so 12 can apply its D7 outage rule (owner 29).
+- `csrfGuard.issue(session, { rotate? }?)` returns the session's token; `.verify(req, session, ctx)` resolves for
+  safe methods and good requests, otherwise records `authz.denied` (`failureCategory` `csrf_...`) and throws 403
+  (owner 10).
+- `securityHeaders.html(nonce)`, `.json()`, `.download(filename, contentType?)` return header objects; `.provisional`
+  is true while a report-only CSP has no end date (owner 10).
+- `htmlSanitizer.clean(html)` returns safe HTML (string or Promise).
+- `urlGuard`: `safeUrl(value, schemes?)` returns the normalised URL for an allowed scheme, otherwise null (owner 10).
 
 **Request register values (owner 31).**
 - Types: `access`, `correction`, `erasure`, `withdrawal`, `objection`, `grievance`, `nomination`, `nominee_action`.
@@ -229,6 +264,28 @@ that row; when 03 hands a withdrawal's classes to 17 with the `requestId`, 17 cl
 
 **Rate-limit policy names (owner 12).** `signin`, `otp-send`, `otp-verify`, `signup`, `password-reset`,
 `rights-request`, `public-form`, `export`, `api-user`, `api-anon`.
+
+**Failure categories (owner 14).** `failureCategory` on identity and refusal events comes from this list, chosen in
+code, never from error text (`FAILURE_CATEGORIES` in `utilities/attempts/`): `bad_credential`, `unknown_account`,
+`account_locked`, `captcha_required`, `bad_otp`, `expired_otp`, `bad_second_factor`, `reset_refused`,
+`token_refused`, `sso_failed`, `forbidden`, `rate_limited`, `write_failed`, `invalid_input`. Authorisation refusals
+use 07's finer categories, which refine `forbidden`: `no_permission`, `out_of_scope`, `unknown_permission`,
+`unknown_actor`, `check_error`. CSRF refusals use 10's `csrf_origin`, `csrf_origin_missing`, `csrf_token_missing`,
+`csrf_token_mismatch`, `csrf_no_session_token`.
+
+**Alert names (batch 3).** Raised through `alertSink.raise(name, details)`; thresholds and routing: see 16.
+- 09: `session-store-unavailable`, `session-timeout-provisional`.
+- 10: `html-sanitizer-unsafe`, `csp-report-only-expired`, `csp-report-only-without-end`.
+- 12: `rate-limit-provisional`, `rate-limit-store-down`, `captcha-degraded`, `credential-stuffing`,
+  `rate-limit-audit-failed`, `account-notice-failed`.
+- 14: `attempt-event-buffered`, `attempt-event-lost`, `attempt-identifier-unhashed`.
+
+**Notifier templates (batch 3).** `account-locked` (data `{ lockedUntil }`) and `account-unlocked` (12), sent to the
+account holder on a registered channel; each carries the recovery path.
+
+**Permissions hosts add to 07's catalogue (batch 3).** Each with `event: null`, because the utility writes its own
+record: `account:unlock` (12, staff unlock), `rate-limit:configure` (12, limit changes), `session:terminate` (09,
+staff ending another person's session).
 
 Retired names (do not use): `noticeStore`, `purposeCatalog`, `captchaGuard`, `keyStore`, `recipientRegistry`,
 `sharedWithSources`, `thirdPartyRecipients`, `personalDataSources`, `dataInventoryRegistry`, `piiFieldList`,
@@ -249,9 +306,10 @@ Fields:
   - `system`: **only** for a write that could not be attributed, with `actorId: "unattributed"`. This is an alertable
     failure, see 13.
 - `actorId: "anonymous"` with `actorType: "user"`: a request with no session on a route in 07's D3 public list, for a
-  failed `auth.signin` or `auth.recovery` and a refused sign-up (`data.create`, outcome `failure`). It is not alerted and
-  may carry `identifierHash`. A success names the real account; any other write with no actor is
-  `system` / `unattributed`.
+  failed `auth.signin`, `auth.recovery` or `token.refresh` (a refresh token sent with no session), a refused sign-up
+  (`data.create`, outcome `failure`), and any event with outcome `denied` and `failureCategory` `rate_limited` (12) or
+  `csrf_...` (10). It is not alerted and may carry `identifierHash`. A success names the real account; any other
+  write with no actor is `system` / `unattributed`.
 - `subjectId`: opaque, the person whose data it is.
 - `resourceType`, `resourceId`, `purposeId`, `requestId` and `sourceAddress`. Access-control records with no purpose
   of their own (denials, role changes) use the team's security-monitoring purpose (07's `securityPurposeId`), which
@@ -273,7 +331,9 @@ A control may add optional fields that hold no personal data:
 - `filter`, `rowCount` and `subjectIds` on `data.list` and `data.export` (D1 of 13): filter keys are field names;
   values only for keys the team lists as non-personal; at most 100 subjectIds inline, otherwise `exportManifestId`;
 - `oldRoles` and `newRoles`, as role ids, on `role.assign` and `role.revoke`; `requestedBy`, the opaque actor ID of
-  who asked when a second person approved (07).
+  who asked when a second person approved (07);
+- `endReason`, why a session ended (`logout`, `idle`, `absolute`, `user`, `admin`, `account-change`, `idp-logout`,
+  `replaced`), on `session.expire`, `session.terminate` and `auth.signout` only (09).
 
 Never put names, emails, phone numbers, tokens, passwords, OTPs or field values in a log record.
 

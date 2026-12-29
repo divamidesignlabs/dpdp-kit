@@ -25,9 +25,16 @@ export declare const EVENT_TYPES: readonly EventType[];
 export declare const OUTCOMES: readonly Outcome[];
 export declare const ACTOR_TYPES: readonly ActorType[];
 export declare const UNATTRIBUTED: "unattributed";
-/** actorId for a failed sign-in, recovery or sign-up with no session on a public route; actorType "user"; not alerted. */
+/**
+ * actorId for a request with no session on a public route; actorType "user"; never a success; not alerted. Allowed on
+ * a failed or denied auth.signin, auth.recovery, token.refresh or sign-up data.create, and on any `denied` event whose
+ * failureCategory is in ANONYMOUS_DENIAL_CATEGORIES (`rate_limited`, or `csrf_` followed by a code).
+ */
 export declare const ANONYMOUS: "anonymous";
-export declare const ANONYMOUS_EVENT_TYPES: readonly ("auth.signin" | "auth.recovery" | "data.create")[];
+export declare const ANONYMOUS_EVENT_TYPES: readonly ("auth.signin" | "auth.recovery" | "token.refresh" | "data.create")[];
+export declare const ANONYMOUS_DENIAL_CATEGORIES: readonly ("rate_limited" | "csrf_*")[];
+/** Events that may carry endReason (09). */
+export declare const SESSION_END_EVENT_TYPES: readonly ("session.expire" | "session.terminate" | "auth.signout")[];
 /** The only resourceType an anonymous data.create may carry: a refused sign-up. */
 export declare const ANONYMOUS_SIGNUP_RESOURCE: "account";
 export declare const ROLE_EVENT_TYPES: readonly ("role.assign" | "role.revoke")[];
@@ -73,6 +80,8 @@ export interface AuditEventInput {
   rightsRequestId?: string | null;
   /** Data class ids (dataInventory) the action touched; 17's processingLogFromAudit reads them. */
   dataClasses?: readonly string[];
+  /** Why a session ended (09), on session.expire, session.terminate and auth.signout only. */
+  endReason?: string;
 }
 
 /** A stored record: all twelve canonical fields, plus the optional ones that were given. */
@@ -104,6 +113,7 @@ export interface AuditRecord {
   requestedBy?: string | null;
   rightsRequestId?: string | null;
   dataClasses?: string[];
+  endReason?: string;
 }
 
 export interface ExportManifest {

@@ -1,8 +1,9 @@
 // Reference utility for DPDP control 14 Track Failed Attempts (../../controls/14-track-failed-attempts.md).
 // Plain JavaScript, no dependencies, Node 18+. Every external helper is a binding passed in by its conventions name
-// (auditRecorder, identifierHasher, secretStore, rateLimiter, eventBuffer, redactionFilter, alertSink). Comments cite
-// the control's R-IDs. This file owns `identifierHasher` (08 and 12 use it) and the `failureCategory` list. It keeps
-// no counters: every count and limit is 12's `rateLimiter`, and every record is 13's `auditRecorder`.
+// (auditRecorder, identifierHasher, secretStore, eventBuffer, redactionFilter, alertSink). Comments cite the control's
+// R-IDs. This file owns `identifierHasher` (08 and 12 use it) and the `failureCategory` list. It keeps no counters and
+// writes no lock records: counting, locks and `auth.lock` / `auth.unlock` are 12's flow, keyed on this hasher's output;
+// 14 records each attempt from 12's result. Every record goes through 13's `auditRecorder`.
 
 import { createHmac } from "node:crypto";
 
@@ -14,11 +15,12 @@ export const FLOWS = Object.freeze({
   refresh: "token.refresh",
 });
 /**
- * The fixed failureCategory list (R08). Chosen in code by the caller, never read from an error message. Authorisation
- * refusals are recorded by 07's guard with its own finer categories (`no_permission`, `out_of_scope`, ...).
+ * The fixed failureCategory list (R08). Chosen in code by the caller, never read from an error message; 12's sign-in
+ * result carries one of these (`captcha_required` among them). Authorisation refusals are recorded by 07's guard with
+ * its own finer categories (`no_permission`, `out_of_scope`, ...); CSRF refusals by 10's guard (`csrf_...`).
  */
 export const FAILURE_CATEGORIES = Object.freeze([
-  "bad_credential", "unknown_account", "account_locked", "bad_otp", "expired_otp", "bad_second_factor",
+  "bad_credential", "unknown_account", "account_locked", "captcha_required", "bad_otp", "expired_otp", "bad_second_factor",
   "reset_refused", "token_refused", "sso_failed", "forbidden", "rate_limited", "write_failed", "invalid_input",
 ]);
 /** Categories `recordRefusal` takes. `invalid_input` only when D1 is "all". */
@@ -31,14 +33,13 @@ export const SUCCESSES = Object.freeze(["all", "after-failures"]);
 export const IDENTIFIER_MODES = Object.freeze(["hash", "none"]);
 /** D4 options: buffer, alert and let the sign-in go on (default) / refuse the sign-in. */
 export const WRITE_FAILURE_MODES = Object.freeze(["open", "closed"]);
-/** 12's policy names fed by a failure in each flow (R14). `policies: {}` when lockout is off; recording stays on (R05). */
-export const DEFAULT_POLICIES = Object.freeze({ signin: "signin", mfa: "otp-verify", stepup: "otp-verify", recovery: "password-reset" });
 /** Every channel uses this one recorder (R06); `resourceId` names the channel. */
 export const DEFAULT_CHANNELS = Object.freeze(["web", "mobile-api", "admin", "sso"]);
 /** UTF-8 byte limits (R12). The identifier is cut before hashing; the user agent before 13 encodes and cuts it again. */
 export const LIMITS = Object.freeze({ identifier: 320, userAgent: 512, minKeyBytes: 32 });
-/** The flows 13 lets an `anonymous` actor fail on; any other failure with no session is system / unattributed. */
-const ANONYMOUS_EVENTS = ["auth.signin", "auth.recovery"];
+/** The flows 13 lets an `anonymous` actor fail on, and the refusal category it accepts on any route (13 R12). */
+const ANONYMOUS_EVENTS = ["auth.signin", "auth.recovery", "token.refresh"];
+const ANONYMOUS_REFUSALS = ["rate_limited"];
 const OPAQUE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const TOKEN = /^[a-z][a-z0-9_.-]{0,63}$/;
 const isId = (v) => typeof v === "string" && OPAQUE_ID.test(v);
@@ -138,28 +139,28 @@ function contextOf(ctx) {
 }
 
 /** No session where 13 does not allow `anonymous`: the honest record is system / unattributed (13 R14, alerted). */
-function failingActor(c, eventType) {
-  if (c.actorId === "anonymous" && !ANONYMOUS_EVENTS.includes(eventType)) return { actorId: "unattributed", actorType: "system" };
+function failingActor(c, eventType, category) {
+  if (c.actorId === "anonymous" && !ANONYMOUS_EVENTS.includes(eventType) && !ANONYMOUS_REFUSALS.includes(category))
+    return { actorId: "unattributed", actorType: "system" };
   return { actorId: c.actorId, actorType: c.actorType };
 }
 
 /**
- * @param {object} deps  auditRecorder, identifierHasher, alertSink; rateLimiter unless `policies` is empty;
- *   eventBuffer and redactionFilter optional.
- * @param {object} options  purposeId (required); serviceActorId; scope (D1); successes (D2); identifiers (D3);
- *   onWriteFailure (D4); maxBuffer; policies; channels.
+ * @param {object} deps  auditRecorder, identifierHasher, alertSink; eventBuffer and redactionFilter optional. No
+ *   rateLimiter: counting is 12's (R14), so a counter outage can never stop recording (R05).
+ * @param {object} options  purposeId (required); scope (D1); successes (D2); identifiers (D3); onWriteFailure (D4);
+ *   maxBuffer; channels.
  */
 export function createAttemptRecorder(deps, options = {}) {
-  const { auditRecorder, identifierHasher, alertSink, rateLimiter, redactionFilter } = deps ?? {};
+  const { auditRecorder, identifierHasher, alertSink, redactionFilter } = deps ?? {};
   const eventBuffer = deps?.eventBuffer ?? createMemoryEventBuffer();
   const {
-    purposeId, serviceActorId = "account-lockout", scope = "identity+refusals", successes = "all", identifiers = "hash",
-    onWriteFailure = "open", maxBuffer = 1000, policies = DEFAULT_POLICIES, channels = DEFAULT_CHANNELS,
+    purposeId, scope = "identity+refusals", successes = "all", identifiers = "hash",
+    onWriteFailure = "open", maxBuffer = 1000, channels = DEFAULT_CHANNELS,
   } = options;
   if (!auditRecorder?.write || !identifierHasher?.hash || !alertSink?.raise)
     throw new Error("attempt recorder needs auditRecorder, identifierHasher and alertSink");
   if (!isId(purposeId)) throw new Error("attempt recorder needs purposeId: the purposeRegister id for security monitoring");
-  if (!isId(serviceActorId)) throw new Error("serviceActorId must be an opaque service ID (see 08)");
   if (!SCOPES.includes(scope)) throw new Error(`scope (D1) must be one of ${SCOPES.join(", ")}`);
   if (!SUCCESSES.includes(successes)) throw new Error(`successes (D2) must be one of ${SUCCESSES.join(", ")}`);
   if (!IDENTIFIER_MODES.includes(identifiers))
@@ -167,8 +168,6 @@ export function createAttemptRecorder(deps, options = {}) {
   if (!WRITE_FAILURE_MODES.includes(onWriteFailure)) throw new Error("onWriteFailure (D4) must be open or closed");
   if (!Number.isInteger(maxBuffer) || maxBuffer < 1) throw new Error("maxBuffer must be a positive whole number");
   for (const m of ["push", "peek", "shift", "size"]) if (typeof eventBuffer[m] !== "function") throw new Error(`eventBuffer needs ${m}()`);
-  if (Object.keys(policies).length && !rateLimiter?.consume)
-    throw new Error("pass rateLimiter (12), or policies: {} if lockout is off; recording does not depend on it (R05)");
   const channelSet = new Set(channels);
   const alert = async (name, details) => { try { await alertSink.raise(name, details); } catch { /* never hide the cause */ } };
 
@@ -190,39 +189,18 @@ export function createAttemptRecorder(deps, options = {}) {
     }
   }
 
+  /** R09, R10: the same hash 12 counts on. The secret store down: recorded without it, and an alert. */
   async function hashOf(identifier, requestId) {
     if (identifier === undefined || identifier === null || String(identifier).trim() === "") return undefined;
     try { return await identifierHasher.hash(String(identifier)); }
-    catch { await alert("attempt-identifier-unhashed", { requestId }); return null; }   // null: unknown, see feed()
+    catch { await alert("attempt-identifier-unhashed", { requestId }); return undefined; }
   }
 
-  /** R14: feed 12's counter on a failure. Counter unknown (no key, store down) counts as limited: fail closed. */
-  async function feed(flow, key, requestId) {
-    const policy = policies[flow];
-    if (!policy) return { limited: false };
-    if (!key) return { limited: true };
-    try {
-      const r = await rateLimiter.consume(policy, key);
-      return r?.allowed === false ? { limited: true, retryAfterSeconds: r.retryAfterSeconds } : { limited: false };
-    } catch (error) {
-      if (error?.status === 429) return { limited: true, retryAfterSeconds: error.retryAfterSeconds };
-      await alert("attempt-counter-unavailable", { policy, requestId });
-      return { limited: true };
-    }
-  }
-
-  /** R03: the count 12 holds for this key, or the caller's; undefined when nobody knows. */
-  async function priorFailuresFor(flow, key, given, requestId) {
-    if (given !== undefined) {
-      if (!Number.isInteger(given) || given < 0) throw bug("priorFailures must be a whole number");
-      return given;
-    }
-    const policy = policies[flow];
-    if (!policy || !key || typeof rateLimiter?.failures !== "function") return undefined;
-    try {
-      const n = await rateLimiter.failures(policy, key);
-      return Number.isInteger(n) && n >= 0 ? n : undefined;
-    } catch { await alert("attempt-counter-unavailable", { policy, requestId }); return undefined; }
+  /** R03: the count from 12's sign-in result (`priorFailures`); undefined when the caller has none. */
+  function priorFailuresOf(given) {
+    if (given === undefined || given === null) return undefined;
+    if (!Number.isInteger(given) || given < 0) throw bug("priorFailures must be a whole number (12's result)");
+    return given;
   }
 
   function channelOf(channel) {
@@ -238,9 +216,10 @@ export function createAttemptRecorder(deps, options = {}) {
 
   return {
     /**
-     * One identity proof (R01). `attempt` comes from server code: flow, outcome, category, channel, and the typed
-     * identifier, accountId (only when the account exists), userAgent, priorFailures, actorType for a success.
-     * Only these keys are read (no spread). Returns the write status, 12's verdict and the identifierHash.
+     * One identity proof (R01). `attempt` comes from server code, usually from 12's sign-in result: flow, outcome,
+     * category (12's `failureCategory`), channel, and the typed identifier, accountId (only when the account exists),
+     * userAgent, priorFailures (12's, on a success), actorType for a success. Only these keys are read (no spread).
+     * Returns the write status and the identifierHash. Counting and locking stay with 12 (R14).
      */
     async record(ctx, attempt) {
       const c = contextOf(ctx);
@@ -254,18 +233,17 @@ export function createAttemptRecorder(deps, options = {}) {
       const accountId = a.accountId ?? null;
       const channel = channelOf(a.channel);
       const identifierHash = await hashOf(a.identifier, c.requestId);                  // never the typed value (R09)
-      const key = identifierHash === undefined ? accountId : identifierHash;           // null: hashing failed, key unknown
 
       let actor;
       let priorFailures;
       if (a.outcome === "success") {
         if (!accountId) throw bug("a success names the account that signed in");
         actor = { actorId: accountId, actorType: a.actorType === "staff" ? "staff" : "user" };
-        priorFailures = await priorFailuresFor(a.flow, key, a.priorFailures, c.requestId);
+        priorFailures = priorFailuresOf(a.priorFailures);
         if (successes === "after-failures" && priorFailures === 0)                      // D2; unknown counts are recorded
-          return { status: "skipped", limited: false, identifierHash: identifierHash ?? undefined };
+          return { status: "skipped", identifierHash };
       } else {
-        actor = failingActor(c, eventType);                                            // not the account: unproven
+        actor = failingActor(c, eventType, a.outcome === "denied" ? a.category : undefined);   // not the account: unproven
       }
       const event = {
         eventType, outcome: a.outcome, ...actor, subjectId: accountId,
@@ -275,9 +253,7 @@ export function createAttemptRecorder(deps, options = {}) {
         ...(identifiers === "hash" && identifierHash ? { identifierHash } : {}),
         ...(userAgentOf(a.userAgent) === undefined ? {} : { userAgent: userAgentOf(a.userAgent) }),
       };
-      const status = await write(event);
-      const verdict = a.outcome === "failure" ? await feed(a.flow, key, c.requestId) : { limited: false };
-      return { status, ...verdict, identifierHash: identifierHash ?? undefined };
+      return { status: await write(event), identifierHash };
     },
 
     /** R02: a rate-limit refusal (or, with D1 "all", a validation rejection) on any route, under the route's eventType. */
@@ -287,15 +263,10 @@ export function createAttemptRecorder(deps, options = {}) {
       if (typeof eventType !== "string" || typeof resourceType !== "string" || !TOKEN.test(resourceType)) throw bug("eventType and resourceType are required");
       if (scope === "identity" || (category === "invalid_input" && scope !== "all")) return { status: "skipped" };
       return { status: await write({
-        eventType, outcome: "denied", ...failingActor(c, eventType), subjectId, resourceType, resourceId, purposeId,
+        eventType, outcome: "denied", ...failingActor(c, eventType, category), subjectId, resourceType, resourceId, purposeId,
         requestId: c.requestId, sourceAddress: c.sourceAddress, failureCategory: category,
       }) };
     },
-
-    /** R04: lock, with the cause as the actor: the lockout service (automatic) or the staff member from the session. */
-    recordLock: (ctx, input) => lockEvent("auth.lock", ctx, input),
-    /** R04: unlock: by staff, or automatic when the lock expires. */
-    recordUnlock: (ctx, input) => lockEvent("auth.unlock", ctx, input),
 
     /** R13: write buffered events in order, each once; stops at the first failure. Run on a timer and at start-up. */
     async replay() {
@@ -310,16 +281,4 @@ export function createAttemptRecorder(deps, options = {}) {
     },
     pending: () => eventBuffer.size(),
   };
-
-  async function lockEvent(eventType, ctx, { accountId, by } = {}) {
-    const c = contextOf(ctx);
-    if (!isId(accountId)) throw bug("accountId must be an opaque ID");
-    if (by !== "automatic" && by !== "staff") throw bug('by must be "automatic" or "staff"');
-    if (by === "staff" && c.actorType !== "staff") throw new AttemptError(403, "staff_only", "Only staff can lock or unlock an account.");
-    const actor = by === "automatic" ? { actorId: serviceActorId, actorType: "service" } : { actorId: c.actorId, actorType: "staff" };
-    return { status: await write({
-      eventType, outcome: "success", ...actor, subjectId: accountId, resourceType: "account", resourceId: accountId,
-      purposeId, requestId: c.requestId, sourceAddress: c.sourceAddress,
-    }) };
-  }
 }

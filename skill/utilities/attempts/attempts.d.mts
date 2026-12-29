@@ -19,8 +19,9 @@ export type EventType =
   | "log.pipeline.gap";
 export type ActorType = "user" | "staff" | "service" | "system";
 export type Flow = "signin" | "sso" | "mfa" | "stepup" | "recovery" | "refresh";
+/** The fixed list (owner 14). 12's sign-in `failureCategory` is always one of these. */
 export type FailureCategory =
-  | "bad_credential" | "unknown_account" | "account_locked" | "bad_otp" | "expired_otp" | "bad_second_factor"
+  | "bad_credential" | "unknown_account" | "account_locked" | "captcha_required" | "bad_otp" | "expired_otp" | "bad_second_factor"
   | "reset_refused" | "token_refused" | "sso_failed" | "forbidden" | "rate_limited" | "write_failed" | "invalid_input";
 export type RefusalCategory = "rate_limited" | "invalid_input";
 export type Scope = "identity" | "identity+refusals" | "all";
@@ -38,7 +39,6 @@ export declare const SCOPES: readonly Scope[];
 export declare const SUCCESSES: readonly Successes[];
 export declare const IDENTIFIER_MODES: readonly IdentifierMode[];
 export declare const WRITE_FAILURE_MODES: readonly WriteFailureMode[];
-export declare const DEFAULT_POLICIES: Readonly<Partial<Record<Flow, string>>>;
 export declare const DEFAULT_CHANNELS: readonly string[];
 export declare const LIMITS: Readonly<{ identifier: number; userAgent: number; minKeyBytes: number }>;
 
@@ -53,7 +53,7 @@ export declare function cutBytes(value: unknown, maxBytes: number): string;
 export declare function normaliseIdentifier(typed: unknown): string;
 export declare function keyBytes(key: unknown): number;
 
-/** The `identifierHasher` binding (owner 14; 08 and 12 use it). */
+/** The `identifierHasher` binding (owner 14; 08 and 12 use it). Pass the same object to 12's `createAuthThrottle`. */
 export interface IdentifierHasher { hash(typedIdentifier: string): Promise<string> }
 /** Fits `createSecretStore(...)` (26) as it is. */
 export interface SecretReader { read(name: string): Promise<string | Uint8Array> }
@@ -90,14 +90,6 @@ export declare function createMemoryEventBuffer(): EventBuffer & { size(): numbe
 export interface AuditWriter { write(event: AttemptEvent): Promise<unknown> }
 export interface AlertSink { raise(name: string, details?: Record<string, unknown>): unknown }
 export interface RedactionFilter { text(s: string): string }
-/**
- * 12's `rateLimiter`: `consume` is the shared contract. `failures` (the failure count for a key in the current window)
- * is proposed for R03; without it, pass `priorFailures` on the success yourself.
- */
-export interface RateLimiter {
-  consume(policyName: string, key: string): Promise<{ allowed: boolean; retryAfterSeconds?: number }>;
-  failures?(policyName: string, key: string): Promise<number> | number;
-}
 /** `auditContext.fromRequest(req, { publicRoute })` or `.forJob(...)` (13) fits as it is. */
 export interface AttemptContext {
   readonly actorId: string;
@@ -114,19 +106,17 @@ export interface AttemptInput {
   channel: string;
   /** The typed identifier. Hashed, never stored (D3). */
   identifier?: string | null;
-  /** Only when the account exists. */
+  /** Only when the account exists (12's result carries it). */
   accountId?: string | null;
   userAgent?: string | null;
-  /** On a success, when 12 has handed you the count. */
-  priorFailures?: number;
+  /** On a success: 12's `signin` result `priorFailures` (R03). */
+  priorFailures?: number | null;
   /** On a success: the account's type. Default "user". */
   actorType?: "user" | "staff";
 }
 export interface RecordResult {
   status: WriteStatus | "skipped";
-  /** 12 refused (or the counter was unknown): answer as 12 says (429 or the endpoint's lock response). */
-  limited: boolean;
-  retryAfterSeconds?: number;
+  /** The hash 12 counts on (undefined when no identifier was typed, or the key could not be read). */
   identifierHash?: string;
 }
 
@@ -135,8 +125,6 @@ export interface AttemptRecorder {
   recordRefusal(ctx: AttemptContext, input: {
     eventType: EventType; resourceType: string; resourceId?: string | null; subjectId?: string | null; category: RefusalCategory;
   }): Promise<{ status: WriteStatus | "skipped" }>;
-  recordLock(ctx: AttemptContext, input: { accountId: string; by: "automatic" | "staff" }): Promise<{ status: WriteStatus }>;
-  recordUnlock(ctx: AttemptContext, input: { accountId: string; by: "automatic" | "staff" }): Promise<{ status: WriteStatus }>;
   replay(): Promise<{ written: number; pending: number }>;
   pending(): number | Promise<number>;
 }
@@ -146,20 +134,16 @@ export declare function createAttemptRecorder(
     auditRecorder: AuditWriter;
     identifierHasher: IdentifierHasher;
     alertSink: AlertSink;
-    /** Required unless `policies` is empty (lockout off). */
-    rateLimiter?: RateLimiter;
     eventBuffer?: EventBuffer;
     redactionFilter?: RedactionFilter;
   },
   options: {
     purposeId: string;
-    serviceActorId?: string;
     scope?: Scope;
     successes?: Successes;
     identifiers?: IdentifierMode;
     onWriteFailure?: WriteFailureMode;
     maxBuffer?: number;
-    policies?: Readonly<Partial<Record<Flow, string>>>;
     channels?: readonly string[];
   },
 ): AttemptRecorder;

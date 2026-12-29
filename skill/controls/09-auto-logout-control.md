@@ -114,7 +114,7 @@ E examine, I interview (NIST SP 800-53A).
 | ID | Requirement | Level | Basis | Verified by |
 |---|---|---|---|---|
 | R18 | A warning appears before idle timeout, allowing at least 20 seconds to extend with a simple action, and the extension is confirmed by the server | MUST | S5 | T03, T16 |
-| R19 | Session ends are recorded through `auditRecorder` with canonical fields (see 13) and no raw session IDs: `auth.signout` for logout, `session.expire` for idle or absolute timeout, `session.terminate` for an end by the user, an admin or an account change. Sign-in events: see 14; refresh events: see 11; retention: see 15 | MUST | L3 | T17 |
+| R19 | Session ends are recorded through `auditRecorder` with canonical fields (see 13) and no raw session IDs: `auth.signout` for logout, `session.expire` for idle or absolute timeout, `session.terminate` for an end by the user, an admin or an account change, each with `endReason`. Sign-in events: see 14; refresh events: see 11; retention: see 15 | MUST | L3 | T17 |
 
 ## 6. Session record specification
 
@@ -160,7 +160,7 @@ Nothing leaves `Expired` or `Ended`: a new sign-in creates a new session.
    backend-for-frontend, see 11).
 6. **Refresh:** `tokenIssuer` calls `sessionStore` before every refresh, capped at `absoluteExpiresAt`.
 7. **Logout and termination:** logout, "end all sessions", `terminateAllFor` on account changes (07's role removal
-   calls it), the sessions list with `authorizationGuard` for staff ending another person's session, and D5 SSO logout.
+   calls it, naming the admin), the sessions list with `authorizationGuard` for staff ending another person's session, and D5 SSO logout.
 8. **Warning and records:** the accessible client warning with a server-confirmed extend; session ends through
    `auditRecorder`, with `requestId` and `sourceAddress` from `auditContext`.
 9. **Tests:** turn each T-case in §9 into a test that keeps its T-ID. Report each R-ID as Met, Partly met or Not met.
@@ -231,7 +231,7 @@ Cases marked "unit" are implemented in `../utilities/session/session.test.mjs`.
 | T14 | R16 | Open the "your sessions" page and end one session; sign in twice as staff | The list shows the live sessions and the ended one fails; the second staff sign-in follows D4 | T, unit and end to end |
 | T15 | R17 | Send a back-channel logout from the provider (where D5 applies) | The local session ends | T, unit and end to end |
 | T16 | R18 | Let the warning appear; use it by keyboard and screen reader; press "continue" after the server has expired the session | Accessible; at least 20 s to act; "continue" after expiry is refused | T unit, rendered UI and I |
-| T17 | R19 | Log out, let a session time out and end one from the sessions list; read the audit records | `auth.signout`, `session.expire` and `session.terminate` with canonical fields and no raw session IDs | T, unit |
+| T17 | R19 | Log out, let a session time out and end one from the sessions list; read the audit records | `auth.signout`, `session.expire` and `session.terminate` with canonical fields, `endReason` and no raw session IDs | T, unit |
 
 ## 10. Audit evidence
 

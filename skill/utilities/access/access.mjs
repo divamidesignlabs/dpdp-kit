@@ -403,7 +403,8 @@ export function createAuthorizationGuard(deps) {
  * @param {{ write(tx: any, event: object): any }} deps.auditRecorder  inside the role-change transaction
  * @param {string} deps.securityPurposeId  purposeRegister id for access control, the purposeId of role events
  * @param {{ raise(name: string, details?: object): any }} deps.alertSink
- * @param {{ terminateAllFor(actorId: string): any }} deps.sessionStore  ends every session of a person (D4)
+ * @param {{ terminateAllFor(actorId: string, options?: { ctx?: object }): any }} deps.sessionStore  ends every session
+ *        of a person (D4); the admin is passed as `ctx`, so the session records name who removed the role
  * @param {{ now(): Date }} deps.clockSource
  * @param {boolean} [deps.secondApprover]  D5: privileged roles need a second approver (default true)
  */
@@ -415,6 +416,10 @@ export function createRoleAdmin(deps) {
   const catalogue = authorizationGuard.catalogue;
   for (const p of Object.values(ROLE_PERMISSIONS))
     if (!catalogue.permission(p)) throw new Error(`permission catalogue must define ${p} (with event: null)`);
+
+  /** 09's terminateAllFor, with the admin as the actor of its session.terminate records. */
+  const endSessions = (targetId, actorId, actorType, ctx) => sessionStore.terminateAllFor(targetId,
+    { ctx: { actorId, actorType, ...defined({ requestId: ctx.requestId, sourceAddress: ctx.sourceAddress }) } });
 
   const roleOrThrow = (roleId) => {
     const role = catalogue.role(roleId);
@@ -447,7 +452,7 @@ export function createRoleAdmin(deps) {
     });
     if (changed && role.privileged)                                                                       // R20
       await alertSink.raise("privileged-role-change", { change, roleId: role.id, actorId, subjectId: targetId });
-    if (changed && change === "revoke") await sessionStore.terminateAllFor(targetId);                    // R17, D4
+    if (changed && change === "revoke") await endSessions(targetId, actorId, actorType, ctx);              // R17, D4
     return changed;
   }
 
@@ -497,7 +502,7 @@ export function createRoleAdmin(deps) {
         const role = catalogue.role(roleId) ?? { id: roleId, privileged: true, permissions: [] };   // unknown: treat as privileged
         if (await apply("revoke", { actorId: d.actorId, actorType: d.actorType, targetId, role, ctx })) revoked.push(roleId);
       }
-      if (!revoked.length) await sessionStore.terminateAllFor(targetId);
+      if (!revoked.length) await endSessions(targetId, d.actorId, d.actorType, ctx);
       return { revoked };
     },
   };

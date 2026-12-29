@@ -30,12 +30,15 @@ export const ACTOR_TYPES = Object.freeze(["user", "staff", "service", "system"])
 /** The only actorId allowed with actorType "system": a write nobody could be named for (R14). */
 export const UNATTRIBUTED = "unattributed";
 /**
- * actorId for a request with no session on a public route (07's D3 list): a failed sign-in or recovery, a refused
- * sign-up. Always actorType "user", never a success, never alerted. A real unattributable write stays system.
+ * actorId for a request with no session on a public route (07's D3 list): a failed sign-in, recovery or token refresh,
+ * a refused sign-up, and a rate-limit or CSRF refusal. Always actorType "user", never a success, never alerted. A real
+ * unattributable write stays system.
  */
 export const ANONYMOUS = "anonymous";
-/** The only events an anonymous actor may have, and only with outcome failure or denied. */
-export const ANONYMOUS_EVENT_TYPES = Object.freeze(["auth.signin", "auth.recovery", "data.create"]);
+/** The events an anonymous actor may have with outcome failure or denied (data.create: the sign-up resource only). */
+export const ANONYMOUS_EVENT_TYPES = Object.freeze(["auth.signin", "auth.recovery", "token.refresh", "data.create"]);
+/** Any event may also be an anonymous `denied` with one of these failureCategory values (12, 10): a public refusal. */
+export const ANONYMOUS_DENIAL_CATEGORIES = Object.freeze(["rate_limited", "csrf_*"]);
 /** Default resourceType of the account record: the only one an anonymous data.create (a refused sign-up) may carry. */
 export const ANONYMOUS_SIGNUP_RESOURCE = "account";
 
@@ -48,8 +51,10 @@ export const SERVER_FIELDS = Object.freeze(["eventId", "at"]);
 /** Optional fields from conventions.md, none holding personal data. */
 export const OPTIONAL_FIELDS = Object.freeze([
   "changedFields", "failureCategory", "priorFailures", "userAgent", "identifierHash", "exportManifestId",
-  "oldRoles", "newRoles", "requestedBy", "rightsRequestId", "dataClasses",
+  "oldRoles", "newRoles", "requestedBy", "rightsRequestId", "dataClasses", "endReason",
 ]);
+/** Events that may carry endReason: why a session ended (09). */
+export const SESSION_END_EVENT_TYPES = Object.freeze(["session.expire", "session.terminate", "auth.signout"]);
 /** Events that may carry oldRoles, newRoles and requestedBy (07). */
 export const ROLE_EVENT_TYPES = Object.freeze(["role.assign", "role.revoke"]);
 /** List, search and export fields for D1: the filter (keys only by default), the row count and who was returned. */
@@ -133,6 +138,17 @@ const nullableId = (event, f) => {
   return v;
 };
 
+/** The anonymous rule (R12): user, never a success, and an event a request with no session may have. */
+function anonymousAllowed(event, signupResourceType) {
+  if (event.actorType !== "user" || event.outcome === "success") return false;
+  const c = event.failureCategory;
+  if (event.outcome === "denied" && typeof c === "string"
+      && ANONYMOUS_DENIAL_CATEGORIES.some((x) => (x.endsWith("*") ? c.startsWith(x.slice(0, -1)) && c.length > x.length - 1 : c === x)))
+    return true;
+  if (!ANONYMOUS_EVENT_TYPES.includes(event.eventType)) return false;
+  return event.eventType !== "data.create" || event.resourceType === signupResourceType;
+}
+
 /**
  * Build the record from allow-listed keys only, so a spread request body cannot add fields or replace server-set
  * ones. Throws `invalid_audit_event` (500) for anything outside the canonical and optional fields.
@@ -156,9 +172,8 @@ export function buildRecord(event, { requirePurposeId = true, redact = (s) => s,
   if (!isId(event.actorId)) throw invalid("actorId must be an opaque ID from the server session or service credential");
   if ((event.actorType === "system") !== (event.actorId === UNATTRIBUTED))
     throw invalid(`actorType system is only for actorId "${UNATTRIBUTED}", and "${UNATTRIBUTED}" only for system`);
-  if (event.actorId === ANONYMOUS && (event.actorType !== "user" || event.outcome === "success" || !ANONYMOUS_EVENT_TYPES.includes(event.eventType)
-      || (event.eventType === "data.create" && event.resourceType !== signupResourceType)))
-    throw invalid(`actorId "${ANONYMOUS}" is only for a failed or denied auth.signin, auth.recovery, or data.create of resourceType "${signupResourceType}" (sign-up), by actorType user on a public route`);
+  if (event.actorId === ANONYMOUS && !anonymousAllowed(event, signupResourceType))
+    throw invalid(`actorId "${ANONYMOUS}" is only for a failed or denied auth.signin, auth.recovery, token.refresh, or data.create of resourceType "${signupResourceType}" (sign-up), or a denied event with failureCategory rate_limited or csrf_*, by actorType user on a public route`);
   r.actorId = event.actorId;
   r.actorType = event.actorType;
   r.subjectId = nullableId(event, "subjectId");
@@ -198,6 +213,11 @@ export function buildRecord(event, { requirePurposeId = true, redact = (s) => s,
   if (event.rightsRequestId !== undefined) r.rightsRequestId = nullableId(event, "rightsRequestId");
   // The data classes (dataInventory ids) the action touched. 17 derives "last processed" per class from these
   // (processingLogFromAudit in ../erasure/); conventions.md lists which events count as processing.
+  if (event.endReason !== undefined) {                                                                  // 09 R19
+    if (!SESSION_END_EVENT_TYPES.includes(r.eventType)) throw invalid("endReason belongs on session.expire, session.terminate and auth.signout only");
+    if (typeof event.endReason !== "string" || !TOKEN.test(event.endReason)) throw invalid("endReason must be a short lowercase code (see 09)");
+    r.endReason = event.endReason;
+  }
   if (event.dataClasses !== undefined) {
     const dc = event.dataClasses;
     if (!Array.isArray(dc) || dc.length > LIMITS.dataClasses || !dc.every(isId))

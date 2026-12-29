@@ -102,7 +102,7 @@ E examine, I interview (NIST SP 800-53A).
 | R16 | A CAPTCHA-required reply uses the endpoint's normal failure status with `captchaRequired: true` | MUST | P1 | T15 |
 | R17 | An address-level refusal returns `429` with `Retry-After` set to the true remaining wait and `Cache-Control: no-store` | MUST | S4 | T06 |
 | R18 | A forgotten-password request never locks the account | MUST | S3 | T13 |
-| R19 | When an existing account is locked or a staff member unlocks it, the owner is told through `notifier` on a registered channel, with a recovery path; the sign-in response stays unchanged. The event itself: see 14 | MUST | P1 | T12 |
+| R19 | When an existing account is locked or a staff member unlocks it, the owner is told through `notifier` on a registered channel, with a recovery path; the sign-in response stays unchanged. The `auth.lock` / `auth.unlock` record: R27 | MUST | P1 | T12 |
 
 ### 5.4 Abuse signals and resources
 
@@ -120,7 +120,7 @@ E examine, I interview (NIST SP 800-53A).
 | R24 | Limits also apply on every path that reaches a service without the gateway, and no caller-supplied header can switch a limit or timeout off | MUST | P1 | T07 |
 | R25 | Limit values live in configuration, are changed only by authorised staff with each change logged as `config.change`, and are checked against a documented minimum and maximum | MUST | P1, L4 | T21 |
 | R26 | An exemption (default: health checks only) names the caller and reason and keeps its own limit | MUST | P1 | T22 |
-| R27 | Locks and unlocks are logged as `auth.lock` and `auth.unlock` through `auditRecorder`, and refusals as the endpoint's base event with `outcome: failure` (fields and categories: see 14), with no identifier in clear and times from `clockSource`. Alert thresholds: see 16. Retention: see 15 | MUST | L4 | T20 |
+| R27 | Locks and unlocks are logged as `auth.lock` and `auth.unlock` through `auditRecorder`, and refusals as the endpoint's base event with `outcome: failure` or `denied` (fields, categories and which outcome: see 14), with no identifier in clear and times from `clockSource`. Alert thresholds: see 16. Retention: see 15 | MUST | L4 | T20 |
 
 ## 6. Configuration baseline
 
@@ -187,17 +187,19 @@ import { createRateLimiter, createClientAddressResolver, createAuthThrottle, toH
 export const clientAddressResolver = createClientAddressResolver({ trustedProxies: ["10.0.0.0/8"] });  // your proxies
 export const rateLimiter = createRateLimiter({ store: counterStore, clockSource, alertSink, authorizationGuard, auditRecorder },
   { policies: rateLimitPolicies, securityPurposeId: "security-monitoring" });                         // D1-D4 answers
-const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier, notifier,
-  auditRecorder, alertSink, clockSource, authorizationGuard }, { securityPurposeId: "security-monitoring", captchaDown: "closed" });
+const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier, notifier,   // 14's hasher,
+  auditRecorder, alertSink, clockSource, authorizationGuard }, { securityPurposeId: "security-monitoring", captchaDown: "closed" });   // the same object 14 uses
 
 export async function postLogin(req, res) {
   try {
     const ctx = auditContext.fromRequest(req, { publicRoute: true });
     const out = await authThrottle.signin(req, { identifier: req.body.identifier, captchaToken: req.body.captchaToken },
       () => verifyCredentials(req.body.identifier, req.body.password), ctx);  // { ok, accountId }; same timing if unknown
-    await recordAttempt(req, out.failureCategory);                            // 14; never put the category in the reply
+    await attempts.record(ctx, out.status === 200                             // 14 records 12's result; 14 counts nothing
+      ? { flow: "signin", channel: "web", identifier: req.body.identifier, outcome: "success", accountId: out.accountId, priorFailures: out.priorFailures }
+      : { flow: "signin", channel: "web", identifier: req.body.identifier, outcome: "failure", category: out.failureCategory, accountId: out.accountId });
     if (out.status === 200) return startSession(req, res, out.accountId);
-    res.status(out.status).set(out.headers ?? {}).json(out.body);            // one 401 shape, or 429 with Retry-After
+    res.status(out.status).set(out.headers ?? {}).json(out.body);            // one 401 shape, or 429; never failureCategory or accountId
   } catch (error) {
     const { status, headers, body } = toHttp(error);                          // 503 when the store or CAPTCHA is down
     res.status(status).set(headers).json(body);
@@ -243,7 +245,7 @@ Cases marked "unit" are implemented in `../utilities/ratelimit/ratelimit.test.mj
 | T17 | R21 | Ask for a page above the cap; start a second export while one runs; send a request that runs past the time cap | Clamped; refused until the first ends; the request is cut off | T unit, E (time cap) |
 | T18 | R22 | List each paid message provider and its account settings | Each has a spend cap or a billing alert | E |
 | T19 | R23 | Stop the counter store; make it slower than the bounded wait; count through two instances | Guarded policies refused and others allowed per D4, one alert; refused within the bound; counters shared | T, unit |
-| T20 | R27 | Lock and unlock an account; make the audit write fail at a lock; read the records and 14's refusal lines | `auth.lock` and `auth.unlock` with the security purpose, `identifierHash` and `at` from `clockSource`; the lock holds and an alert fires; refusal lines use base types with `outcome: failure`; no identifier in clear | T, unit and end to end (14's lines) |
+| T20 | R27 | Lock and unlock an account; make the audit write fail at a lock; read the records and 14's refusal lines | `auth.lock` and `auth.unlock` with the security purpose, `identifierHash` and `at` from `clockSource`; the lock holds and an alert fires; refusal lines use base types with `outcome: failure` or `denied` as 14 sets them; no identifier in clear | T, unit and end to end (14's lines) |
 | T21 | R25 | Change a limit as a non-admin; as an admin outside min/max, and with an unknown field; then a valid change | 403; 400 twice; applied and logged as `config.change` | T, unit |
 | T22 | R26 | Configure an exemption without caller and reason, and without a limit; then a health-check exemption | Refused twice; it keeps its own limit | T, unit |
 | T23 | R20 | Fail one identifier from 10 addresses; raise the failure ratio; sign in with a breached password | Each raises the alert 16 defines | T, end to end |

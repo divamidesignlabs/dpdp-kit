@@ -1,6 +1,6 @@
 // Shared binding shapes (../reference/conventions.md, "Standard calls"), declared once. Types only: no utility imports
-// anything at run time. 03, 17, 18 and 19 re-export these from their own .d.mts, so a host writes one
-// `processorNotifier` and one `disclosureLog` and passes the same object to each. Copying a utility into a project?
+// anything at run time. 03, 12, 17, 18, 19 and 31 re-export these from their own .d.mts, so a host writes one
+// `processorNotifier`, one `disclosureLog` and one `rateLimiter` and passes the same object to each. Copying a utility into a project?
 // Copy this file beside its folder too (the .d.mts files import it as `../shared-bindings.mjs`).
 
 /** What every processorNotifier call returns. "Not confirmed" is `confirmed: false`, never a throw; a throw is a transport error. */
@@ -49,4 +49,70 @@ export interface DisclosureRow {
 }
 export interface DisclosureLog {
   forSubject(subjectId: string): Promise<readonly DisclosureRow[]> | readonly DisclosureRow[];
+}
+
+// ---- rateLimiter (owner 12) ----------------------------------------------------------------------------------------
+
+/** A number, or a `"TBD — owner"` string while the team has not decided (the limiter then runs provisional). */
+export type PolicyNumber = number | `TBD${string}`;
+export type RateLimitAlgorithm = "sliding-window" | "token-bucket";
+/** One rate-limit policy as configured. Counts are per key within `windowSeconds`. */
+export interface PolicyInput {
+  algorithm?: RateLimitAlgorithm;
+  limit?: PolicyNumber;
+  windowSeconds?: number;
+  /** signin: how long a lock lasts. */
+  lockSeconds?: number;
+  /** signin: failures for one identifier after which CAPTCHA is required. */
+  captchaAfter?: number;
+  /** signin and otp-send: the per-address (or IPv6 /64) limit. */
+  addressLimit?: PolicyNumber;
+  /** signin: distinct identifiers failing from one address that count as credential stuffing. */
+  stuffingIdentifiers?: number;
+  /** otp-verify: lifetime of one code. */
+  codeLifetimeSeconds?: number;
+  /** export: how many may run at once per key. */
+  concurrent?: number;
+  captcha?: "always" | "after" | "never";
+  /** What the policy counts, for the route inventory. */
+  key?: string;
+  /** A non-standard policy is an exemption: it names who uses it and why, and keeps its own limit. */
+  exemption?: { caller: string; reason: string };
+}
+/** A resolved policy: every TBD replaced by its provisional number. */
+export interface Policy extends PolicyInput {
+  readonly algorithm: RateLimitAlgorithm;
+  readonly limit: number;
+  readonly windowSeconds: number;
+  readonly addressLimit?: number;
+}
+export type PolicyTable = Record<string, Policy>;
+export interface ProvisionalEntry { policy: string; field: string; value: number; from: "api-anon" | "api-user" }
+/** `consume`'s answer: refuse with 429 when `allowed === false`. */
+export interface ConsumeResult { allowed: boolean; retryAfterSeconds?: number }
+export interface PeekResult { count: number; distinct: number; retryAfterSeconds: number; lockedForSeconds: number }
+export type LimitField = "limit" | "windowSeconds" | "lockSeconds" | "captchaAfter" | "addressLimit" | "stuffingIdentifiers"
+  | "codeLifetimeSeconds" | "concurrent";
+
+/**
+ * The one `rateLimiter` binding (owner 12; `createRateLimiter(...)` returns it). `consume(policyName, key)` is the
+ * call every other control uses (18, 19, 31): they take `Pick<RateLimiter, "consume">`, so a host may pass the full
+ * object or a `{ consume }` of its own. The other methods are 12's sign-in, OTP and export flows.
+ */
+export interface RateLimiter {
+  /** 400 for an empty or over-long key; 503 when the counter store fails on a guarded policy (12 D4). */
+  consume(policyName: string, key: string, options?: { limit?: number; cost?: number }): Promise<ConsumeResult>;
+  record(policyName: string, key: string, options?: { member?: string | null }): Promise<{ count: number; distinct: number }>;
+  peek(policyName: string, key: string, options?: { limit?: number }): Promise<PeekResult>;
+  reset(policyName: string, key: string): Promise<void>;
+  lock(policyName: string, key: string, seconds?: number): Promise<{ lockedUntil: string } | undefined>;
+  unlock(policyName: string, key: string): Promise<void>;
+  acquire(policyName: string, key: string, options?: { leaseSeconds?: number }): Promise<{ acquired: boolean; release(): Promise<void> }>;
+  /** Authorised staff only (`rate-limit:configure`); checked against BOUNDS; logged as config.change. */
+  configure(actor: string | { id: string; type?: "user" | "staff" | "service" | "system" }, policyName: string,
+    changes: Partial<Record<LimitField, number>>, ctx?: { requestId?: string; sourceAddress?: string | null }): Promise<Policy>;
+  policy(name: string): Policy;
+  policies(): PolicyTable;
+  /** Policy values running on a provisional number because the control has no default (`"TBD — owner"`). */
+  readonly provisional: ProvisionalEntry[];
 }

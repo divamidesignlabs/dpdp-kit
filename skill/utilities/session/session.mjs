@@ -21,7 +21,7 @@ export const DEFAULT_MAX_SESSIONS = Object.freeze({ user: null, staff: 1 });
 export const SESSION_COOKIE = "__Host-sid";
 /** 32 random bytes = 256 bits, above the 128-bit floor (R09). */
 export const SESSION_ID_BYTES = 32;
-/** Why a session ended. Stored on the row; the audit record says it by event type (R19). */
+/** Why a session ended. Stored on the row and sent as `endReason` on the audit record (R19). */
 export const END_REASONS = Object.freeze(["logout", "idle", "absolute", "user", "admin", "account-change", "idp-logout", "replaced"]);
 /** Sent with every logout and timeout response (R13). */
 export const END_HEADERS = Object.freeze({
@@ -227,9 +227,9 @@ export function createSessions(deps, options = {}) {
   async function record(events) {
     for (const e of events) { try { await auditRecorder.write(e); } catch { /* the recorder alerted */ } }
   }
-  const event = (eventType, actor, row, ctx) => ({
+  const event = (eventType, actor, row, ctx, endReason) => ({
     eventType, outcome: "success", actorId: actor.actorId, actorType: actor.actorType, subjectId: row.actorId,
-    resourceType: "session", resourceId: row.sessionRef, purposeId: securityPurposeId,                 // never the raw ID
+    resourceType: "session", resourceId: row.sessionRef, purposeId: securityPurposeId, endReason,      // never the raw ID
     ...(isId(ctx?.requestId) ? { requestId: ctx.requestId } : {}),
     ...(typeof ctx?.sourceAddress === "string" ? { sourceAddress: ctx.sourceAddress } : {}),
   });
@@ -263,7 +263,7 @@ export function createSessions(deps, options = {}) {
     if (!row || row.endedAt !== null) return { error: ended("no_session", "sign in to continue") };
     const why = expiredBy(row, at);
     if (why) {
-      if (await adapter.end(tx, row.sessionKey, { endedAt: at, endReason: why })) events.push(event("session.expire", service, row, ctx));
+      if (await adapter.end(tx, row.sessionKey, { endedAt: at, endReason: why })) events.push(event("session.expire", service, row, ctx, why));
       return { error: ended("session_expired", "your session has ended, please sign in again") };
     }
     return { row };
@@ -313,7 +313,7 @@ export function createSessions(deps, options = {}) {
         if (cap !== null) {
           const live = (await adapter.activeFor(tx, actorId)).sort((a, b) => a.createdAt - b.createdAt);
           for (const old of live.slice(0, Math.max(0, live.length - cap + 1)))
-            if (await adapter.end(tx, old.sessionKey, { endedAt: at, endReason: "replaced" })) events.push(event("session.terminate", service, old, ctx));
+            if (await adapter.end(tx, old.sessionKey, { endedAt: at, endReason: "replaced" })) events.push(event("session.terminate", service, old, ctx, "replaced"));
         }
         const row = { sessionKey: sessionKeyOf(sessionId), sessionRef: String(idFactory()), actorId, actorType, createdAt: at,
           absoluteExpiresAt: at + timeouts[actorType].absoluteMs, lastActivityAt: at, endedAt: null, endReason: null };
@@ -344,7 +344,7 @@ export function createSessions(deps, options = {}) {
       return run("logout", async (tx, at, events) => {
         const row = typeof sessionId === "string" && SESSION_ID.test(sessionId) ? await adapter.byKey(tx, sessionKeyOf(sessionId)) : null;
         const did = row ? await adapter.end(tx, row.sessionKey, { endedAt: at, endReason: "logout" }) : false;
-        if (did) events.push(event("auth.signout", row, row, ctx));
+        if (did) events.push(event("auth.signout", row, row, ctx, "logout"));
         return { ended: did, headers: END_HEADERS, redirectTo: logoutRedirect };
       }, END_HEADERS);
     },
@@ -374,16 +374,17 @@ export function createSessions(deps, options = {}) {
           await authorizationGuard.require({ id: ctx.actorId, type: ctx.actorType }, "session:terminate", row.actorId,
             { ...(isId(ctx.requestId) ? { requestId: ctx.requestId } : {}), sourceAddress: ctx.sourceAddress ?? null });
         }
-        await adapter.end(tx, row.sessionKey, { endedAt: at, endReason: self ? "user" : "admin" });
-        events.push(event("session.terminate", { actorId: ctx.actorId, actorType: ctx.actorType }, row, ctx));
+        const endReason = self ? "user" : "admin";
+        await adapter.end(tx, row.sessionKey, { endedAt: at, endReason });
+        events.push(event("session.terminate", { actorId: ctx.actorId, actorType: ctx.actorType }, row, ctx, endReason));
         return { ended: true };
       });
     },
 
     /**
      * End every session and with it every refresh of a person (R15, R17): account disabled, password or factor
-     * changed, role removed (07 calls it with the actorId only), or a back-channel logout from the identity provider
-     * (`reason: "idp-logout"`, D5). The events name `ctx`'s actor when given, otherwise the session service.
+     * changed, role removed (07's roleAdmin passes the admin as `ctx`), or a back-channel logout from the identity
+     * provider (`reason: "idp-logout"`, D5). The events name `ctx`'s actor when given, otherwise the session service.
      */
     async terminateAllFor(actorId, { reason = "account-change", ctx } = {}) {
       if (!isId(actorId)) throw new SessionError(400, "bad_actor", "actorId must be an opaque ID");
@@ -392,7 +393,7 @@ export function createSessions(deps, options = {}) {
       return run("terminate-all", async (tx, at, events) => {
         let count = 0;
         for (const row of await adapter.activeFor(tx, actorId))
-          if (await adapter.end(tx, row.sessionKey, { endedAt: at, endReason: reason })) { count += 1; events.push(event("session.terminate", actor, row, ctx)); }
+          if (await adapter.end(tx, row.sessionKey, { endedAt: at, endReason: reason })) { count += 1; events.push(event("session.terminate", actor, row, ctx, reason)); }
         return { ended: count };
       });
     },

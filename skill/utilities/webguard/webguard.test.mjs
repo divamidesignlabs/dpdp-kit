@@ -367,4 +367,10 @@ test("T25 with the real auditRecorder and auditContext (default options), a CSRF
   assert.equal(adapter.records().length, 1);
   assert.equal(eventLogger.lines[0].f.failureCategory, "csrf_origin");
   assert.equal(eventLogger.lines[0].f.actorId, "unattributed");
+  // A public route (auditContext publicRoute: true): user / anonymous, which 13 accepts for a csrf_* denial and does not alert.
+  await assert.rejects(csrfGuard.verify(anon, anon.session, auditContext.fromRequest(anon, { publicRoute: true })), refused(403));
+  assert.equal(adapter.records().length, 2);
+  assert.deepEqual([adapter.records()[1].actorId, adapter.records()[1].actorType, adapter.records()[1].failureCategory], ["anonymous", "user", "csrf_origin"]);
+  assert.equal(eventLogger.lines.length, 1);
+  assert.equal(alertSink.alerts.length, 0);
 });

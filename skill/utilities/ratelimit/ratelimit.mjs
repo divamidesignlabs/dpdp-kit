@@ -74,6 +74,9 @@ export function toHttp(error) {
       body: { error: error.code, message: error.message } };
   if (Number.isInteger(error?.status) && error.status >= 400 && error.status < 500)
     return { status: error.status, headers: {}, body: { error: error.code ?? "request_refused", message: error.message } };
+  if (error?.status === 503)                // another utility's outage (e.g. 14 D4 "closed"): stays 503, generic text
+    return { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "30" },
+      body: { error: typeof error.code === "string" ? error.code : "service_unavailable", message: "The service is busy. Please try again shortly." } };
   return { status: 500, headers: {}, body: { error: "internal_error", message: "Something went wrong. Please try again." } };
 }
 
@@ -488,7 +491,8 @@ export function createAuthThrottle(deps, options = {}) {
   if (!["closed", "degraded"].includes(captchaDown)) throw new Error("captchaDown must be closed or degraded (D7)");
   const alert = async (name, details) => { try { await alertSink.raise(name, details); } catch { /* never changes the answer */ } };
   const now = () => clockSource.now();
-  const failed = (captchaRequired, failureCategory) => ({ status: 401, body: { ...SIGNIN_FAILED, captchaRequired }, failureCategory });
+  const failed = (captchaRequired, failureCategory, accountId = null) => ({ status: 401, body: { ...SIGNIN_FAILED, captchaRequired },
+    failureCategory, accountId });                                          // failureCategory and accountId: for 14 only
   const half = (n, degraded) => (degraded ? Math.max(1, Math.floor(n / 2)) : n);
 
   function addressOf(req) {
@@ -515,8 +519,9 @@ export function createAuthThrottle(deps, options = {}) {
 
   /**
    * One sign-in attempt. `verify()` checks the credentials (same timing for unknown identifiers) and returns
-   * `{ ok, accountId }`; accountId is null when no account has this identifier. Returns `{ status: 200, accountId }`,
-   * the one failure answer (401, R15) or a 429 refusal for the address (R12, R17), plus `failureCategory` for 14.
+   * `{ ok, accountId }`; accountId is null when no account has this identifier. Returns `{ status: 200, accountId,
+   * priorFailures }`, the one failure answer (401, R15) or a 429 refusal for the address (R12, R17), plus
+   * `failureCategory` and `accountId` for 14's record (never for the reply).
    */
   async function signin(req, { identifier, captchaToken } = {}, verify, ctx = {}) {
     const p = rateLimiter.policy("signin");
@@ -524,7 +529,7 @@ export function createAuthThrottle(deps, options = {}) {
     const idHash = await identifierHasher.hash(String(identifier ?? ""));   // R02: account or not, one normal form
     const idKey = `id:${idHash}`;
     const addr = await rateLimiter.peek("signin", addrKey, { limit: p.addressLimit });
-    if (addr.count >= p.addressLimit) return { ...tooManyRequests(addr.retryAfterSeconds, now()), failureCategory: "rate_limited" };   // R12
+    if (addr.count >= p.addressLimit) return { ...tooManyRequests(addr.retryAfterSeconds, now()), failureCategory: "rate_limited", accountId: null };   // R12
     const id = await rateLimiter.peek("signin", idKey);
     if (id.lockedForSeconds > 0) return failed(true, "account_locked");     // R15: looks like a wrong password
     const stuffing = addr.distinct >= p.stuffingIdentifiers;                // R09: CAPTCHA on every attempt from it
@@ -535,13 +540,13 @@ export function createAuthThrottle(deps, options = {}) {
       degraded = c === "degraded";
       if (degraded && addr.count >= half(p.addressLimit, true)) {           // R10: D7 halves the limits
         const again = await rateLimiter.peek("signin", addrKey, { limit: half(p.addressLimit, true) });
-        return { ...tooManyRequests(again.retryAfterSeconds, now()), failureCategory: "rate_limited" };
+        return { ...tooManyRequests(again.retryAfterSeconds, now()), failureCategory: "rate_limited", accountId: null };
       }
     }
     const result = await verify();
     if (result?.ok === true) {
       await rateLimiter.reset("signin", idKey);                             // R02: a success resets the identifier counter
-      return { status: 200, accountId: result.accountId };
+      return { status: 200, accountId: result.accountId, priorFailures: id.count };   // 14 R03: the count before the reset
     }
     const accountId = result?.accountId ?? null;
     const after = await rateLimiter.record("signin", idKey);                // R02: failures only
@@ -554,7 +559,8 @@ export function createAuthThrottle(deps, options = {}) {
         resourceType: "account", resourceId: accountId, purposeId: securityPurposeId, identifierHash: idHash, priorFailures: after.count,
         requestId: ctx.requestId ?? null, sourceAddress: ctx.sourceAddress ?? null });
     }
-    return failed(addrAfter.distinct >= p.stuffingIdentifiers || after.count >= p.captchaAfter, accountId ? "bad_credential" : "unknown_account");
+    return failed(addrAfter.distinct >= p.stuffingIdentifiers || after.count >= p.captchaAfter, accountId ? "bad_credential" : "unknown_account",
+      accountId);
   }
 
   /** R19, R27: staff unlock. Needs `unlockPermission`; tells the owner and writes auth.unlock. */

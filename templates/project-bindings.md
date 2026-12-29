@@ -44,6 +44,8 @@ Verified against: <branch>, <date>
 | `roleStore` | |
 | `scopeResolver` | |
 | `sessionStore` | |
+| `sessionGuard` | |
+| `timeoutConfig` | |
 | `tokenIssuer` | |
 | `tokenValidator` | |
 | `secretStore` | |
@@ -52,6 +54,10 @@ Verified against: <branch>, <date>
 | `clientAddressResolver` | |
 | `identifierHasher` | |
 | `captchaVerifier` | |
+| `csrfGuard` | |
+| `securityHeaders` | |
+| `htmlSanitizer` | |
+| `urlGuard` | |
 | `auditRecorder` | |
 | `auditContext` | |
 | `eventLogger` | |
@@ -265,18 +271,14 @@ Gaps:
 
 ## 09 Auto Logout
 
-Applies when: The product has signed-in sessions (browser, mobile or API).
+Applies when: The product has signed-in sessions (browser, mobile or API)
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `sessionStore`, `tokenIssuer`, `eventLogger`, `alertSink`, `clockSource`
+Shared: `sessionStore`, `sessionGuard`, `timeoutConfig`, `tokenIssuer`, `auditRecorder`, `auditContext`, `authorizationGuard`, `alertSink`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `sessionGuard` | |
-| `timeoutConfig` | |
 
 Decisions:
 - D1 Timeout values: 
@@ -293,16 +295,12 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `eventLogger`, `redactionFilter`
+Shared: `htmlSanitizer`, `urlGuard`, `securityHeaders`, `csrfGuard`, `eventLogger`, `redactionFilter`, `auditRecorder`, `auditContext`, `alertSink`, `clockSource`
 
 | Binding | Use in this repo |
 |---|---|
 | `dataAccessLayer` | |
 | `inputValidator` | |
-| `htmlSanitizer` | |
-| `urlGuard` | |
-| `securityHeaders` | |
-| `csrfGuard` | |
 
 Decisions:
 - D1 Sort and filter names from a request: 
@@ -344,7 +342,7 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `rateLimiter`, `clientAddressResolver`, `identifierHasher`, `captchaVerifier`, `notifier`, `eventLogger`, `alertSink`, `clockSource`
+Shared: `rateLimiter`, `clientAddressResolver`, `identifierHasher`, `captchaVerifier`, `notifier`, `authorizationGuard`, `auditRecorder`, `auditContext`, `alertSink`, `clockSource`
 
 
 Decisions:
@@ -383,7 +381,7 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `eventLogger`, `identifierHasher`, `secretStore`, `clientAddressResolver`, `redactionFilter`, `rateLimiter`, `alertSink`, `clockSource`
+Shared: `auditRecorder`, `auditContext`, `identifierHasher`, `secretStore`, `clientAddressResolver`, `redactionFilter`, `alertSink`, `clockSource`
 
 | Binding | Use in this repo |
 |---|---|

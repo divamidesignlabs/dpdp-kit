@@ -41,6 +41,10 @@ dpdp-kit/
   skill/utilities/corrections/   control 18 utility: corrections with review, history and propagation
   skill/utilities/export/        control 19 utility: access summary and "download my data"
   skill/utilities/requests/      control 31 utility: requestRegister (intake, identity check, deadlines)
+  skill/utilities/session/       control 09 utility: sessionStore and sessionGuard (timeouts, logout, end all)
+  skill/utilities/webguard/      control 10 utility: csrfGuard, securityHeaders, sql tag, input and output helpers
+  skill/utilities/ratelimit/     control 12 utility: rateLimiter, clientAddressResolver, sign-in and OTP flows
+  skill/utilities/attempts/      control 14 utility: identifierHasher and the failed-attempt recorder
   skill/controls/db/DB-NN-*.md    database controls (DB-01–28), index in skill/controls/db/README.md
   skill/reference/dpdp-law.md    Act and Rules provisions the controls cite (official text)
   skill/reference/conventions.md owner of each rule, shared binding names, default values

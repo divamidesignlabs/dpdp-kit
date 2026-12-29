@@ -2,6 +2,14 @@
 // Keep in step with ratelimit.mjs. ratelimit.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
+import type {
+  ConsumeResult, LimitField, PeekResult, Policy, PolicyInput, PolicyNumber, PolicyTable, ProvisionalEntry, RateLimitAlgorithm, RateLimiter,
+} from "../shared-bindings.mjs";
+/** The rateLimiter shapes are declared once in ../shared-bindings.d.mts (18, 19 and 31 take the same object). */
+export type {
+  ConsumeResult, LimitField, PeekResult, Policy, PolicyInput, PolicyNumber, PolicyTable, ProvisionalEntry, RateLimitAlgorithm, RateLimiter,
+};
+
 export type ActorType = "user" | "staff" | "service" | "system";
 
 // ---- Policies -------------------------------------------------------------------------------------------------
@@ -9,43 +17,7 @@ export type ActorType = "user" | "staff" | "service" | "system";
 export type PolicyName =
   | "signin" | "otp-send" | "otp-verify" | "signup" | "password-reset" | "rights-request"
   | "public-form" | "export" | "api-user" | "api-anon";
-export type Algorithm = "sliding-window" | "token-bucket";
-/** A number, or a `"TBD — owner"` string while the team has not decided (the limiter then runs provisional). */
-export type PolicyNumber = number | `TBD${string}`;
-
-/** One policy as configured. Counts are per key within `windowSeconds`. */
-export interface PolicyInput {
-  algorithm?: Algorithm;
-  limit?: PolicyNumber;
-  windowSeconds?: number;
-  /** signin: how long a lock lasts. */
-  lockSeconds?: number;
-  /** signin: failures for one identifier after which CAPTCHA is required. */
-  captchaAfter?: number;
-  /** signin and otp-send: the per-address (or IPv6 /64) limit. */
-  addressLimit?: PolicyNumber;
-  /** signin: distinct identifiers failing from one address that count as credential stuffing. */
-  stuffingIdentifiers?: number;
-  /** otp-verify: lifetime of one code. */
-  codeLifetimeSeconds?: number;
-  /** export: how many may run at once per key. */
-  concurrent?: number;
-  captcha?: "always" | "after" | "never";
-  /** What the policy counts, for the route inventory. */
-  key?: string;
-  /** A non-standard policy is an exemption: it names who uses it and why, and keeps its own limit. */
-  exemption?: { caller: string; reason: string };
-}
-/** A resolved policy: every TBD replaced by its provisional number. */
-export interface Policy extends PolicyInput {
-  readonly algorithm: Algorithm;
-  readonly limit: number;
-  readonly windowSeconds: number;
-  readonly addressLimit?: number;
-}
-export type PolicyTable = Record<string, Policy>;
-export interface ProvisionalEntry { policy: string; field: string; value: number; from: "api-anon" | "api-user" }
-
+export type Algorithm = RateLimitAlgorithm;
 export declare const POLICY_NAMES: readonly PolicyName[];
 export declare const POLICIES: Readonly<Record<PolicyName, Readonly<PolicyInput>>>;
 export declare const GUARDED_POLICIES: readonly PolicyName[];
@@ -175,27 +147,6 @@ export interface Notifier { send(subjectId: string, templateId: string, data: Re
 
 // ---- rateLimiter ----------------------------------------------------------------------------------------------
 
-/** The shared contract of conventions.md (18, 19 and 31 call it). */
-export interface ConsumeResult { allowed: boolean; retryAfterSeconds?: number }
-export interface PeekResult { count: number; distinct: number; retryAfterSeconds: number; lockedForSeconds: number }
-
-/** The `rateLimiter` binding (owner 12). `consume(policyName, key)` is the call every other control uses. */
-export interface RateLimiter {
-  consume(policyName: string, key: string, options?: { limit?: number; cost?: number }): Promise<ConsumeResult>;
-  record(policyName: string, key: string, options?: { member?: string | null }): Promise<{ count: number; distinct: number }>;
-  peek(policyName: string, key: string, options?: { limit?: number }): Promise<PeekResult>;
-  reset(policyName: string, key: string): Promise<void>;
-  lock(policyName: string, key: string, seconds?: number): Promise<{ lockedUntil: string } | undefined>;
-  unlock(policyName: string, key: string): Promise<void>;
-  acquire(policyName: string, key: string, options?: { leaseSeconds?: number }): Promise<{ acquired: boolean; release(): Promise<void> }>;
-  /** Authorised staff only; checked against BOUNDS; logged as config.change. Persist the result in your configuration. */
-  configure(actor: ActorRef, policyName: string, changes: Partial<Record<"limit" | "windowSeconds" | "lockSeconds" | "captchaAfter"
-    | "addressLimit" | "stuffingIdentifiers" | "codeLifetimeSeconds" | "concurrent", number>>, ctx?: RequestContext): Promise<Policy>;
-  policy(name: string): Policy;
-  policies(): PolicyTable;
-  /** Policy values running on a provisional number because the control has no default (`"TBD — owner"`). */
-  readonly provisional: ProvisionalEntry[];
-}
 export declare function createRateLimiter<Tx = any>(
   deps: {
     store: CounterStore<Tx>;
@@ -219,13 +170,19 @@ export declare function createRateLimiter<Tx = any>(
 
 // ---- Sign-in, OTP and CAPTCHA flows ---------------------------------------------------------------------------
 
+/** The sign-in categories, all in 14's FAILURE_CATEGORIES list. */
 export type FailureCategory = "bad_credential" | "unknown_account" | "account_locked" | "captcha_required" | "rate_limited";
 export interface SigninFailedBody { error: "sign_in_failed"; message: string; captchaRequired: boolean }
-/** Send `status`, `headers` and `body`; `failureCategory` is for 14's record only, never for the reply. */
+/**
+ * Send `status`, `headers` and `body` only. `failureCategory`, `accountId` and `priorFailures` are for 14's
+ * `attempts.record` and never go in the reply: `accountId` on a failure is the account `verify()` named (null when
+ * there is none, or when the attempt was refused before `verify()` ran); `priorFailures` on a success is the
+ * identifier's failure count just before it (R03 of 14).
+ */
 export type SigninResult =
-  | { status: 200; accountId: string }
-  | { status: 401; body: SigninFailedBody; failureCategory: FailureCategory }
-  | (HttpReply<TooManyBody> & { status: 429; failureCategory: "rate_limited" });
+  | { status: 200; accountId: string; priorFailures: number }
+  | { status: 401; body: SigninFailedBody; failureCategory: FailureCategory; accountId: string | null }
+  | (HttpReply<TooManyBody> & { status: 429; failureCategory: "rate_limited"; accountId: null });
 export interface CaptchaRequiredBody { error: "captcha_required"; message: string; captchaRequired: true }
 export type GateResult =
   | { allowed: true; degraded?: boolean }

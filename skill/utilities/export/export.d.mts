@@ -2,9 +2,9 @@
 // Keep in step with export.mjs. export.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
-import type { DisclosureLog, DisclosureRow } from "../shared-bindings.mjs";
-/** The shared disclosureLog shapes (../shared-bindings.d.mts): the same rows 18 reads. */
-export type { DisclosureLog, DisclosureRow };
+import type { DisclosureLog, DisclosureRow, RateLimiter } from "../shared-bindings.mjs";
+/** The shared disclosureLog shapes (../shared-bindings.d.mts): the same rows 18 reads; the one rateLimiter of 12. */
+export type { DisclosureLog, DisclosureRow, RateLimiter };
 
 export type Scope = "all" | "consent-and-s7a";
 export type RecordStatus = "active" | "restricted" | "soft_deleted" | "retained" | "legal_hold";
@@ -235,7 +235,7 @@ export interface AccessExportDeps extends SummaryDeps {
       ctx?: { requestId?: string; sourceAddress?: string | null }): unknown;
   };
   /** Resolves `{ allowed: false }`, or throws with status 429, when over the limit (see 12). */
-  rateLimiter: { consume(policyName: string, key: string): Promise<{ allowed: boolean; retryAfterSeconds?: number }> };
+  rateLimiter: Pick<RateLimiter, "consume">;
   /**
    * 31's register (`createRequestRegister` fits as it is). `ctx` is the actor context on every call, so the register's
    * own events name the real actor. `open` passes the step-up just made as `{ verified: { method: "step-up", ref } }`.

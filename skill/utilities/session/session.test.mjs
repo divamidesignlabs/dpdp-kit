@@ -238,8 +238,8 @@ test("T13 removing a role through the real roleAdmin, or an account change, ends
   assert.deepEqual(await d.roleAdmin.revoke("a1", "s2", "reporter", ctx("a1", "staff")), { revoked: true });
   await refused(d.sessionGuard.check(a.sessionId), 401, "no_session");
   assert.equal(d.adapter._rows().find((r) => r.actorId === "s2").endReason, "account-change");
-  const [t] = d.records("session.terminate");
-  assert.deepEqual([t.actorId, t.actorType, t.subjectId, t.purposeId], ["session-service", "service", "s2", SECURITY]);
+  const [t] = d.records("session.terminate");                                // 07 passes the admin as ctx: the record names a1
+  assert.deepEqual([t.actorId, t.actorType, t.subjectId, t.purposeId, t.endReason], ["a1", "staff", "s2", SECURITY, "account-change"]);
   // password change: every one of the user's sessions ends, other people's do not
   const u1a = await d.sessionStore.create(user);
   const u1b = await d.sessionStore.create(user);
@@ -318,6 +318,7 @@ test("T17 logout, timeout and termination write auth.signout, session.expire and
   const c = await d.sessionStore.create(user);
   await d.sessionStore.endSession(ctx("u1"), c.sessionRef);
   assert.deepEqual(d.records().map((r) => r.eventType), ["auth.signout", "session.expire", "session.terminate"]);
+  assert.deepEqual(d.records().map((r) => r.endReason), ["logout", "idle", "user"]);       // why each one ended
   for (const r of d.records()) {
     assert.equal(r.purposeId, SECURITY);
     assert.equal(r.resourceType, "session");

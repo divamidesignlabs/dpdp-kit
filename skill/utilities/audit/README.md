@@ -30,10 +30,12 @@ Each line is enforced in `audit.mjs` and proved by the test named in brackets.
 - `actorType: "system"` is accepted only with `actorId: "unattributed"`, and every such write raises
   `audit-unattributed-write` (T12).
 - `actorId: "anonymous"` (`ANONYMOUS`) is accepted only with `actorType: "user"`, an outcome of `failure` or `denied`,
-  and `auth.signin`, `auth.recovery` or `data.create` whose `resourceType` is your account record (a refused sign-up; recorder option
-  `signupResourceType`, default `"account"`): a request
-  with no session on a public route (07's D3 list). Any other failure with no actor is `system` / `unattributed` and
-  alerts. It is not alerted and may carry `identifierHash` (T12). See "Public routes".
+  and `auth.signin`, `auth.recovery`, `token.refresh` (a refresh token sent with no session) or `data.create` whose
+  `resourceType` is your account record (a refused sign-up; recorder option `signupResourceType`, default
+  `"account"`); or on any event with outcome `denied` and `failureCategory` `rate_limited` (12) or `csrf_...` (10)
+  (`ANONYMOUS_DENIAL_CATEGORIES`): a request with no session on a public route (07's D3 list). Any other failure with
+  no actor is `system` / `unattributed` and alerts. It is not alerted and may carry `identifierHash` (T12). See
+  "Public routes".
 - `oldRoles` and `newRoles` (lists of at most `LIMITS.roles` role ids) and `requestedBy` (an opaque ID) are accepted on
   `role.assign` and `role.revoke` only (07). `oldValue`, `newEmail` and other value-like keys are still refused (T07).
 - `rightsRequestId` (an opaque ID) is the 31 `requestRegister` id an action serves (17, 18, 19, 03). `requestId` is
@@ -41,6 +43,8 @@ Each line is enforced in `audit.mjs` and proved by the test named in brackets.
 - `dataClasses` (a list of at most `LIMITS.dataClasses` data class ids from `dataInventory`) names the classes an
   action touched. 17's `processingLogFromAudit` reads it to find when a class was last processed; conventions.md,
   "Processing events", lists which events count (T07).
+- `endReason` (a short lowercase code such as `idle`, `logout`, `account-change`) says why a session ended, on
+  `session.expire`, `session.terminate` and `auth.signout` only (09) (T07).
 - A `config.change` with `resourceType: "audit-config"` raises `audit-config-changed` (T06).
 - `data.list` and `data.export` must carry `filter`, `rowCount`, and `subjectIds` or an `exportManifestId` (D1).
   Filter keys are kept; values are kept only for keys listed in `nonPersonalFilterKeys`, the rest are `[withheld]`.
@@ -141,7 +145,9 @@ the actor instead.
 
 On a route in 07's D3 public list, a request has no session by design. Build its context with
 `auditContext.fromRequest(req, { publicRoute: true })`: no session gives `actorType: "user"`, `actorId: "anonymous"`,
-which is not alerted. Use it only for the failures there: a failed sign-in or recovery, a refused or duplicate sign-up.
+which is not alerted. Use it only for the failures there: a failed sign-in, recovery or token refresh, a refused or
+duplicate sign-up, and a refusal by 12's rate limit (`rate_limited`) or 10's CSRF check (`csrf_...`) with outcome
+`denied`.
 
 ```js
 const ctx = auditContext.fromRequest(req, { publicRoute: true });
@@ -260,13 +266,14 @@ CREATE TABLE audit_records (
   at TIMESTAMPTZ(3) NOT NULL,
   changed_fields JSONB, failure_category TEXT, prior_failures INTEGER, user_agent TEXT, identifier_hash TEXT,
   export_manifest_id TEXT, filter JSONB, row_count INTEGER, subject_ids JSONB,
-  old_roles JSONB, new_roles JSONB, requested_by TEXT, rights_request_id TEXT, data_classes JSONB,
+  old_roles JSONB, new_roles JSONB, requested_by TEXT, rights_request_id TEXT, data_classes JSONB, end_reason TEXT,
   CHECK ((actor_type = 'system') = (actor_id = 'unattributed')),
   CHECK (actor_id <> 'anonymous' OR actor_type = 'user')
 );
 CREATE INDEX audit_by_subject ON audit_records (subject_id, at);
 -- Existing table: ALTER TABLE audit_records ADD COLUMN old_roles JSONB, ADD COLUMN new_roles JSONB,
 --   ADD COLUMN requested_by TEXT, ADD COLUMN rights_request_id TEXT, ADD CONSTRAINT audit_anonymous_user CHECK (actor_id <> 'anonymous' OR actor_type = 'user');
+--   Batch 3: ALTER TABLE audit_records ADD COLUMN end_reason TEXT;
 -- SQLite cannot add a CHECK to an existing table: rebuild it (CREATE new, INSERT ... SELECT, rename) in one
 -- transaction, or rely on the recorder's own check until the next schema rebuild.
 CREATE INDEX audit_by_request ON audit_records (request_id);

@@ -1,8 +1,8 @@
 // Control 14 verification cases (section 9) that a unit test can prove. Each name starts with its T-ID.
 // Run: node --test skill/utilities/attempts/attempts.test.mjs
 // Every test writes through the REAL auditRecorder (13) with its default options (D2 mixed, purposeId required) and,
-// for T02 and T10, the real authorizationGuard (07) and auditContext (13). rateLimiter (12) is a stand-in for its
-// contract: consume(policy, key) -> { allowed, retryAfterSeconds? }, plus the proposed failures(policy, key).
+// for T02 and T10, the real authorizationGuard (07) and auditContext (13). T03, T04, T13 and T14 run sign-ins through
+// 12's REAL rateLimiter and authThrottle, with this file's identifierHasher passed to both, as the README wires them.
 // Host-tested: T05's grep for default-off flags and T06's end-to-end run through each real route, the log-store grep
 // of T09, and end-to-end versions of T01, T02, T10 and T12 on the real routes.
 
@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAuditContext, createAuditRecorder, createMemoryAdapter } from "../audit/audit.mjs";
 import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "../access/access.mjs";
+import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter } from "../ratelimit/ratelimit.mjs";
 import {
   AttemptError, DEFAULT_CHANNELS, FAILURE_CATEGORIES, FLOWS, LIMITS, createAttemptRecorder, createIdentifierHasher,
   createMemoryEventBuffer, normaliseIdentifier, toHttp,
@@ -22,22 +23,6 @@ const EMAIL = "Priya.Sharma@example.in";
 const CANONICAL = ["eventId", "eventType", "outcome", "actorId", "actorType", "subjectId", "resourceType", "resourceId",
   "purposeId", "requestId", "sourceAddress", "at"];
 
-/** A stand-in for 12's rateLimiter: one counter per policy and key, limit per policy. */
-function fakeLimiter(limit = 10) {
-  const counts = new Map();
-  const calls = [];
-  return {
-    calls, counts,
-    async consume(policy, key) {
-      calls.push([policy, key]);
-      const n = (counts.get(`${policy}|${key}`) ?? 0) + 1;
-      counts.set(`${policy}|${key}`, n);
-      return n > limit ? { allowed: false, retryAfterSeconds: 900 } : { allowed: true };
-    },
-    async failures(policy, key) { return counts.get(`${policy}|${key}`) ?? 0; },
-  };
-}
-
 function setup({ options = {}, deps = {}, keyValue = KEY } = {}) {
   const alerts = [];
   const auditAdapter = createMemoryAdapter();
@@ -47,14 +32,46 @@ function setup({ options = {}, deps = {}, keyValue = KEY } = {}) {
   const auditContext = createAuditContext({ clientAddressResolver: { resolve: (req) => req.peer ?? null } });
   const secretStore = { read: async () => keyValue };
   const identifierHasher = createIdentifierHasher({ secretStore });
-  const rateLimiter = fakeLimiter();
-  const all = { auditRecorder, identifierHasher, alertSink, rateLimiter, ...deps };
+  const all = { auditRecorder, identifierHasher, alertSink, ...deps };
   const attempts = createAttemptRecorder(all, { purposeId: SECURITY, ...options });
   const req = (extra = {}) => ({ requestId: "req-1", peer: "203.0.113.7", headers: {}, ...extra });
   const anon = (extra) => auditContext.fromRequest(req(extra), { publicRoute: true });
   const signedIn = (actorId, actorType = "user", extra) => auditContext.fromRequest(req({ session: { actorId, actorType }, ...extra }));
-  return { attempts, alerts, auditAdapter, auditRecorder, auditContext, rateLimiter, identifierHasher, clockSource, alertSink,
+  return { attempts, alerts, auditAdapter, auditRecorder, auditContext, identifierHasher, clockSource, alertSink,
     anon, signedIn, records: () => auditAdapter.records() };
+}
+
+/**
+ * 12's real sign-in flow beside 14's recorder, wired as the README shows: ONE identifierHasher for both; 12 counts,
+ * locks and writes auth.lock / auth.unlock; 14 records each attempt from 12's result.
+ */
+function withThrottle(s) {
+  const ACCOUNTS = { [normaliseIdentifier(EMAIL)]: { id: "u1", password: "right" } };
+  const roleStore = createMemoryRoleStore({ actors: { u1: "user", st1: "staff" }, assignments: [["st1", "support"]] });
+  const authorizationGuard = createAuthorizationGuard({
+    catalogue: loadCatalogue({ version: "1", permissions: { "account:unlock": { event: null } }, roles: { support: { permissions: ["account:unlock"] } } }),
+    roleStore, auditRecorder: s.auditRecorder, alertSink: s.alertSink, clockSource: s.clockSource, securityPurposeId: SECURITY,
+  });
+  const rateLimiter = createRateLimiter({ store: createMemoryStore(), clockSource: s.clockSource, alertSink: s.alertSink });
+  const throttle = createAuthThrottle({ rateLimiter, clientAddressResolver: createClientAddressResolver(), identifierHasher: s.identifierHasher,
+    captchaVerifier: { verify: async (token) => token === "human" }, notifier: { send: async () => {} }, auditRecorder: s.auditRecorder,
+    alertSink: s.alertSink, clockSource: s.clockSource, authorizationGuard }, { securityPurposeId: SECURITY });
+  /** One sign-in: 12 decides, 14 records 12's result (never the reply). */
+  async function signin(identifier, password) {
+    const req = { requestId: "req-1", peer: "203.0.113.7", socket: { remoteAddress: "203.0.113.7" }, headers: {} };
+    const ctx = s.auditContext.fromRequest(req, { publicRoute: true });
+    const out = await throttle.signin(req, { identifier, captchaToken: "human" }, async () => {
+      const a = ACCOUNTS[normaliseIdentifier(identifier)];
+      return { ok: a?.password === password, accountId: a?.id ?? null };
+    }, ctx);
+    const base = { flow: "signin", channel: "web", identifier };
+    await s.attempts.record(ctx, out.status === 200
+      ? { ...base, outcome: "success", accountId: out.accountId, priorFailures: out.priorFailures }
+      : { ...base, outcome: "failure", category: out.failureCategory, accountId: out.accountId });
+    return out;
+  }
+  const count = async (identifier) => (await rateLimiter.peek("signin", `id:${await s.identifierHasher.hash(identifier)}`)).count;
+  return { rateLimiter, throttle, signin, count };
 }
 
 test("T01 each identity proof that fails produces exactly one event", async () => {
@@ -76,10 +93,13 @@ test("T01 each identity proof that fails produces exactly one event", async () =
     assert.equal(added[0].eventType, type);
     assert.equal(added[0].failureCategory, a.category);
   }
-  // A refresh with no session: no anonymous actor is allowed there (13), so it is system / unattributed and alerted.
+  // A refresh token sent with no session on a public route: 13 accepts anonymous there, not alerted.
   await s.attempts.record(s.anon(), { flow: "refresh", outcome: "failure", category: "token_refused", channel: "mobile-api" });
+  assert.deepEqual([s.records().at(-1).actorId, s.records().at(-1).actorType], ["anonymous", "user"]);
+  // A step-up with no session is not a public failure: system / unattributed, which 13 alerts on.
+  await s.attempts.record(s.anon(), { flow: "stepup", outcome: "failure", category: "bad_otp", channel: "web" });
   assert.deepEqual([s.records().at(-1).actorId, s.records().at(-1).actorType], ["unattributed", "system"]);
-  assert.ok(s.alerts.some((x) => x.name === "audit-unattributed-write"));
+  assert.deepEqual(s.alerts.map((x) => x.name), ["audit-unattributed-write"]);
 });
 
 test("T02 a forbidden request and a rate-limited request produce events when D1 includes them", async () => {
@@ -101,6 +121,10 @@ test("T02 a forbidden request and a rate-limited request produce events when D1 
   assert.deepEqual([s.records().at(-1).outcome, s.records().at(-1).failureCategory], ["denied", "rate_limited"]);
   assert.equal((await s.attempts.recordRefusal(ctx, { eventType: "data.update", resourceType: "profile", category: "invalid_input" })).status,
     "skipped", "validation rejections only with D1 all");
+  // A signed-out refusal on a public route (12's limit on a 31 intake): anonymous, which 13 accepts and does not alert.
+  await s.attempts.recordRefusal(s.anon(), { eventType: "request.open", resourceType: "request", category: "rate_limited" });
+  assert.deepEqual([s.records().at(-1).actorId, s.records().at(-1).outcome], ["anonymous", "denied"]);
+  assert.ok(!s.alerts.some((a) => a.name === "audit-unattributed-write"));
 
   const narrow = setup({ options: { scope: "identity" } });
   const n = await narrow.attempts.recordRefusal(narrow.signedIn("u1"), { eventType: "data.export", resourceType: "export", category: "rate_limited" });
@@ -113,42 +137,48 @@ test("T02 a forbidden request and a rate-limited request produce events when D1 
 
 test("T03 three failures then a success record the success with priorFailures 3", async () => {
   const s = setup();
-  for (let i = 0; i < 3; i += 1)
-    await s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", identifier: EMAIL, accountId: "u1", channel: "web" });
-  await s.attempts.record(s.anon(), { flow: "signin", outcome: "success", identifier: " priya.sharma@EXAMPLE.in", accountId: "u1", channel: "web" });
-  const ok = s.records().at(-1);
+  const t = withThrottle(s);
+  for (let i = 0; i < 3; i += 1) await t.signin(EMAIL, "wrong");                  // 12 counts, 14 records
+  await t.signin(" priya.sharma@EXAMPLE.in", "right");
+  const ok = s.records().filter((r) => r.eventType === "auth.signin").at(-1);
   assert.deepEqual([ok.outcome, ok.priorFailures, ok.actorId, ok.subjectId], ["success", 3, "u1", "u1"]);
   assert.equal(ok.failureCategory, undefined);
 
   // D2 "after-failures": a clean success is not recorded; one after failures still is (R03 holds either way).
   const d2 = setup({ options: { successes: "after-failures" } });
-  const clean = await d2.attempts.record(d2.anon(), { flow: "signin", outcome: "success", identifier: "x@example.in", accountId: "u2", channel: "web" });
-  assert.equal(clean.status, "skipped");
-  await d2.attempts.record(d2.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", identifier: EMAIL, channel: "web" });
-  await d2.attempts.record(d2.anon(), { flow: "signin", outcome: "success", identifier: EMAIL, accountId: "u1", channel: "web" });
-  assert.equal(d2.records().at(-1).priorFailures, 1);
+  const t2 = withThrottle(d2);
+  await t2.signin(EMAIL, "right");
+  assert.equal(d2.records().length, 0, "a clean success is skipped");
+  await t2.signin(EMAIL, "wrong");
+  await t2.signin(EMAIL, "right");
+  assert.deepEqual(d2.records().map((r) => [r.outcome, r.priorFailures ?? null]), [["failure", null], ["success", 1]]);
+  // No count from 12 (another flow): the success is recorded, without priorFailures.
+  assert.equal((await d2.attempts.record(d2.anon(), { flow: "mfa", outcome: "success", accountId: "u1", channel: "web" })).status, "written");
+  await assert.rejects(d2.attempts.record(d2.anon(), { flow: "signin", outcome: "success", accountId: "u1", channel: "web", priorFailures: -1 }), { code: "invalid_attempt" });
 });
 
-test("T04 a lock and a staff unlock each produce an event with the cause", async () => {
+test("T04 a lock and a staff unlock each produce one event with the cause, written by 12's flow", async () => {
   const s = setup();
-  await s.attempts.recordLock(s.anon(), { accountId: "u1", by: "automatic" });
-  await s.attempts.recordUnlock(s.signedIn("s1", "staff"), { accountId: "u1", by: "staff" });
-  const [lock, unlock] = s.records();
-  assert.deepEqual([lock.eventType, lock.actorId, lock.actorType, lock.subjectId], ["auth.lock", "account-lockout", "service", "u1"]);
-  assert.deepEqual([unlock.eventType, unlock.actorId, unlock.actorType, unlock.subjectId], ["auth.unlock", "s1", "staff", "u1"]);
-  await assert.rejects(s.attempts.recordUnlock(s.signedIn("u1"), { accountId: "u1", by: "staff" }), { status: 403 });
+  const t = withThrottle(s);
+  for (let i = 0; i < 10; i += 1) await t.signin(EMAIL, "wrong");                 // 12 locks at 10 (its numbers)
+  await t.throttle.unlock({ id: "st1", type: "staff" }, EMAIL, "u1", { requestId: "req-2" });
+  const locks = s.records().filter((r) => r.eventType === "auth.lock" || r.eventType === "auth.unlock");
+  assert.deepEqual(locks.map((r) => [r.eventType, r.actorId, r.actorType, r.subjectId]),
+    [["auth.lock", "rate-limiter", "service", "u1"], ["auth.unlock", "st1", "staff", "u1"]]);   // one each: 14 writes none
+  assert.equal(locks[0].identifierHash, await s.identifierHasher.hash(EMAIL));
+  await assert.rejects(t.throttle.unlock({ id: "u1", type: "user" }, EMAIL, "u1"), { status: 403 });
+  assert.equal(s.attempts.recordLock, undefined);
+  assert.equal(s.attempts.recordUnlock, undefined);
 });
 
 test("T05 with lockout disabled and any flag unset, failures are still recorded", async () => {
-  const off = setup({ options: { policies: {}, enabled: false, trackFailures: false }, deps: { rateLimiter: undefined } });
+  const off = setup({ options: { enabled: false, trackFailures: false, lockout: false } });     // unknown flags change nothing
   await off.attempts.record(off.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", identifier: EMAIL, channel: "web" });
   assert.equal(off.records().length, 1);
-  // A limiter that throws does not stop the record either; the verdict fails closed (R14).
+  // The recorder takes no rateLimiter, so a counter outage (12) cannot stop a record: one passed in is never called.
   const broken = setup({ deps: { rateLimiter: { consume: async () => { throw new Error("redis down"); } } } });
   const r = await broken.attempts.record(broken.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", identifier: EMAIL, channel: "web" });
-  assert.equal(broken.records().length, 1);
-  assert.equal(r.limited, true);
-  assert.ok(broken.alerts.some((a) => a.name === "attempt-counter-unavailable"));
+  assert.deepEqual([r.status, broken.records().length, broken.alerts], ["written", 1, []]);
 });
 
 test("T06 the same failure through every channel has the same shape and category", async () => {
@@ -167,11 +197,11 @@ test("T07 every event carries the canonical fields, the base type and a category
   const s = setup();
   await s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", category: "unknown_account", identifier: "nobody@example.in", channel: "web" });
   await s.attempts.record(s.signedIn("u1"), { flow: "stepup", outcome: "denied", category: "account_locked", accountId: "u1", channel: "web" });
-  await s.attempts.recordLock(s.anon(), { accountId: "u1", by: "automatic" });
+  await s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", category: "captcha_required", identifier: EMAIL, channel: "web" });   // 12's
   for (const r of s.records()) {
     for (const f of CANONICAL) assert.ok(f in r, `${f} present`);
     assert.equal(r.purposeId, SECURITY);
-    assert.ok(Object.values(FLOWS).includes(r.eventType) || ["auth.lock"].includes(r.eventType));
+    assert.ok(Object.values(FLOWS).includes(r.eventType));
   }
   assert.equal(s.records()[0].subjectId, null, "subjectId only when the account exists");
   await assert.rejects(s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", channel: "web" }), { code: "invalid_attempt" });
@@ -205,11 +235,11 @@ test("T09 a password typed into the identifier field, the OTP and the email appe
   assert.ok(!JSON.stringify(r.records()).includes("493817"));
   assert.ok(!JSON.stringify(r.records()).includes(EMAIL));
   assert.match(r.records()[0].userAgent, /^UA otp=\[x\]/);
-  // D3 "none": not even the hash is recorded, but 12's counter is still keyed on it.
+  // D3 "none": not even the hash is recorded; it is still returned, the key 12 counts on.
   const none = setup({ options: { identifiers: "none" } });
-  await none.attempts.record(none.anon(), { flow: "signin", outcome: "failure", category: "unknown_account", identifier: EMAIL, channel: "web" });
+  const n = await none.attempts.record(none.anon(), { flow: "signin", outcome: "failure", category: "unknown_account", identifier: EMAIL, channel: "web" });
   assert.equal(none.records()[0].identifierHash, undefined);
-  assert.match(none.rateLimiter.calls[0][1], /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(n.identifierHash, await none.identifierHasher.hash(EMAIL));
   assert.throws(() => setup({ options: { identifiers: "clear" } }), /clear is refused|in clear/);
 });
 
@@ -241,7 +271,7 @@ test("T12 with the event store down: D4 open lets the sign-in go on, alerts, and
   s.auditAdapter._setDown(true);
   const r = await s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", identifier: EMAIL, channel: "web" });
   assert.equal(r.status, "buffered");
-  await s.attempts.record(s.anon(), { flow: "signin", outcome: "success", identifier: EMAIL, accountId: "u1", channel: "web" });
+  await s.attempts.record(s.anon(), { flow: "signin", outcome: "success", identifier: EMAIL, accountId: "u1", channel: "web", priorFailures: 1 });
   assert.equal(await s.attempts.pending(), 2);
   assert.ok(s.alerts.some((a) => a.name === "attempt-event-buffered"));
   const lost = await s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", channel: "web" });
@@ -278,31 +308,26 @@ test("T13 identifierHasher normalises (NFKC, trim, lowercase) and keys the HMAC 
   assert.notEqual(await other.hash(EMAIL), await h.hash(EMAIL), "the key matters");
   const weak = createIdentifierHasher({ secretStore: { read: async () => "a1".repeat(16) } });
   await assert.rejects(weak.hash(EMAIL), { code: "weak_key" });
-  // The recorder's events and 12's counters use the same hash.
-  await s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", identifier: EMAIL, channel: "web" });
-  assert.equal(s.records()[0].identifierHash, await h.hash(EMAIL));
-  assert.deepEqual(s.rateLimiter.calls[0], ["signin", await h.hash(EMAIL)]);
+  // The recorder's events and 12's counter use the same hash: one hasher object passed to both.
+  const t = withThrottle(s);
+  await t.signin("  ＰRIYA.sharma@example.in", "wrong");
+  assert.equal(s.records().at(-1).identifierHash, await h.hash(EMAIL));
+  assert.equal(await t.count(EMAIL), 1, "12 counts on id:<the same hash>");
 });
 
-test("T14 failures feed 12's counter keyed on the hash; a refusal or unknown counter means limited", async () => {
+test("T14 14 keeps no counter: 12 counts each failure once on the shared hash; a hashing failure is still recorded", async () => {
   const s = setup();
-  s.rateLimiter.consume = async (policy, key) => ({ allowed: false, retryAfterSeconds: 900, policy, key });
-  const r = await s.attempts.record(s.anon(), { flow: "recovery", outcome: "failure", category: "reset_refused", identifier: EMAIL, channel: "web" });
-  assert.deepEqual([r.limited, r.retryAfterSeconds], [true, 900]);
-  const t = setup({ deps: { rateLimiter: { consume: async () => { throw Object.assign(new Error("slow"), { status: 429, retryAfterSeconds: 60 }); } } } });
-  const r2 = await t.attempts.record(t.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", identifier: EMAIL, channel: "web" });
-  assert.deepEqual([r2.limited, r2.retryAfterSeconds], [true, 60]);
-  // Hashing fails (secret store down): event still recorded, counter key unknown, so limited.
+  const t = withThrottle(s);
+  for (let i = 0; i < 3; i += 1) await t.signin(EMAIL, "wrong");
+  assert.equal(await t.count(EMAIL), 3, "one count per failure, not two");
+  assert.equal(s.records().filter((r) => r.eventType === "auth.signin").length, 3);
+  // Recording a failure without 12 (another flow) changes no count.
+  await s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", identifier: EMAIL, channel: "web" });
+  assert.equal(await t.count(EMAIL), 3);
+  for (const k of ["consume", "peek", "lock", "recordLock", "recordUnlock"]) assert.equal(s.attempts[k], undefined);
+  // Hashing fails (secret store down): the event is still recorded, without a hash, and an alert fires.
   const u = setup({ deps: { identifierHasher: { hash: async () => { throw new Error("vault down"); } } } });
-  const r3 = await u.attempts.record(u.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", identifier: EMAIL, accountId: "u1", channel: "web" });
-  assert.equal(u.records().length, 1);
-  assert.equal(r3.limited, true);
-  assert.equal(u.rateLimiter.calls.length, 0);
+  const r = await u.attempts.record(u.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", identifier: EMAIL, accountId: "u1", channel: "web" });
+  assert.deepEqual([r.status, r.identifierHash, u.records().length, u.records()[0].identifierHash], ["written", undefined, 1, undefined]);
   assert.ok(u.alerts.some((a) => a.name === "attempt-identifier-unhashed"));
-  // Successes and denials do not count as failures; flows with no 12 policy are not fed.
-  const v = setup();
-  await v.attempts.record(v.anon(), { flow: "signin", outcome: "denied", category: "account_locked", identifier: EMAIL, channel: "web" });
-  await v.attempts.record(v.anon(), { flow: "sso", outcome: "failure", category: "sso_failed", identifier: EMAIL, channel: "sso" });
-  assert.equal(v.rateLimiter.calls.length, 0);
-  assert.throws(() => setup({ deps: { rateLimiter: undefined } }), /rateLimiter/);
 });

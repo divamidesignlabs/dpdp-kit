@@ -28,7 +28,7 @@ Ask the user; do not guess. Record the answers in `.dpdp-kit/project-bindings.md
 - Every protected request is verified on the server; the widget alone protects nothing. (OWASP)
 - `captchaVerifier` calls the provider's verify API with the secret key and checks `success` and `hostname`, plus `action` and the score threshold where the provider returns them. (OWASP)
 - A missing, expired or reused token (`timeout-or-duplicate`) is rejected. (OWASP)
-- On provider error, `captchaVerifier.verify` returns false, `eventLogger` records it and `alertSink` is alerted; a provider error is never a pass. Any degraded mode is decided by 12. (see 12)
+- On provider error (unreachable, timeout, bad response), `captchaVerifier.verify` throws an error with status 503, `eventLogger` records it and `alertSink` is alerted; it returns false only for a failed check. A provider error is never a pass. Whether the request is refused or goes on in degraded mode is decided by 12 (D7). (see 12)
 - Whether a request needs CAPTCHA is decided by `captchaPolicy` on the server, never by a client flag, header or body field. (OWASP)
 - Endpoints, triggers, degraded mode and the "CAPTCHA required" reply come from 12; this control sets no numbers of its own. (see 12)
 - CAPTCHA never replaces rate limits or lockout. (see 12)
@@ -51,7 +51,8 @@ Ask the user; do not guess. Record the answers in `.dpdp-kit/project-bindings.md
 
 ```typescript
 // Illustrative TypeScript: adapt to the host stack using the bindings.
-// captchaVerifier.verify: the signature control 12 calls. true only on a real pass.
+// captchaVerifier.verify: the signature control 12 calls. true only on a real pass; false on a failed check;
+// throws (status 503) when the provider cannot be reached, so 12 can tell an outage from a failed check (12 D7).
 async function verify(token: string | undefined, action: string, ip?: string): Promise<boolean> {
   if (!token) return false;
   try {
@@ -66,7 +67,7 @@ async function verify(token: string | undefined, action: string, ip?: string): P
   } catch {
     eventLogger.warn("captcha provider error", { failureCategory: "captcha_provider_error" }); // not an audit event
     alertSink.raise("captcha provider unreachable");
-    return false;                                      // never a pass; outage mode: see 12
+    throw Object.assign(new Error("captcha provider unreachable"), { status: 503 });   // never a pass; outage mode: see 12
   }
 }
 
@@ -91,7 +92,7 @@ try { await verifyToken(t); } catch { return next(); }          // BAD: provider
 - [ ] Call each in-scope endpoint directly (curl) without a token → the endpoint's normal failure status with `captchaRequired: true` (12).
 - [ ] Token minted for another hostname or action → rejected.
 - [ ] Replay a token that already passed → rejected.
-- [ ] Block the provider in a test: `verify` returns false (then 12's outage rule applies); a warning and an alert are recorded.
+- [ ] Block the provider in a test: `verify` throws with status 503 (then 12's outage rule applies: refused, or degraded under 12 D7); a warning and an alert are recorded.
 - [ ] Send `x-skip-captcha: true` or `captchaRequired: false` in the body → no effect.
 - [ ] Grep the CAPTCHA code for numeric thresholds: none; it reads 12's values.
 - [ ] With CAPTCHA disabled in a test, 12's limits still refuse excess attempts.

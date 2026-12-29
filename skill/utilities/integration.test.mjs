@@ -1,7 +1,9 @@
-// Kit-level test: the eleven utilities wired together with their DEFAULT options and no adapter, wrapper or second
+// Kit-level test: the fifteen utilities wired together with their DEFAULT options and no adapter, wrapper or second
 // recorder in between, as a host app would wire them. Each utility's own tests prove its control; this file proves
 // that their contracts fit (purposeId on every event, role fields, D2 failure modes, list events, types of calls,
-// and for batch 2: the 31 register's verify / close rules, rightsRequestId, the erasure hand-over and its close).
+// for batch 2: the 31 register's verify / close rules, rightsRequestId, the erasure hand-over and its close; for
+// batch 3: the real sessionStore and rateLimiter in place of stubs, 12's sign-in flow recorded by 14 on one hasher,
+// role removal ending sessions, CSRF and public rate-limit refusals in the audit trail).
 // Run: node --test skill/utilities/*.test.mjs skill/utilities/*/*.test.mjs
 
 import assert from "node:assert/strict";
@@ -19,6 +21,10 @@ import {
 import { createMemoryAdapter as createWithdrawalAdapter, createWithdrawal } from "./withdrawal/withdrawal.mjs";
 import { createCorrections, createMemoryCorrectionStore, loadFieldRules } from "./corrections/corrections.mjs";
 import { createAccessExport } from "./export/export.mjs";
+import { createMemoryAdapter as createSessionAdapter, createSessions } from "./session/session.mjs";
+import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter } from "./ratelimit/ratelimit.mjs";
+import { createAttemptRecorder, createIdentifierHasher } from "./attempts/attempts.mjs";
+import { createCsrfGuard } from "./webguard/webguard.mjs";
 
 const SECURITY = "security-monitoring";
 const row = (cls, purposeIds) => ({
@@ -82,16 +88,17 @@ function app() {
   const authorizationGuard = createAuthorizationGuard({
     catalogue: loadCatalogue(CATALOGUE), roleStore, auditRecorder, alertSink, clockSource, scopeResolver, securityPurposeId: SECURITY,
   });
-  const terminated = [];
+  const { sessionStore, sessionGuard } = createSessions({ adapter: createSessionAdapter(), clockSource, alertSink, auditRecorder,
+    authorizationGuard, securityPurposeId: SECURITY });                     // 09, defaults
   const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, clockSource, securityPurposeId: SECURITY,
-    sessionStore: { terminateAllFor: async (id) => { terminated.push(id); } } });
+    sessionStore });
   const consentStore = createConsentStore({ adapter: createConsentAdapter(), secretStore, alertSink, clockSource });
   const consent = createConsentCapture({
     consentStore, authorizationGuard, auditRecorder, clockSource, purposeRegister: registers.purposeRegister,
     noticeRegistry: { current: async (language) => ({ version: "1", hash: "notice-hash", language }) },
   });
   const records = (type) => auditAdapter.records().filter((r) => !type || r.eventType === type);
-  return { alerts, auditAdapter, auditRecorder, auditContext, authorizationGuard, roleAdmin, consent, consentStore, records, terminated };
+  return { alerts, auditAdapter, auditRecorder, auditContext, authorizationGuard, roleAdmin, consent, consentStore, records, sessionStore, sessionGuard };
 }
 
 const request = (actorId, actorType) => ({ session: { actorId, actorType }, requestId: `req-${actorId}`, address: "203.0.113.9" });
@@ -127,6 +134,7 @@ test("a staff on-behalf read is allowed and audited with a purposeId; a denial i
 
 test("role assign, second-person approve and revoke write role.assign and role.revoke with old and new roles", async () => {
   const a = app();
+  const s2 = await a.sessionStore.create({ actorId: "s2", actorType: "staff" });
   assert.deepEqual(await a.roleAdmin.assign("a1", "s2", "support-agent", { requestId: "req-a1" }), { status: "assigned" });
   const { requestId } = await a.roleAdmin.assign("a1", "s2", "analyst");
   assert.deepEqual(await a.roleAdmin.approve("ap1", requestId), { status: "assigned" });
@@ -138,7 +146,8 @@ test("role assign, second-person approve and revoke write role.assign and role.r
     ["role.revoke", "a1", ["support-agent", "analyst"], ["support-agent"], null, SECURITY],
   ]);
   assert.equal(roleEvents[0].requestId, "req-a1");
-  assert.deepEqual(a.terminated, ["s2"]);
+  await assert.rejects(a.sessionGuard.check(s2.sessionId), (e) => e.status === 401);   // 09's real store: the session ended
+  assert.deepEqual(a.records("session.terminate").map((r) => [r.actorId, r.subjectId, r.endReason]), [["a1", "s2", "account-change"]]);
   assert.deepEqual(a.alerts.map((x) => x.name), ["privileged-role-change", "privileged-role-change"]);
 });
 
@@ -253,6 +262,9 @@ const FIELD_RULES = {
 // One disclosureLog in the shared DisclosureRow shape: 18 narrows corrections by it, 19 lists it in Part 3.
 const DISCLOSURES_2 = [{ subjectId: "u1", recipientId: "mailer", purposeId: "learner-support", dataClasses: ["contact.email"], at: "2026-12-01T00:00:00.000Z" }];
 
+const D1_ANSWERS = { "otp-send": { addressLimit: 10 }, signup: { limit: 20 }, "password-reset": { limit: 5 }, "public-form": { limit: 30 },
+  export: { limit: 10 } };
+
 function app2() {
   const alerts = [], stops = [], restricts = [], corrections = [], verifications = [], proofs = [], extraData = {};
   let now = new Date("2026-12-28T10:00:00.000Z");
@@ -290,7 +302,9 @@ function app2() {
     if (strength === "step-up") return { verified: session?.stepUpAt !== undefined || proof === "pw-ok", subjectId, method: strength, ref: "su-1" };
     return { verified: proof === "id-checked" || proof === "otp-ok", subjectId, method: strength, ref: `${strength}-1` };
   } };
-  const rateLimiter = { consume: async () => ({ allowed: true }) };
+  // 12's real limiter. The policies are the team's D1 answers for the numbers the control leaves TBD, so no
+  // provisional alert; every option is the default (the security test below runs with no policies at all).
+  const rateLimiter = createRateLimiter({ store: createMemoryStore(), clockSource, alertSink }, { policies: D1_ANSWERS });
   const processorNotifier = {
     stop: async (recipientId, notice) => { stops.push({ recipientId, ...notice }); return { confirmed: true, ref: `stop-${notice.noticeId}` }; },
     restrict: async (recipientId, notice) => { restricts.push({ recipientId, ...notice }); return { confirmed: true }; },
@@ -520,4 +534,156 @@ test("batch 2: one disclosureLog feeds 18 and 19; 18's sealed history value is w
   assert.ok(!out.body.toString("utf8").includes(entry.newValue));
   assert.deepEqual(doc.sharedWith.map((r) => [r.recipientId, r.dataClasses]), [["mailer", ["contact.email"]]]);
   assert.deepEqual(a.alerts, []);
+});
+
+// ---- Batch 3: sessions (09), webguard (10), rate limits (12), failed attempts (14), all on default options ---------
+
+const CATALOGUE_3 = {
+  version: "2026-12-29",
+  permissions: {
+    "role:assign": { event: null }, "role:approve": { event: null }, "note:read": { self: true, purposeId: "learner-support" },
+    "account:unlock": { event: null }, "rate-limit:configure": { event: null }, "session:terminate": { event: null },
+  },
+  roles: {
+    "role-admin": { permissions: ["role:assign"], privileged: true }, "support-agent": { permissions: ["note:read", "account:unlock"] },
+  },
+};
+const ACCOUNTS_3 = { "asha@example.in": { id: "u1", password: "right" } };
+const ORIGIN = "https://app.example.in";
+
+function app3() {
+  const alerts = [];
+  let now = new Date("2026-12-29T10:00:00.000Z");
+  const clockSource = { now: () => new Date(now) };
+  const alertSink = { raise: async (name, details) => { alerts.push({ name, ...details }); } };
+  const registers = loadRegisters(REGISTERS_2);
+  const auditAdapter = createAuditAdapter();
+  const auditRecorder = createAuditRecorder({ adapter: auditAdapter, clockSource, alertSink });
+  const clientAddressResolver = createClientAddressResolver();                 // 12's: the socket peer here, no proxies
+  const auditContext = createAuditContext({ clientAddressResolver });         // records and counters see one address
+  const secretStore = createSecretStore({
+    provider: createMemoryProvider({ "identifier-hmac-key": "b2".repeat(32) }), clockSource, alertSink,
+    inventory: [{ name: "identifier-hmac-key", purpose: "identifier hashes for counters and records", owner: "security-lead", kind: "hmac-key",
+      minBytes: 32, encoding: "hex", rotationDays: null, noRotationReason: "a rotation resets every counter" }],
+  });
+  const roleStore = createMemoryRoleStore({ actors: { u1: "user", s2: "staff", a1: "staff", st1: "staff" },
+    assignments: [["a1", "role-admin"], ["s2", "support-agent"], ["st1", "support-agent"]] });
+  const authorizationGuard = createAuthorizationGuard({ catalogue: loadCatalogue(CATALOGUE_3), roleStore, auditRecorder, alertSink, clockSource,
+    securityPurposeId: SECURITY });
+  const { sessionStore, sessionGuard } = createSessions({ adapter: createSessionAdapter(), clockSource, alertSink, auditRecorder,
+    authorizationGuard, securityPurposeId: SECURITY });
+  const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, clockSource, securityPurposeId: SECURITY, sessionStore });
+  const identifierHasher = createIdentifierHasher({ secretStore });           // ONE hasher: 12 counts on it, 14 records it
+  const rateLimiter = createRateLimiter({ store: createMemoryStore(), clockSource, alertSink });   // no options at all
+  const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher,
+    captchaVerifier: { verify: async (token) => token === "human" }, notifier: { send: async () => {} }, auditRecorder, alertSink,
+    clockSource, authorizationGuard }, { securityPurposeId: SECURITY });
+  const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink }, { purposeId: SECURITY });
+  const logLines = [];
+  const csrfGuard = createCsrfGuard({ auditRecorder, eventLogger: { warn: async (m, f) => { logLines.push(f); }, error: async () => {} } },
+    { allowedOrigins: [ORIGIN], securityPurposeId: SECURITY });
+  const requestRegister = createRequestRegister({ adapter: createRequestAdapter(), clockSource, auditRecorder, alertSink,
+    identityVerifier: { verify: async () => ({ verified: false }) }, contactSource: { current: async () => CONTACT },
+    purposeRegister: registers.purposeRegister, purposeId: DUTIES, serviceActorId: "rights-desk", deadlines: { grievance: 30 } });
+  const httpReq = (extra = {}) => ({ method: "POST", path: "/api/signin", socket: { remoteAddress: "203.0.113.9" }, headers: {}, requestId: "req-3", ...extra });
+
+  /** The sign-in route of attempts/README.md: 12 decides and counts, 14 records 12's result. */
+  async function signin(identifier, password) {
+    const req = httpReq();
+    const ctx = auditContext.fromRequest(req, { publicRoute: true });
+    const out = await authThrottle.signin(req, { identifier, captchaToken: "human" }, async () => {
+      const a = ACCOUNTS_3[String(identifier).normalize("NFKC").trim().toLowerCase()];
+      return { ok: a?.password === password, accountId: a?.id ?? null };
+    }, ctx);
+    const base = { flow: "signin", channel: "web", identifier };
+    await attempts.record(ctx, out.status === 200
+      ? { ...base, outcome: "success", accountId: out.accountId, priorFailures: out.priorFailures }
+      : { ...base, outcome: "failure", category: out.failureCategory, accountId: out.accountId });
+    return out;
+  }
+  /** The signed-out rights intake of requests/README.md, with 14 recording 12's refusal. */
+  async function intake(req) {
+    const ctx = auditContext.fromRequest(req, { publicRoute: true });
+    const subjectId = ctx.actorId === "anonymous" ? null : ctx.actorId;
+    const limit = await rateLimiter.consume("rights-request", subjectId ?? ctx.sourceAddress);
+    if (limit.allowed === false) {
+      await attempts.recordRefusal(ctx, { eventType: "request.open", resourceType: "request", category: "rate_limited" });
+      return { status: 429, retryAfterSeconds: limit.retryAfterSeconds };
+    }
+    return { status: 201, requestId: await requestRegister.open({ type: "grievance", subjectId, channel: subjectId ? "in-app" : "web-form" }, ctx) };
+  }
+  const records = (type) => auditAdapter.records().filter((r) => !type || r.eventType === type);
+  return { alerts, records, auditContext, sessionStore, sessionGuard, roleAdmin, rateLimiter, authThrottle, identifierHasher, attempts,
+    csrfGuard, logLines, requestRegister, signin, intake, httpReq, advance: (ms) => { now = new Date(now.getTime() + ms); } };
+}
+
+const answerOf = (r) => ({ status: r.status, body: r.body });
+
+test("batch 3: sign-in failures go through 12's flow and are recorded by 14: one count, one lock record, one answer", async () => {
+  const a = app3();
+  assert.deepEqual(a.alerts.map((x) => x.name), ["rate-limit-provisional"]);   // default options: TBD limits flagged, never refused
+  for (let i = 0; i < 10; i++) await a.signin("Asha@Example.in ", "wrong");
+  const hash = await a.identifierHasher.hash("asha@example.in");
+  assert.equal((await a.rateLimiter.peek("signin", `id:${hash}`)).count, 10);   // one count per failure: 14 adds none
+  const fails = a.records("auth.signin");
+  assert.equal(fails.length, 10);
+  assert.ok(fails.every((r) => r.identifierHash === hash && r.actorId === "anonymous" && r.subjectId === "u1" && r.purposeId === SECURITY));
+  assert.deepEqual(fails.map((r) => r.failureCategory), Array(10).fill("bad_credential"));
+  const locks = a.records("auth.lock");
+  assert.deepEqual(locks.map((r) => [r.actorId, r.actorType, r.subjectId, r.identifierHash, r.priorFailures]), [["rate-limiter", "service", "u1", hash, 10]]);
+  // Locked (the right password) and an unknown identifier at the same stage get the same answer; 14 records both.
+  const locked = await a.signin("asha@example.in", "right");
+  for (let i = 0; i < 3; i++) await a.signin("nobody@example.in", "wrong");
+  const unknown = await a.signin("nobody@example.in", "wrong");
+  assert.deepEqual(answerOf(locked), answerOf(unknown));
+  assert.deepEqual(a.records("auth.signin").slice(-5).map((r) => [r.failureCategory, r.subjectId]),
+    [["account_locked", null], ["unknown_account", null], ["unknown_account", null], ["unknown_account", null], ["unknown_account", null]]);
+  assert.equal(a.records("auth.lock").length, 1);
+  // Staff unlock (12), then a success: 14 records it with 12's priorFailures.
+  await a.authThrottle.unlock({ id: "st1", type: "staff" }, "asha@example.in", "u1", { requestId: "req-st1" });
+  const ok = await a.signin("asha@example.in", "right");
+  assert.equal(ok.status, 200);
+  assert.deepEqual(a.records("auth.unlock").map((r) => [r.actorId, r.subjectId]), [["st1", "u1"]]);
+  assert.deepEqual([a.records("auth.signin").at(-1).outcome, a.records("auth.signin").at(-1).priorFailures], ["success", 0]);
+  assert.deepEqual(a.alerts.map((x) => x.name), ["rate-limit-provisional"]);   // no unattributed write, no failed write
+});
+
+test("batch 3: a signed-out rights request is limited by the real rateLimiter; the refusal is recorded as anonymous, not alerted", async () => {
+  const a = app3();
+  const req = a.httpReq({ path: "/api/rights-requests", socket: { remoteAddress: "198.51.100.20" } });
+  for (let i = 0; i < 5; i++) assert.equal((await a.intake(req)).status, 201);
+  const sixth = await a.intake(req);
+  assert.equal(sixth.status, 429);
+  assert.ok(sixth.retryAfterSeconds > 0);
+  const [refusal] = a.records().filter((r) => r.eventType === "request.open" && r.outcome === "denied");
+  assert.deepEqual([refusal.actorId, refusal.actorType, refusal.failureCategory, refusal.sourceAddress], ["anonymous", "user", "rate_limited", "198.51.100.20"]);
+  assert.equal(a.records("request.open").filter((r) => r.outcome === "success").length, 5);
+  // No usable client address: consume refuses with 400, never one shared bucket (requests/README.md).
+  await assert.rejects(a.intake(a.httpReq({ socket: {} })), (e) => e.status === 400);
+  assert.deepEqual(a.alerts.map((x) => x.name), ["rate-limit-provisional"]);
+});
+
+test("batch 3: removing a role through roleAdmin ends the person's sessions in 09's store, and the records name the admin", async () => {
+  const a = app3();
+  const s2 = await a.sessionStore.create({ actorId: "s2", actorType: "staff" });
+  assert.equal((await a.sessionGuard.check(s2.sessionId, { userInitiated: true })).actorId, "s2");
+  assert.deepEqual(await a.roleAdmin.revoke("a1", "s2", "support-agent", { requestId: "req-a1", sourceAddress: "203.0.113.9" }), { revoked: true });
+  await assert.rejects(a.sessionGuard.check(s2.sessionId), (e) => e.status === 401);
+  const [t] = a.records("session.terminate");
+  assert.deepEqual([t.actorId, t.actorType, t.subjectId, t.endReason, t.requestId, t.purposeId], ["a1", "staff", "s2", "account-change", "req-a1", SECURITY]);
+  assert.deepEqual(a.records("role.revoke").map((r) => r.actorId), ["a1"]);
+});
+
+test("batch 3: a CSRF refusal is an authz.denied record from the session's actor; on a public route it is anonymous, not alerted", async () => {
+  const a = app3();
+  const session = { actorId: "u1", actorType: "user" };
+  const token = a.csrfGuard.issue(session);
+  const req = a.httpReq({ path: "/api/profile", session, headers: { origin: "https://evil.example", "x-csrf-token": token }, body: { actorId: "a1" } });
+  await assert.rejects(a.csrfGuard.verify(req, session, a.auditContext.fromRequest(req)), (e) => e.status === 403);
+  await a.csrfGuard.verify({ ...req, headers: { origin: ORIGIN, "x-csrf-token": token } }, session, a.auditContext.fromRequest(req));   // passes
+  const pub = a.httpReq({ path: "/api/signin", headers: { origin: "https://evil.example" } });
+  await assert.rejects(a.csrfGuard.verify(pub, undefined, a.auditContext.fromRequest(pub, { publicRoute: true })), (e) => e.status === 403);
+  assert.deepEqual(a.records("authz.denied").map((r) => [r.actorId, r.actorType, r.failureCategory, r.purposeId, r.sourceAddress]),
+    [["u1", "user", "csrf_origin", SECURITY, "203.0.113.9"], ["anonymous", "user", "csrf_origin", SECURITY, "203.0.113.9"]]);
+  assert.deepEqual([a.logLines, a.alerts.map((x) => x.name)], [[], ["rate-limit-provisional"]]);
 });

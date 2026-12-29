@@ -65,6 +65,7 @@ function setup({ denialAlert, auditAllowed, secondApprover } = {}) {
   const writes = [];
   const alerts = [];
   const terminated = [];
+  const terminations = [];
   const errors = [];
   let now = Date.parse("2026-12-24T10:00:00.000Z");
   const roleStore = createMemoryRoleStore({
@@ -74,14 +75,14 @@ function setup({ denialAlert, auditAllowed, secondApprover } = {}) {
       ["a2", "role-admin"], ["ap1", "access-approver"], ["svc", "order-clerk"]],
   });
   const d = {
-    audit, writes, alerts, terminated, errors, roleStore, securityPurposeId: SECURITY,
+    audit, writes, alerts, terminated, terminations, errors, roleStore, securityPurposeId: SECURITY,
     tick: (ms) => { now += ms; },
     catalogue: loadCatalogue(CATALOGUE),
     auditRecorder: fakeRecorder(audit, writes),
     alertSink: { raise: async (name, details) => { alerts.push({ name, ...details }); } },
     clockSource: { now: () => new Date(now) },
     eventLogger: { error: (message, fields) => { errors.push({ message, ...fields }); } },
-    sessionStore: { terminateAllFor: async (id) => { terminated.push(id); } },
+    sessionStore: { terminateAllFor: async (id, options) => { terminated.push(id); terminations.push({ id, ...options }); } },
     scopeResolver: createScopeResolver({
       order: async (actorId) => (TENANT[actorId] ? { tenantId: TENANT[actorId] } : null),
       report: async (actorId) => ({ tenantId: TENANT[actorId] }),
@@ -375,6 +376,11 @@ test("T15 after a role is removed or a leaver is processed, the next request is 
   await rejectsWith(d.guard.require("an1", "report:run"), 403);
   assert.deepEqual(d.terminated, ["s2", "an1"]);
   await rejectsWith(d.roles.revoke("s1", "s2", "order-clerk"), 403);                    // only role admins
+  // The admin reaches 09's terminateAllFor as ctx, so the session records name who removed the role.
+  await d.roleStore.transaction(async (tx) => { await d.roleStore.assign(tx, "s2", "order-clerk", { grantedBy: "a1", requestedBy: "a1", at: "x" }); });
+  await d.roles.revoke("a1", "s2", "order-clerk", { requestId: "req-9", sourceAddress: "203.0.113.9" });
+  assert.deepEqual(d.terminations.at(-1), { id: "s2", ctx: { actorId: "a1", actorType: "staff", requestId: "req-9", sourceAddress: "203.0.113.9" } });
+  assert.deepEqual(d.terminations[1].ctx, { actorId: "a1", actorType: "staff" });     // revokeAll, no request context
 });
 
 test("T15 if ending sessions fails, the role is already gone and the error reaches the caller", async () => {

@@ -2,7 +2,7 @@
 
 Reference implementation of [`controls/09-auto-logout-control.md`](../../controls/09-auto-logout-control.md).
 Plain JavaScript, no dependencies, Node 18 or later. It owns `sessionStore`: 07's `roleAdmin` and the account-change
-code of 06 call `sessionStore.terminateAllFor(actorId)`.
+code of 06 call `sessionStore.terminateAllFor(actorId, { reason?, ctx? })`.
 
 | File | What it is |
 |---|---|
@@ -55,7 +55,7 @@ export const { sessionStore, sessionGuard } = createSessions(
   { logoutRedirect: "/signed-out" },                           // R12: fixed; never from the request
 );
 export const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, sessionStore, clockSource,
-  securityPurposeId: "security-monitoring" });                 // removing a role ends the person's sessions
+  securityPurposeId: "security-monitoring" });                 // removing a role ends the person's sessions, naming the admin
 
 const BACKGROUND = new Set(["/api/ping", "/api/notifications/poll"]);   // R04: these never reset the idle timer
 
@@ -126,13 +126,14 @@ field or a header. `logout` takes only the cookie: another user's ID in a header
 **Options:** `maxSessions` (D4, default `{ user: null, staff: 1 }`: past the cap, the oldest sessions end with
 `session.terminate`), `logoutRedirect` (R12: a same-site path; `//host`, `https://...` and backslashes are refused at
 start-up), `serviceActorId` (default `session-service`: the actor of `session.expire` and of `terminateAllFor` called
-without `ctx`, as 07's `roleAdmin` does), `idFactory` (the `sessionRef` shown in lists and audit records).
+without `ctx`; 07's `roleAdmin` passes the admin as `ctx`), `idFactory` (the `sessionRef` shown in lists and audit
+records).
 
 **Events.** `auth.signout` names the session's own actor; `session.expire` the service; `session.terminate` the person
 who ended it, or the service. `resourceType: "session"`, `resourceId` the `sessionRef` (never the session ID),
 `subjectId` the session's owner, `purposeId` `securityPurposeId`, plus `requestId` and `sourceAddress` from `ctx`.
 Why a session ended (`idle`, `absolute`, `logout`, `user`, `admin`, `account-change`, `idp-logout`, `replaced`) is
-kept on the row as `endReason`.
+kept on the row and sent as `endReason`, the optional audit field 13 accepts on these three events.
 
 **Errors** carry `status`, `code` and, on a 401, `headers` (`END_HEADERS`). `toHttp(error)` returns
 `{ status, body, headers }`: 401 `no_session` / `session_expired`, 400 `bad_actor` / `bad_reason`, 404 `not_found`,
