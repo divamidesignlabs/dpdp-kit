@@ -234,6 +234,12 @@ const guardian = createGuardian({ subjectProfile, adapter: guardianOrders, autho
   ageVerifier: { verify: async (_i: { subjectId: string }) => ({ adult: true, ref: "kyc-1" }) } }, { mode: "children", purposeId: "privacy-duties" });
 // 32's guardian consent role wraps 07's guard for 01's markShown and 02's capture (guardian/README.md).
 const consentGuard = guardianConsentGuard(authorizationGuard, { subjectProfile, adapter: guardianOrders });
+void (async () => {                                                  // the grant's guardian flag is typed: no cast
+  const grant = await consentGuard.require({ id: "p1", type: "user" }, "consent:write", "c1", { requestId: ctx.requestId });
+  const byGuardian: boolean = grant.guardian === true;
+  const roles: string[] = grant.roles;                               // 07's Decision fields are still there
+  void [byGuardian, roles, consentGuard.findInScope, await consentGuard.allows({ id: "p1", type: "user" }, "consent:read", "c1")];
+})();
 void createNoticeRegistry({ adapter: noticeMemory(), purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
   retentionSchedule, contactSource, authorizationGuard: consentGuard, auditRecorder, alertSink, clockSource, notifier },
 { noticePurposeId: "privacy-duties", links: { notice: "/privacy", withdraw: "/privacy/consents", rights: "/privacy/requests",

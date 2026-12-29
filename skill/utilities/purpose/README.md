@@ -85,11 +85,16 @@ export const purposeCheck = createPurposeCheck({ flowPurposeMap, purposeRegister
   { securityPurposeId: "security-monitoring" });                                  // D3 "mixed", D4 "block" by default
 
 // A route: the actor comes from the server session (auditContext), never from the body.
+// Order: 07's findInScope resolves the person (silent 404), then 04's check, then the read.
 app.get("/api/learners/:id/notes", async (req, res) => {
   try {
     const actor = auditContext.fromRequest(req);
-    await purposeCheck.check(actor, "support-note-read", { subjectId: req.params.id });
-    res.json(await notes.forLearner(req.params.id));
+    const { requestId, sourceAddress } = actor;
+    const learner = await authorizationGuard.findInScope(actor.actorId, "note:read", req.params.id, {   // event: null
+      findOne: (filter) => learners.findOne(filter), exists: (id) => learners.exists(id),
+      subjectOf: (l) => l.id, requestId, sourceAddress });            // missing or out of scope: the same 404, no record
+    await purposeCheck.check(actor, "support-note-read", { subjectId: learner.id });   // the one data.read, or 403
+    res.json(await notes.forLearner(learner.id));
   } catch (error) {
     const { status, body } = toHttp(error);                 // 403 purpose_denied, 07's 403/404, 503, 401
     res.status(status).json(body);
@@ -131,8 +136,13 @@ writes `data.disclose` instead. Because the flow's permission has `event: null`,
 with `authorizationGuard.findInScope(actor, <the same permission>, id, { ..., purposeId })`: the guard still applies
 the scope and the same 404, and writes nothing more. `createPurposeCheck` refuses to start when the guard's catalogue
 gives a flow permission an event, because each read would then be recorded twice. Use a flow's permission only on
-routes that run this check; a person's own use writes no record (07's default). Run the check before the read: if the
-read then finds nothing (404), the use record stands as the attempt.
+routes that run this check; a person's own use writes no record (07's default).
+
+**Order on a route.** (1) Resolve the record id or its person with 07's `findInScope` and the flow's permission: a
+missing or out-of-scope id gets 07's silent 404 and nothing is written. (2) Then `check` with the subject `findInScope`
+returned (never one taken from the URL): it writes the one `data.read`, or the 403 and its `authz.denied`. (3) Only then
+read the data. Running `check` first would write an `authz.denied` (or a `data.read`) for every id that does not exist,
+and break 07's silent 404.
 
 | Binding | Called as |
 |---|---|

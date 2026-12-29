@@ -80,9 +80,9 @@ E examine, I interview (NIST SP 800-53A).
 |---|---|---|---|---|
 | R04 | Every personal-data field in `dataInventory` (27) is masked: names, emails, phones, dates of birth, government IDs, addresses, bank details, health data, free text, uploaded files. A column the masking plan does not name is refused | MUST | L2 | T03, T04 |
 | R05 | Masking is irreversible: deterministic values use a keyed HMAC whose key is generated per run and thrown away; never a plain hash, base64 or reversible encryption | MUST | S1 | T05 |
-| R06 | Masked values keep format and referential integrity: same input, same output across tables; valid email and phone formats | SHOULD | P1 | T06 |
+| R06 | Masked values keep format and referential integrity: same input, same output across tables; valid email and phone formats; the masked rows still meet the schema's constraints (fixed system ids such as 13's `unattributed` kept, a NOT NULL or CHECK-listed sensitive status set to one valid value, JSON columns still valid) | SHOULD | P1 | T06 |
 | R07 | Quasi-identifiers are generalised (birth date to year, pin code to district) so rows cannot be re-linked | MUST | S1, S2 | T07 |
-| R08 | Free text and uploaded files are replaced with placeholders, not partly masked | MUST | L2 | T08 |
+| R08 | Free text and uploaded files are replaced with placeholders, not partly masked; in a JSON column every string value is replaced and the JSON stays valid | MUST | L2 | T08 |
 
 ### 5.3 Around the environment
 
@@ -125,8 +125,10 @@ flowchart LR
    buckets, backups and fixtures. Resolve the bindings and ask D1–D5.
 2. Take the field list from `dataInventory` (27) and write the masking plan: one rule per field, `keep` only for
    columns that hold no personal data. Where the inventory lists keys, statuses and timestamps too, mask keys so joins
-   survive, shift timestamps by one offset per run, and keep a status only with a reviewed reason that it identifies
-   no one, so the masked copy still loads into the same schema.
+   survive (fixed system ids such as 13's `unattributed` stay as they are), shift timestamps by one offset per run,
+   keep a status only with a reviewed reason that it identifies no one (a sensitive one that is NOT NULL or
+   CHECK-listed gets one fixed valid value), and mask JSON columns leaf by leaf, so the masked copy still loads into
+   the same schema.
 3. Build `seedDataSource` (factories that produce D5 synthetic values) for dev and QA.
 4. Configure `maskingTool` to run inside production: a SQL job, PostgreSQL Anonymizer, a commercial tool, or the
    utility's `createMasker` in a JavaScript job.
@@ -196,9 +198,9 @@ Cases marked "unit" are implemented in `../utilities/masking/masking.test.mjs`.
 | T03 | R04 | Sample D4 rows per personal-data table in each environment and scan them | No real-looking values; the same scan on raw rows finds them | T, unit and database |
 | T04 | R04 | Check the masking plan against `dataInventory`; drop one field, mark one `keep` without a reason; mask a row with a column not in the plan, and a kept column holding an email | Complete plan passes; each gap is named and the masker refuses to start; both rows are refused | T, unit |
 | T05 | R05 | Mask the same value twice in one run and once in another; compare with an unkeyed hash and base64; use the masker after `close()`; grep the masking script for `md5(`, unkeyed `sha256(`, `encode(...,'base64')`, reversible encryption | Same within a run, different across runs, matches neither; refused after close; no match in the script | T unit, E |
-| T06 | R06 | Mask one email and customer ref in two tables; check formats; load the masked rows into the original schema with its constraints; run the host's join tests and form validators on masked data | Same masked value in both tables; valid email and 10-digit mobile; the rows load and joins match; validators pass | T unit, end to end |
+| T06 | R06 | Mask one email and customer ref in two tables; check formats; load the masked rows into the original schema with its constraints, including audit rows by `unattributed` and a sensitive NOT NULL status with a CHECK list; run the host's join tests and form validators on masked data | Same masked value in both tables; valid email and 10-digit mobile; fixed system ids kept; the rows load and joins match; validators pass | T unit, end to end |
 | T07 | R07 | Mask birth dates and pin codes, including unreadable values | Year only (`YYYY-01-01`); three digits then `000`; unreadable values become null | T, unit |
-| T08 | R08 | Mask free text and file keys; open 5 random uploaded files in non-prod | All are placeholders | T unit, E |
+| T08 | R08 | Mask free text, a JSON column and file keys; load the JSON into a `CHECK (json_valid(...))` column; open 5 random uploaded files in non-prod | All are placeholders; the JSON loads with its structure and no original string | T unit, E |
 | T09 | R09 | Start a non-prod deployment configured with a production key id, then with production key material under a non-prod name (keyed fingerprint); compare non-prod key ids and secret fingerprints with production | Start refused each time, naming the setting; all differ | T unit, E |
 | T10 | R10 | Start non-prod with a live vendor endpoint and with live outbound mail; trigger a password-reset email in non-prod | Start refused; the email lands in the sink or allow-list only | T unit, end to end |
 | T11 | R11 | Scan test fixtures, logs and bug-report attachments for real email domains, 10-digit mobiles, Aadhaar-like 12-digit and PAN numbers | No hits; synthetic D5 values pass | T, unit and CI |

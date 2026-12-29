@@ -656,11 +656,17 @@ test("batch 4: a use with no consent and a use outside the purpose get the same 
 test("batch 4: one support read through 04's check and 07's findInScope writes exactly one data.read, with the flow's classes", async () => {
   const a = app2();
   const staff = a.ctxOf("s1", "staff");
-  const decision = await a.purposeCheck.check(staff, "support-profile-read", { subjectId: "u1" });   // README "One record per use"
-  const profile = await a.authorizationGuard.findInScope({ id: staff.actorId, type: staff.actorType }, "profile:read", "u1", {
-    findOne: async (filter) => (filter.id === "u1" ? { id: "u1", name: "Asha" } : null), exists: async () => true,
-    subjectOf: (r) => r.id, requestId: staff.requestId, purposeId: decision.purposeId });
-  assert.equal(profile.name, "Asha");
+  const people = { u1: { id: "u1", name: "Asha" } };
+  const resolve = (id) => a.authorizationGuard.findInScope({ id: staff.actorId, type: staff.actorType }, "profile:read", id, {
+    findOne: async (filter) => people[filter.id] ?? null, exists: async (x) => x in people,
+    subjectOf: (r) => r.id, requestId: staff.requestId, purposeId: "learner-support" });
+  // README "Order on a route": findInScope first (silent 404), then 04's check, then the read.
+  const missing = await resolve("u999").catch((e) => e);
+  assert.equal(missing.status, 404);
+  assert.deepEqual([a.records("authz.denied").length, a.records("data.read").length], [0, 0]);   // nothing for a missing id
+  const person = await resolve("u1");
+  await a.purposeCheck.check(staff, "support-profile-read", { subjectId: person.id });
+  assert.equal(person.name, "Asha");
   assert.deepEqual(a.records("data.read").map((r) => [r.actorId, r.subjectId, r.purposeId, r.dataClasses, r.requestId]),
     [["s1", "u1", "learner-support", ["profile.name", "contact.email"], staff.requestId]]);
   assert.deepEqual(a.alerts, []);

@@ -209,7 +209,8 @@ the HTTP request ID, and `rightsRequestId` names the 31 row an action serves.
   the purpose get the same 403 body; an objection stops the processor, hands the purpose's classes to 17 and refuses
   the next send; a 05 high-risk field is sealed, opened under its purpose with a `data.read` and exported in clear for
   the person; a parent with no 07 role consents for her child through 32's `guardianConsentGuard` and is refused for
-  another; one support read through 04's check and 07's `findInScope` writes exactly one `data.read`; 10's schema is
+  another; one support read through 07's `findInScope` then 04's check writes exactly one `data.read`, and a missing id
+  writes nothing; 10's schema is
   built from 05's API names and runs before 05's `bind`; a breach is opened, approved and sent through the notifier,
   the child's guardian included, and a guardian affected herself gets both notices; and 28's guard refuses a
   production endpoint.

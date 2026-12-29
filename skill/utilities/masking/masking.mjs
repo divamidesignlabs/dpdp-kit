@@ -39,9 +39,14 @@ export function toHttp(error) {
 /**
  * `keep` is for columns that hold no personal data. For a dataInventory field it needs the plan's reviewed reason,
  * `{ "rule": "keep", "nonPersonal": "<reason>" }`, and every kept value is scanned. `id` masks keys so joins and integer
- * types survive; `shift` moves timestamps by one per-run number of days, the same for every row.
+ * types survive, keeping the fixed system ids in `PRESERVED_IDS` (and `{ "rule": "id", "preserve": [...] }`) as they
+ * are; `shift` moves timestamps by one per-run number of days, the same for every row. `constant` writes one fixed
+ * valid value (`{ "rule": "constant", "value": "..." }`) for a sensitive status column that is NOT NULL or has a CHECK
+ * list; `json` keeps a JSON column valid and its structure, replacing every string leaf (and the values of `keys`).
  */
-export const MASK_RULES = Object.freeze(["keep", "id", "shift", "name", "email", "phone", "birthDate", "pincode", "token", "null", "text", "file"]);
+export const MASK_RULES = Object.freeze(["keep", "id", "shift", "name", "email", "phone", "birthDate", "pincode", "token", "null", "text", "file", "constant", "json"]);
+/** Fixed system actor ids (13's `unattributed`, 12/14's `anonymous`) that `id` always keeps: 13's audit CHECKs tie them to an actor type. */
+export const PRESERVED_IDS = Object.freeze(["unattributed", "anonymous"]);
 /** `shift` moves every timestamp back by a whole number of days in this range, picked once per run. */
 export const SHIFT_DAYS = Object.freeze({ min: 30, max: 395 });
 
@@ -56,13 +61,29 @@ export const DEFAULT_SYNTHETIC = Object.freeze({
 });
 
 const isPlainObject = (o) => o !== null && typeof o === "object" && !Array.isArray(o);
-/** A plan entry is a rule name, or `{ rule: "keep", nonPersonal: "<reason>" }`. Anything else is `{ rule: undefined }`. */
+const shortText = (v, max = 200) => typeof v === "string" && v.trim() !== "" && Buffer.byteLength(v, "utf8") <= max;
+const textList = (v, max) => Array.isArray(v) && v.length <= 50 && v.every((x) => shortText(x, max));
+const OBJECT_ENTRIES = '{ rule: "keep", nonPersonal }, { rule: "id", preserve }, { rule: "constant", value } or { rule: "json", keys }';
+/**
+ * A plan entry is a rule name (not `constant`, which needs its value), `{ rule: "keep", nonPersonal: "<reason>" }`,
+ * `{ rule: "id", preserve: ["<fixed id>"] }`, `{ rule: "constant", value }` or `{ rule: "json", keys?: ["<key>"] }`.
+ * Anything else, a preserved id that a masked id could equal (digits, `id_...`) and a constant or preserved id the
+ * scanner flags are `{ rule: undefined }`.
+ */
 function entryOf(e) {
-  if (typeof e === "string") return { rule: e, nonPersonal: null };
-  if (isPlainObject(e) && Object.keys(e).every((k) => k === "rule" || k === "nonPersonal") && e.rule === "keep"
-    && typeof e.nonPersonal === "string" && e.nonPersonal.trim() && Buffer.byteLength(e.nonPersonal, "utf8") <= 200)
-    return { rule: "keep", nonPersonal: e.nonPersonal };
-  return { rule: undefined, nonPersonal: null };
+  const base = { rule: undefined, nonPersonal: null, preserve: PRESERVED_IDS, value: undefined, keys: [] };
+  if (typeof e === "string") return e === "constant" ? base : { ...base, rule: e };
+  if (!isPlainObject(e)) return base;
+  const only = (...names) => Object.keys(e).every((k) => k === "rule" || names.includes(k));
+  const looksPersonal = (v) => scanDefault(String(v)).length > 0;
+  if (e.rule === "keep" && only("nonPersonal") && shortText(e.nonPersonal)) return { ...base, rule: "keep", nonPersonal: e.nonPersonal };
+  if (e.rule === "id" && only("preserve") && textList(e.preserve, 64)
+    && e.preserve.every((v) => !/^\d+$/.test(v) && !v.startsWith("id_") && !looksPersonal(v)))
+    return { ...base, rule: "id", preserve: [...new Set([...PRESERVED_IDS, ...e.preserve])] };
+  if (e.rule === "constant" && only("value") && (typeof e.value === "boolean" || (typeof e.value === "number" && Number.isFinite(e.value))
+    || shortText(e.value)) && !looksPersonal(e.value)) return { ...base, rule: "constant", value: e.value };
+  if (e.rule === "json" && only("keys") && (e.keys === undefined || textList(e.keys, 200))) return { ...base, rule: "json", keys: e.keys ?? [] };
+  return base;
 }
 
 /**
@@ -81,7 +102,7 @@ export function checkMaskingPlan(plan, dataInventory) {
     if (!isPlainObject(fields)) { problems.push(`${store}: must be an object of field -> rule`); continue; }
     for (const [field, e] of Object.entries(fields))
       if (!MASK_RULES.includes(entryOf(e).rule))
-        problems.push(`${store}.${field}: unknown rule ${typeof e === "string" ? `"${e}"` : "(only { rule: \"keep\", nonPersonal: \"<reason>\" } is an object)"}`);
+        problems.push(`${store}.${field}: unknown rule ${typeof e === "string" ? `"${e}"` : `(an object is ${OBJECT_ENTRIES}, with valid values)`}`);
   }
   for (const row of dataInventory.list()) {
     for (const field of row.fields) {
@@ -118,6 +139,8 @@ export function createMasker({ dataInventory }, options = {}) {
   const checked = checkMaskingPlan(plan, dataInventory);
   if (!checked.ok) throw new MaskingError(500, "masking_plan_incomplete", "the masking plan does not cover every personal field", checked.problems);
   const stores = plan.stores;
+  const entries = new Map(Object.entries(stores).map(([store, fields]) =>
+    [store, new Map(Object.entries(fields).map(([field, e]) => [field, entryOf(e)]))]));   // parsed once per run
   let key = randomBytes(32);
   const counts = new Map();
   const shiftDays = randomInt(SHIFT_DAYS.min, SHIFT_DAYS.max + 1);                 // one offset per run, every row
@@ -147,11 +170,40 @@ export function createMasker({ dataInventory }, options = {}) {
     return new Date(day.getTime() - ms).toISOString().slice(0, 10) + m[2];
   };
 
-  const apply = (rule, value) => {
+  /** JSON: structure, numbers, booleans and nulls kept; every string leaf and every value under `keys` replaced. */
+  const maskJson = (value, keys, where) => {
+    let doc = value;
+    const asText = typeof value === "string";
+    if (asText) { try { doc = JSON.parse(value); } catch { return null; } }                 // unreadable: dropped, never kept
+    else if (!(isPlainObject(doc) || Array.isArray(doc) || typeof doc === "number" || typeof doc === "boolean")) return null;
+    const personal = () => new MaskingError(422, "json_value_looks_personal", "a JSON key or number looks personal: name it in keys", [where]);
+    const walk = (node, named) => {
+      if (node === null) return null;
+      if (named || typeof node === "string") return syn.textPlaceholder;
+      if (Array.isArray(node)) return node.map((n) => walk(n, false));
+      if (isPlainObject(node)) {
+        const out = {};
+        for (const [k, v] of Object.entries(node)) {
+          if (scanKept(k).length) throw personal();
+          out[k] = walk(v, keys.includes(k));
+        }
+        return out;
+      }
+      if (typeof node === "number" && scanKept(String(node)).length) throw personal();       // a mobile or Aadhaar as a number
+      return node;
+    };
+    const out = walk(doc, false);
+    return asText ? JSON.stringify(out) : out;
+  };
+
+  const apply = (e, value, where) => {
+    const { rule } = e;
+    if (rule === "constant") return e.value;                                     // every row, so NOT NULL and CHECK hold
     if (value === null || value === undefined) return null;
     switch (rule) {
       case "keep": return value;
-      case "id": return maskId(value);
+      case "id": return typeof value === "string" && e.preserve.includes(value) ? value : maskId(value);   // fixed system ids kept
+      case "json": return maskJson(value, e.keys, where);
       case "shift": return shift(value);
       case "null": return null;
       case "text": return syn.textPlaceholder;                                   // R08: replaced, not partly masked
@@ -185,17 +237,17 @@ export function createMasker({ dataInventory }, options = {}) {
      */
     maskRow(storeName, row, { table } = {}) {
       if (!key) throw new MaskingError(500, "masker_closed", "this masking run is closed; start a new one");
-      const fields = Object.hasOwn(stores, storeName) ? stores[storeName] : null;
+      const fields = Object.hasOwn(stores, storeName) ? entries.get(storeName) : null;
       if (!fields) throw new MaskingError(422, "unplanned_store", `store ${storeName} is not in the masking plan`);
       const out = {};
       const unplanned = [];
       for (const column of Object.keys(row)) {
         const name = table ? `${table}.${column}` : column;
-        const e = Object.hasOwn(fields, name) ? entryOf(fields[name]) : undefined;
+        const e = fields.get(name);
         if (e === undefined) { unplanned.push(`${storeName}.${name}`); continue; }
         if (e.nonPersonal && row[column] != null && typeof row[column] !== "object" && scanKept(String(row[column])).length)
           throw new MaskingError(422, "kept_value_looks_personal", "a column kept as non-personal holds a real-looking value", [`${storeName}.${name}`]);
-        out[column] = apply(e.rule, row[column]);
+        out[column] = apply(e, row[column], `${storeName}.${name}`);
       }
       if (unplanned.length) throw new MaskingError(422, "unplanned_column", "a column is not in the masking plan", unplanned);
       const k = table ? `${storeName}.${table}` : storeName;
@@ -249,6 +301,8 @@ function scanner(options = {}) {
     return found;
   };
 }
+
+const scanDefault = scanner();
 
 /** Real-looking values in a text (a fixture, a log, a bug report). Hits carry the kind and line, never the value. */
 export function scanText(text, options = {}) {

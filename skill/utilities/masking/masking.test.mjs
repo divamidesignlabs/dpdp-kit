@@ -14,7 +14,7 @@ import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "
 import { loadRegisters } from "../registers/registers.mjs";
 import {
   APPROVE_PERMISSION, DEFAULT_SYNTHETIC, MASK_RULES, MaskingError, RECORD_PERMISSION, checkMaskingPlan, createMasker,
-  createMemoryAdapter, createNonProdGuard, createRefreshLog, keyFingerprint, sampleRows, scanRows, scanText, toHttp, verhoeffValid,
+  createMemoryAdapter, createNonProdGuard, createRefreshLog, keyFingerprint, PRESERVED_IDS, sampleRows, scanRows, scanText, toHttp, verhoeffValid,
 } from "./masking.mjs";
 
 const SEC = "security-monitoring";
@@ -170,7 +170,7 @@ test("T04 keep on an inventory field needs the plan's nonPersonal reason, and a 
   bare.stores[FULL]["users.status"] = "keep";
   bare.stores[FULL]["orders.placed_at"] = { rule: "shift", nonPersonal: "x" };
   assert.deepEqual(checkMaskingPlan(bare, registers.dataInventory).problems, [
-    `${FULL}.orders.placed_at: unknown rule (only { rule: "keep", nonPersonal: "<reason>" } is an object)`,
+    `${FULL}.orders.placed_at: unknown rule (an object is { rule: "keep", nonPersonal }, { rule: "id", preserve }, { rule: "constant", value } or { rule: "json", keys }, with valid values)`,
     `${FULL}.users.status: personal field (account.state) cannot be kept without nonPersonal and a reason`,
   ]);
   assert.equal(checkMaskingPlan({ version: "v", stores: { [FULL]: { ...FULL_PLAN().stores[FULL], "users.status": { rule: "keep", nonPersonal: " " } } } },
@@ -224,6 +224,78 @@ test("T06 masked rows load back into the original SQLite schema with its constra
   assert.deepEqual(join(dst), join(src));
   assert.equal(dst.prepare("SELECT count(*) AS n FROM users WHERE email LIKE '%@example.test'").get().n, 2);
   assert.equal(scanRows(dst.prepare("SELECT * FROM users").all().map((r) => ({ ...r }))).length, 0);
+});
+
+// Columns whose valid values are fixed by the schema: 13's audit actor CHECKs, a sensitive NOT NULL status with a CHECK
+// list, and a JSON column under json_valid.
+const BOUND_PLAN = (over = {}) => ({ version: "mask-5", stores: { [FULL]: { ...FULL_PLAN().stores[FULL],
+  "audit_records.event_id": "keep", "audit_records.actor_id": { rule: "id", preserve: ["rights-desk"] }, "audit_records.actor_type": "keep",
+  "users.health": { rule: "constant", value: "none" }, "users.prefs": { rule: "json", keys: ["age"] }, ...over } } });
+const AUDIT_SCHEMA = `CREATE TABLE audit_records (event_id TEXT PRIMARY KEY, actor_id TEXT NOT NULL,
+  actor_type TEXT NOT NULL CHECK (actor_type IN ('user', 'staff', 'service', 'system')),
+  CHECK ((actor_type = 'system') = (actor_id = 'unattributed')), CHECK (actor_id <> 'anonymous' OR actor_type = 'user'));`;
+const insertAll = (db, table, rows) => { for (const r of rows) { const cols = Object.keys(r);
+  db.prepare(`INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...cols.map((c) => r[c])); } };
+
+test("T06 id keeps 13's fixed actor ids (and the plan's preserve list), so a masked audit row still satisfies 13's CHECKs", () => {
+  const registers = fullRegisters();
+  assert.deepEqual([...PRESERVED_IDS], ["unattributed", "anonymous"]);
+  assert.deepEqual(checkMaskingPlan(BOUND_PLAN(), registers.dataInventory), { ok: true, problems: [] });
+  for (const preserve of [["42"], ["id_abc"], ["asha@gmail.com"], [""], "unattributed"])   // a masked id could equal it, or it is personal
+    assert.equal(checkMaskingPlan(BOUND_PLAN({ "audit_records.actor_id": { rule: "id", preserve } }), registers.dataInventory).ok, false, String(preserve));
+  const m = createMasker(registers, { plan: BOUND_PLAN() });
+  const rows = [["e1", "unattributed", "system"], ["e2", "anonymous", "user"], ["e3", "rights-desk", "service"], ["e4", "s1", "staff"]]
+    .map(([event_id, actor_id, actor_type]) => m.maskRow(FULL, { event_id, actor_id, actor_type }, { table: "audit_records" }));
+  assert.deepEqual(rows.slice(0, 3).map((r) => r.actor_id), ["unattributed", "anonymous", "rights-desk"], "fixed ids kept as they are");
+  assert.match(rows[3].actor_id, /^id_[a-p]{24}$/, "a person's id is still masked");
+  const plain = createMasker(registers, { plan: { ...BOUND_PLAN(), stores: { [FULL]: { ...BOUND_PLAN().stores[FULL], "audit_records.actor_id": "id" } } } });
+  assert.equal(plain.maskRow(FULL, { actor_id: "unattributed" }, { table: "audit_records" }).actor_id, "unattributed", "kept by the plain id rule too");
+  if (sqlite) {
+    const db = new sqlite.DatabaseSync(":memory:");
+    db.exec(AUDIT_SCHEMA);
+    insertAll(db, "audit_records", rows);                                               // throws on a CHECK violation
+    assert.equal(db.prepare("SELECT count(*) AS n FROM audit_records").get().n, 4);
+  }
+});
+
+test("T06 constant writes one fixed valid value to a sensitive status column, so NOT NULL and its CHECK list hold", () => {
+  const registers = fullRegisters();
+  for (const e of ["constant", { rule: "constant" }, { rule: "constant", value: null }, { rule: "constant", value: "asha@gmail.com" }, { rule: "constant", value: "none", nonPersonal: "x" }])
+    assert.equal(checkMaskingPlan(BOUND_PLAN({ "users.health": e }), registers.dataInventory).ok, false, JSON.stringify(e));
+  const m = createMasker(registers, { plan: BOUND_PLAN() });
+  const out = ["diabetes", "asthma", "none", null].map((health, i) => m.maskRow(FULL, { id: i + 1, email: `p${i}@gmail.com`, status: "active",
+    created_at: "2026-01-10T10:00:00Z", health }, { table: "users" }));
+  assert.deepEqual(out.map((r) => r.health), ["none", "none", "none", "none"], "one value for every row: the status says nothing");
+  if (sqlite) {
+    const db = new sqlite.DatabaseSync(":memory:");
+    db.exec(SCHEMA.replace("created_at TEXT NOT NULL", "health TEXT NOT NULL CHECK (health IN ('none', 'diabetes', 'asthma')), created_at TEXT NOT NULL"));
+    insertAll(db, "users", out);
+    assert.deepEqual(db.prepare("SELECT DISTINCT health FROM users").all().map((r) => r.health), ["none"]);
+  }
+});
+
+test("T08 json keeps a JSON column valid with its structure, every string replaced; it loads under CHECK (json_valid(...))", { skip: !sqlite && "node:sqlite not available" }, () => {
+  const registers = fullRegisters();
+  assert.equal(checkMaskingPlan(BOUND_PLAN({ "users.prefs": { rule: "json", keys: [1] } }), registers.dataInventory).ok, false);
+  const m = createMasker(registers, { plan: BOUND_PLAN() });
+  const prefs = { lang: "hi", alerts: { email: "asha@gmail.com", sms: true }, tags: ["night owl", 3], age: 34, score: null };
+  const mask = (value) => m.maskRow(FULL, { prefs: value }, { table: "users" }).prefs;
+  const text = mask(JSON.stringify(prefs));
+  const P = DEFAULT_SYNTHETIC.textPlaceholder;
+  assert.deepEqual(JSON.parse(text), { lang: P, alerts: { email: P, sms: true }, tags: [P, 3], age: P, score: null }, "structure kept, strings and named keys replaced");
+  assert.deepEqual(mask(prefs), JSON.parse(text), "a driver's parsed object comes back as an object");
+  assert.equal(mask("{not json"), null, "unreadable: dropped, never kept");
+  for (const bad of [{ "asha@gmail.com": 1 }, { phone: 9876543210 }]) {
+    const err = (() => { try { mask(JSON.stringify(bad)); } catch (e) { return e; } })();
+    assert.deepEqual([err?.status, err?.code, err?.problems], [422, "json_value_looks_personal", [`${FULL}.users.prefs`]]);
+    assert.ok(!JSON.stringify(toHttp(err)).includes("asha") && !JSON.stringify(toHttp(err)).includes("98765"));
+  }
+  const db = new sqlite.DatabaseSync(":memory:");
+  db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, prefs TEXT NOT NULL CHECK (json_valid(prefs)))");
+  insertAll(db, "users", [{ id: 1, prefs: text }, { id: 2, prefs: mask("[]") }]);
+  const back = db.prepare("SELECT json_extract(prefs, '$.alerts.sms') AS sms, json_extract(prefs, '$.alerts.email') AS email FROM users WHERE id = 1").get();
+  assert.deepEqual({ ...back }, { sms: 1, email: P });
+  assert.deepEqual(scanRows(db.prepare("SELECT * FROM users").all().map((r) => ({ ...r }))), []);
 });
 
 test("T05 masking is a keyed HMAC with a per-run key: stable within a run, different across runs, no plain hash or base64, key destroyed", () => {

@@ -132,6 +132,13 @@ export interface WrappableGuard {
   require(actor: any, permission: string, subjectId?: any, ctx?: any): any;
   allows?(actor: any, permission: string, subjectId?: any, ctx?: any): any;
 }
+/** A grant from `guardianConsentGuard`'s `require`: `guardian: true` when the guardian rule granted it, absent when 07 did. */
+export type GuardianGrant<D> = D & { guardian?: true };
+/** `guard` with `require` returning a `GuardianGrant` (read `grant.guardian` with no cast) and `allows` always present. */
+export type GuardianConsentGuard<G extends WrappableGuard> = Omit<G, "require" | "allows"> & {
+  require(...args: Parameters<G["require"]>): Promise<GuardianGrant<Awaited<ReturnType<G["require"]>>>>;
+  allows(...args: Parameters<G["require"]>): Promise<boolean>;
+};
 /**
  * 07's guard, with `consent:write` and `consent:read` granted to a person's recorded guardian for her own ward only
  * (a child's `guardianSubjectId`; a guarded adult's with an approved order). Every other call goes to `guard`. Pass the
@@ -140,7 +147,7 @@ export interface WrappableGuard {
 export declare function guardianConsentGuard<G extends WrappableGuard>(guard: G, deps: {
   subjectProfile: SubjectProfileReader;
   adapter: Pick<GuardianOrderAdapter<any>, "findApproved">;
-}): G;
+}): GuardianConsentGuard<G>;
 
 /** Storage adapter. `insert`, `lockForReview` and `update` run only inside `transaction`, with its `tx`. */
 export interface GuardianOrderAdapter<Tx = unknown> {

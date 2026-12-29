@@ -17,7 +17,7 @@ Run the tests: `node --test skill/utilities/masking/masking.test.mjs`
 | Part | Does | Control 28 |
 |---|---|---|
 | `checkMaskingPlan(plan, dataInventory)` | Every field of every `dataInventory` row (27) has a rule; `keep` on one needs the plan's `nonPersonal` reason; unknown rules are refused. Checked at run time: pass `JSON.parse(text)` as it is | R04 |
-| `createMasker({ dataInventory }, { plan })` | Refuses to start on an incomplete plan. `maskRow` copies only planned columns and refuses a row with an unplanned column or store, or a value kept as non-personal that the scanner flags. Keyed HMAC with a 32-byte key made per run, never exposed, zeroed by `close()`. The output loads back into the same schema: `id` keeps keys joinable and integers integers, `shift` keeps timestamps in their format | R04–R08 |
+| `createMasker({ dataInventory }, { plan })` | Refuses to start on an incomplete plan. `maskRow` copies only planned columns and refuses a row with an unplanned column or store, or a value kept as non-personal that the scanner flags. Keyed HMAC with a 32-byte key made per run, never exposed, zeroed by `close()`. The output loads back into the same schema: `id` keeps keys joinable, integers integers and 13's fixed actor ids as they are, `shift` keeps timestamps in their format, `constant` fills a NOT NULL or CHECK-listed status, `json` keeps a JSON column valid | R04–R08 |
 | `scanText`, `scanRows`, `sampleRows` | The `piiScanner` checks: real email domains, Indian mobiles, Aadhaar-like numbers (Verhoeff-valid 12 digits), PAN; hits carry kind and position, never the value. A uniform D4 sample | R11, R12, T03 |
 | `createNonProdGuard(...).check(runtime)` | At start-up of a non-prod deployment: refuses when an endpoint names production, a key id is production's, a key's `keyFingerprint` matches a production key's, or outbound mail/SMS is not a sink or allow-list. A live D3 exception returns `treatAsProduction: true` with an alert; an ended one refuses. `allowsRecipient(address)` for your notifier | R09, R10, R14, R15 |
 | `createRefreshLog(...).record(actor, entry, ctx)` | One complete record per refresh: deletion of the unmasked copy after masking, D4 sample clean, scan hits ticketed, approver holds `nonprod-refresh:approve` and is not the operator. Stored with a `data.create` audit record in one transaction | R03, R12, R13 |
@@ -39,7 +39,8 @@ Run the tests: `node --test skill/utilities/masking/masking.test.mjs`
 - **Whether a kept column identifies a person.** 27's inventory has no "identifies a person" marker, so the kit cannot
   decide it: a reviewer writes the `nonPersonal` reason in the plan, and the masker scans every kept value (any
   real-looking email, mobile, Aadhaar or PAN number stops the run). A status that is itself sensitive (a health
-  condition, a caste) is personal data: mask it with `token` or `null`, never `keep`.
+  condition, a caste) is personal data: mask it with `token` or `null`, never `keep`; where the column is NOT NULL or
+  has a CHECK list those would break, use `{ "rule": "constant", "value": "<one valid value>" }`.
 
 ## Masking plan
 
@@ -52,7 +53,9 @@ Run the tests: `node --test skill/utilities/masking/masking.test.mjs`
       "users.dob": "birthDate", "users.pincode": "pincode", "users.gov_id": "null", "users.customer_ref": "token",
       "users.plan": { "rule": "keep", "nonPersonal": "price plan name: gold, basic" }, "users.created_at": "shift",
       "orders.id": "id", "orders.user_id": "id", "orders.contact_email": "email", "tickets.body": "text",
-      "documents.storage_key": "file"
+      "documents.storage_key": "file", "users.health": { "rule": "constant", "value": "none" },
+      "users.prefs": { "rule": "json", "keys": ["age"] },
+      "audit_records.actor_id": { "rule": "id", "preserve": ["rights-desk"] }
     }
   }
 }
@@ -64,7 +67,7 @@ Field names are matched exactly as written in `dataInventory` `fields`. Write th
 | Rule | Output | Why |
 |---|---|---|
 | `keep` | Unchanged | Columns holding no personal data only. A `dataInventory` field needs `{ "rule": "keep", "nonPersonal": "<reason>" }`, and each kept value is scanned (422 `kept_value_looks_personal`) |
-| `id` | An integer stays a positive safe integer; a digit string stays digits; other text becomes `id_<24 letters>` | Primary and foreign keys: keyed, the same input gives the same output in every table, so joins and `INTEGER PRIMARY KEY` columns survive (R06). Two inputs that land on one value stop the run (500 `id_collision`); run it again |
+| `id` | An integer stays a positive safe integer; a digit string stays digits; other text becomes `id_<24 letters>`. The fixed system ids in `PRESERVED_IDS` (`unattributed`, `anonymous`) stay as they are | Primary and foreign keys: keyed, the same input gives the same output in every table, so joins and `INTEGER PRIMARY KEY` columns survive (R06). Two inputs that land on one value stop the run (500 `id_collision`); run it again. 13's audit table ties `actor_id = 'unattributed'` to `actor_type = 'system'` in a CHECK, so those ids must survive. `{ "rule": "id", "preserve": ["rights-desk"] }` keeps more fixed ids (service actors such as 31's `serviceActorId`), added to the defaults; never digits, `id_...` or anything the scanner flags |
 | `shift` | The same timestamp moved back by one whole number of days (30 to 395, picked per run) | Dates and times: format, precision, time of day and zone kept (`2026-03-01`, `2026-03-01T09:30:00.123Z`, `2026-03-01 09:30:00`, epoch seconds or milliseconds), so intervals between rows and `CHECK` constraints hold; unreadable → null. Not for birth dates: use `birthDate` |
 | `name` | `User <8 letters>` | Keyed, stable within the run. Hash digits are written as letters (`0-9` → `g-p`) in `name`, `email` and `token`, so no masked value holds a digit run the scanner flags |
 | `email` | `u<16 letters>@example.test` (D5 `emailDomain`) | Lowercased and trimmed first, so joins hold (R06) |
@@ -74,8 +77,10 @@ Field names are matched exactly as written in `dataInventory` `fields`. Write th
 | `pincode` | First three digits + `000` | The sorting district (R07); unreadable → null |
 | `null` | `null` | Government IDs, bank details, anything not needed |
 | `text` / `file` | `[masked text]` / `placeholders/sample.pdf` | Replaced, never partly masked (R08) |
+| `constant` | The plan's `value` in every row, nulls included: `{ "rule": "constant", "value": "none" }` | A sensitive status (a health condition, a caste) whose column is NOT NULL or has a CHECK list, where `token` or `null` would not load. Pick a value the CHECK allows; a string, number or boolean the scanner does not flag. The bare string `"constant"` is refused |
+| `json` | The same JSON with every string leaf `[masked text]`, numbers, booleans and nulls kept; `{ "rule": "json", "keys": ["age"] }` also replaces the values under those keys | JSON columns: the text stays valid JSON with its structure, so `CHECK (json_valid(col))` holds and the app can parse the row (R06, R08). Text in, text out; a parsed object in, an object out; unparsable → null. A key or number the scanner flags (an email as a key, a mobile as a number) stops the run (422 `json_value_looks_personal`): name it in `keys` |
 
-`null` and `undefined` values stay `null` for every rule.
+`null` and `undefined` values stay `null` for every rule except `constant`.
 
 ## Wire it up
 

@@ -2,15 +2,23 @@
 // Keep in step with masking.mjs. masking.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
-export type MaskRule = "keep" | "id" | "shift" | "name" | "email" | "phone" | "birthDate" | "pincode" | "token" | "null" | "text" | "file";
+export type MaskRule = "keep" | "id" | "shift" | "name" | "email" | "phone" | "birthDate" | "pincode" | "token" | "null" | "text" | "file" | "constant" | "json";
 /** `keep` for a dataInventory field: the reviewed reason it holds no personal data. Every kept value is scanned. */
 export interface KeepNonPersonal { rule: "keep"; nonPersonal: string }
-export type MaskEntry = MaskRule | KeepNonPersonal;
+/** `id` that also keeps these fixed system ids as they are (added to `PRESERVED_IDS`). Not digits, not `id_...`, nothing personal. */
+export interface IdPreserve { rule: "id"; preserve: readonly string[] }
+/** One fixed valid value for every row (nulls too): a sensitive status column that is NOT NULL or has a CHECK list. */
+export interface MaskConstant { rule: "constant"; value: string | number | boolean }
+/** JSON kept valid with its structure: every string leaf, and every value under `keys`, becomes the text placeholder. */
+export interface MaskJson { rule: "json"; keys?: readonly string[] }
+export type MaskEntry = Exclude<MaskRule, "constant"> | KeepNonPersonal | IdPreserve | MaskConstant | MaskJson;
 export type ScanKind = "email" | "mobile" | "aadhaar" | "pan";
 /** As 07 types it: `system` only for an unattributed write (13). */
 export type ActorType = "user" | "staff" | "service" | "system";
 
 export declare const MASK_RULES: readonly MaskRule[];
+/** Fixed system actor ids `id` always keeps: 13's `unattributed` and `anonymous`. */
+export declare const PRESERVED_IDS: readonly string[];
 /** `shift` moves timestamps back by one whole number of days in this range, picked per run. */
 export declare const SHIFT_DAYS: Readonly<{ min: number; max: number }>;
 export declare const SCAN_KINDS: readonly ScanKind[];

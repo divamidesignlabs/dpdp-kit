@@ -134,7 +134,9 @@ node -e 'import("./skill/utilities/guardian/guardian.mjs").then(m => { const d =
 
 The real `createAuditRecorder`, `createAuthorizationGuard`, `loadRegisters` and `createConsentStore` results pass into
 `createGuardian` with no cast, and its `guardianVerifier` result passes into 02's `capture` as `{ guardian }`.
-`guardianConsentGuard(guard, ...)` returns the type of the guard it wraps, so it goes wherever 07's guard goes.
+`guardianConsentGuard(guard, ...)` returns `GuardianConsentGuard<typeof guard>`: the guard it wraps, so it goes wherever
+07's guard goes, with `require` typed to return `GuardianGrant<Decision>`, so `grant.guardian === true` (granted by the
+guardian rule, not a role) reads with no cast.
 `options.mode` is required by the types: control 32 T18's "no mode" case can only happen in plain JavaScript, so it is a
 unit test of the kit, not something a TypeScript host can hit.
 
