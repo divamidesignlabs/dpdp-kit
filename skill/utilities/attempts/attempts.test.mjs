@@ -25,6 +25,9 @@ const EMAIL = "Priya.Sharma@example.in";
 const CANONICAL = ["eventId", "eventType", "outcome", "actorId", "actorType", "subjectId", "resourceType", "resourceId",
   "purposeId", "requestId", "sourceAddress", "at"];
 
+/** Stands in for the README's SQLite spool: one object outlives a "restart", as a spool file does. */
+const durableSpool = () => ({ ...createMemoryEventBuffer(), durable: true });
+
 function setup({ options = {}, deps = {}, keyValue = KEY } = {}) {
   const alerts = [];
   const auditAdapter = createMemoryAdapter();
@@ -34,7 +37,7 @@ function setup({ options = {}, deps = {}, keyValue = KEY } = {}) {
   const auditContext = createAuditContext({ clientAddressResolver: { resolve: (req) => req.peer ?? null } });
   const secretStore = { read: async () => keyValue };
   const identifierHasher = createIdentifierHasher({ secretStore });
-  const all = { auditRecorder, identifierHasher, alertSink, ...deps };
+  const all = { auditRecorder, identifierHasher, alertSink, eventBuffer: durableSpool(), ...deps };
   const attempts = createAttemptRecorder(all, { purposeId: SECURITY, ...options });
   const req = (extra = {}) => ({ requestId: "req-1", peer: "203.0.113.7", headers: {}, ...extra });
   const anon = (extra) => auditContext.fromRequest(req(extra), { publicRoute: true });
@@ -347,11 +350,39 @@ test("T12 with the event store down: D4 open lets the sign-in go on, alerts, and
   assert.ok(closed.alerts.some((a) => a.name === "audit-write-failed"));
   assert.equal(await closed.attempts.pending(), 0);
   // A buffer of your own (durable spool) plugs in through the same four methods.
-  const own = createMemoryEventBuffer();
+  const own = durableSpool();
   const spool = setup({ deps: { eventBuffer: own } });
   spool.auditAdapter._setDown(true);
   await spool.attempts.record(spool.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", channel: "web" });
   assert.equal(own.size(), 1);
+});
+
+test("T12 R13 without loss: the in-memory buffer is provisional and alerted at start; a durable spool replays after a restart", async () => {
+  const mem = setup({ deps: { eventBuffer: undefined } });                 // the default: in memory
+  await Promise.resolve();
+  assert.equal(mem.attempts.provisional, true);
+  assert.deepEqual(mem.alerts.filter((a) => a.name === "attempt-buffer-not-durable"), [{ name: "attempt-buffer-not-durable", durable: false }]);
+  const declaredFalse = setup({ deps: { eventBuffer: { ...durableSpool(), durable: false } } });
+  await Promise.resolve();
+  assert.equal(declaredFalse.attempts.provisional, true);
+  assert.ok(declaredFalse.alerts.some((a) => a.name === "attempt-buffer-not-durable"));
+  const { durable: _unsaid, ...undeclared } = durableSpool();             // a spool that does not say it is durable
+  assert.equal(setup({ deps: { eventBuffer: undeclared } }).attempts.provisional, true);
+
+  const spool = durableSpool();
+  const before = setup({ deps: { eventBuffer: spool } });
+  await Promise.resolve();
+  assert.equal(before.attempts.provisional, false);
+  assert.deepEqual(before.alerts, []);
+  before.auditAdapter._setDown(true);
+  await before.attempts.record(before.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", identifier: EMAIL, channel: "web" });
+  assert.doesNotMatch(JSON.stringify(spool.peek()), /priya|example\.in/i, "the spool holds the hash, never the typed identifier");
+  // Restart: a new process, a new recorder on the same spool and audit store, which is back.
+  const after = createAttemptRecorder({ auditRecorder: before.auditRecorder, identifierHasher: before.identifierHasher,
+    alertSink: before.alertSink, eventBuffer: spool }, { purposeId: SECURITY });
+  before.auditAdapter._setDown(false);
+  assert.deepEqual(await after.replay(), { written: 1, pending: 0 });
+  assert.deepEqual(before.records().map((r) => [r.eventType, r.failureCategory]), [["auth.signin", "bad_credential"]]);
 });
 
 test("T12 a success written inside 09's session transaction (tx) follows 13 D2: no record, no session; one auth.signin per sign-in", async () => {

@@ -6,7 +6,7 @@ dependencies, Node 18 or later.
 
 | File | What it is |
 |---|---|
-| `attempts.mjs` | Flows, the fixed `failureCategory` list, `createIdentifierHasher`, `createAttemptRecorder`, in-memory `eventBuffer` |
+| `attempts.mjs` | Flows, the fixed `failureCategory` list, `createIdentifierHasher`, `createAttemptRecorder`, in-memory `eventBuffer` (tests only) |
 | `attempts.d.mts` | TypeScript types for `attempts.mjs`: no `allowJs` and no hand-written types needed |
 | `attempts.test.mjs` | One test per verification case a unit test can prove, named by T-ID, through the real `auditRecorder` (13) with its defaults |
 | `README.md` | This page |
@@ -29,6 +29,7 @@ time here.
 | `outcomeFor(category)` | `denied` for `account_locked`, `rate_limited` and `captcha_required` (refused before any proof was checked), `failure` for every other category. `record` refuses any other pairing; 12 R27 defers to this | R07 |
 | `attempts.recordRefusal(ctx, { eventType, resourceType, resourceId?, subjectId?, category })` | A rate-limit refusal (`rate_limited`) on any route, under the route's own event type (12's route table gives `eventType` and `resourceType` per route; default `eventTypeFor(method)`), `outcome: denied`; with D1 `all`, also `invalid_input`. Skipped when D1 is `identity` | R02 |
 | `attempts.replay()`, `attempts.pending()` | Writes buffered events in order, each once, stopping at the first failure (D4) | R13 |
+| `attempts.provisional` | `true` unless the `eventBuffer` declares `durable: true`; alerted at start as `attempt-buffer-not-durable` | R13 |
 
 Lock and unlock records (R04) are 12's: `authThrottle.signin` writes `auth.lock` (actor: the `rate-limiter` service)
 and `authThrottle.unlock` writes `auth.unlock` (actor: the staff member, after `account:unlock`).
@@ -95,10 +96,11 @@ import { createAuthThrottle, toHttp } from "../../../dpdp-kit/skill/utilities/ra
 import { auditRecorder, auditContext, secretStore, rateLimiter, clientAddressResolver, captchaVerifier, notifier,
   authorizationGuard, redactionFilter, alertSink, clockSource } from "./bindings.js";
 import { sessionStore } from "./session.js";                    // 09 (session/README.md)
+import { attemptSpool } from "./attempt-spool.js";              // durable eventBuffer, its own SQLite file ("Event buffer")
 
 export const identifierHasher = createIdentifierHasher({ secretStore });          // ONE object: 12 counts on it, 14 records it
 export const attempts = createAttemptRecorder(
-  { auditRecorder, identifierHasher, alertSink, redactionFilter },
+  { auditRecorder, identifierHasher, alertSink, redactionFilter, eventBuffer: attemptSpool },   // R13: survives a restart
   { purposeId: "security-monitoring" },                                         // D1–D4 defaults; see the table above
 );
 export const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier, notifier,
@@ -164,8 +166,8 @@ identifier to 320 bytes before hashing and the user agent to 512.
 | `identifierHasher` | `hash(typed)`; build it with `createIdentifierHasher({ secretStore })` |
 | `secretStore` | `read("identifier-hmac-key")` on every hash, so a rotation takes effect at once (and resets every counter: rotate outside busy hours) |
 | `redactionFilter` | `text(string)` on the user agent. With none bound, the user agent is not recorded |
-| `eventBuffer` | `push(event)`, `peek()`, `shift()`, `size()`; each may return a Promise. Default: in memory (below) |
-| `alertSink` | `raise("attempt-event-buffered" \| "attempt-event-lost", { eventType, requestId, pending? })`, `raise("attempt-identifier-unhashed", { requestId })`. No identifier or account in any alert |
+| `eventBuffer` | `durable: true`, `push(event)`, `peek()`, `shift()`, `size()`; each method may return a Promise. Bind the durable spool below. Unbound, or not `durable: true`: the in-memory buffer, and the recorder is provisional |
+| `alertSink` | `raise("attempt-event-buffered" \| "attempt-event-lost", { eventType, requestId, pending? })`, `raise("attempt-identifier-unhashed", { requestId })`, `raise("attempt-buffer-not-durable", { durable: false })` at start. No identifier or account in any alert |
 
 **ctx** is `auditContext.fromRequest(req, { publicRoute })` or `.forJob(serviceId, { requestId })` (13): only its
 `actorId`, `actorType`, `requestId` and `sourceAddress` are read. `sourceAddress` is therefore always
@@ -173,10 +175,18 @@ identifier to 320 bytes before hashing and the user agent to 512.
 
 ## Event buffer (D4)
 
-The default buffer is in memory: a crash while the event store is down loses what it holds. A team that cannot
-accept that binds a durable `eventBuffer`, which must not live in the database that is down. No `eventBuffer` method
-runs inside a database transaction, so none takes `tx`. Replay writes the head, then removes it: a crash between the
-two writes that event twice on the next replay (never zero times).
+R13 asks for replay **without loss**, so bind a durable `eventBuffer`: a spool that survives a restart and does not
+live in the database that is down. The in-memory buffer (`createMemoryEventBuffer`, also used when none is bound) is
+for tests: a restart while the event store is down loses what it holds. A recorder whose buffer does not declare
+`durable: true` raises `attempt-buffer-not-durable` at start and reports `attempts.provisional === true`; record that
+as an R13 gap until the spool is bound.
+
+**Contract.** `durable: true` (only for a store that survives a process restart), and `push(event)` (append),
+`peek()` (the oldest event, or `undefined`), `shift()` (remove the oldest), `size()`; each may return a Promise.
+Store the event as given: it holds ids, the category and `identifierHash`, never a typed identifier (14 hashes before
+it buffers), so the spool is no more sensitive than the audit trail. No `eventBuffer` method runs inside a database
+transaction, so none takes `tx`. Replay writes the head, then removes it: a crash between the two writes that event
+twice on the next replay (never zero times).
 
 **SQLite** (a local spool file on the app host, its own connection, separate from the main database; better-sqlite3
 is synchronous, so each call below is one statement and needs no transaction):
@@ -187,6 +197,21 @@ CREATE TABLE attempt_spool (seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NO
 -- peek:  SELECT seq, event FROM attempt_spool ORDER BY seq LIMIT 1
 -- shift: DELETE FROM attempt_spool WHERE seq = (SELECT MIN(seq) FROM attempt_spool)
 -- size:  SELECT COUNT(*) FROM attempt_spool
+```
+
+```js
+// server/src/dpdp/attempt-spool.js: better-sqlite3 on its own file, never the app database
+import Database from "better-sqlite3";
+const db = new Database(process.env.ATTEMPT_SPOOL_PATH ?? "var/attempt-spool.db");
+db.pragma("journal_mode = WAL"); db.pragma("synchronous = FULL");               // a pushed event survives a crash
+db.exec("CREATE TABLE IF NOT EXISTS attempt_spool (seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL)");
+export const attemptSpool = {
+  durable: true,
+  push: (event) => { db.prepare("INSERT INTO attempt_spool (event) VALUES (?)").run(JSON.stringify(event)); },
+  peek: () => { const r = db.prepare("SELECT event FROM attempt_spool ORDER BY seq LIMIT 1").get(); return r ? JSON.parse(r.event) : undefined; },
+  shift: () => { db.prepare("DELETE FROM attempt_spool WHERE seq = (SELECT MIN(seq) FROM attempt_spool)").run(); },
+  size: () => db.prepare("SELECT COUNT(*) AS n FROM attempt_spool").get().n,
+};
 ```
 
 **PostgreSQL** (only when the audit trail lives in a different database or cluster; one replay worker at a time):

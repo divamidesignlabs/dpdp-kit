@@ -9,8 +9,10 @@
 //   3. createNonProdGuard: a start-up check that a non-production deployment does not name production endpoints or
 //      keys, sends mail and SMS only to a sink, and holds real data only under a live, recorded D3 exception (R09,
 //      R10, R14, R15).
-//   4. createRefreshLog: one complete record per masked refresh, approved by someone else with the approve
-//      permission, stored with its audit event in one transaction (R03, R12, R13).
+//   4. runRefresh: masked rows go to staging, the D4 sample of the STAGED output is scanned, and only a clean scan
+//      publishes it; a failed scan deletes the staging output and alerts (R12). createRefreshLog: one complete record
+//      per masked refresh, approved by someone else with the approve permission, stored with its audit event in one
+//      transaction (R03, R12, R13).
 
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto";
 
@@ -432,7 +434,67 @@ export function createNonProdGuard({ clockSource, alertSink }, options = {}) {
   });
 }
 
-// ---- 4. Refresh record (R03, R12, R13) ------------------------------------------------------------------------------
+// ---- 4. Refresh run (R12) and record (R03, R12, R13) ---------------------------------------------------------------
+
+/**
+ * One refresh, in the only safe order: `mask()` writes the masked rows to a STAGING location (never the target) and
+ * returns `{ tables: { <name>: <row count> }, ...yourHandle }`; `sample(staged, table, size)` reads up to `size`
+ * random rows of that table from staging (D4); every sample is scanned (`scan`, default `scanRows`); only when every
+ * table is sampled in full and clean does `publish(staged)` move it to the target. Otherwise `discard(staged)`
+ * deletes the staging output, `nonprod-refresh-scan-failed` is raised (table names, kinds and counts, never a value)
+ * and nothing is published. A step that throws discards too, then rethrows (`staged` is undefined when `mask` itself
+ * threw: `discard` then empties the staging location it writes to). The result's `tables` and `scan` feed
+ * `createRefreshLog().record`. No database transaction is opened here.
+ */
+export async function runRefresh(steps, options = {}) {
+  const { mask, sample, publish, discard, scan = scanRows, alertSink, clockSource } = steps ?? {};
+  for (const [name, fn] of Object.entries({ mask, sample, publish, discard, scan }))
+    if (typeof fn !== "function") throw new Error(`runRefresh needs ${name}()`);
+  if (!alertSink?.raise || !clockSource?.now) throw new Error("runRefresh needs alertSink and clockSource");
+  const { sampleSize = 20 } = options;
+  if (!Number.isInteger(sampleSize) || sampleSize < 1) throw new Error("sampleSize (D4) must be a positive integer");
+  const alert = async (name, details) => { try { await alertSink.raise(name, details); } catch { /* keep the outcome */ } };
+
+  let staged;
+  const fail = async (reason, details) => {                                   // the staging output never survives a failure
+    try { await discard(staged); } catch (error) {
+      await alert("nonprod-refresh-scan-failed", { reason: "discard_failed", ...details });
+      throw error;
+    }
+    await alert("nonprod-refresh-scan-failed", { reason, ...details });
+  };
+  try {
+    staged = await mask();
+  } catch (error) { await fail("mask_failed", {}); throw error; }
+
+  const counts = staged?.tables;
+  const tables = {};
+  const problems = [];
+  const kinds = new Set();
+  try {
+    if (!counts || typeof counts !== "object" || !Object.keys(counts).length) throw new Error("mask() must return { tables: { <name>: <row count> } }");
+    for (const [table, rows] of Object.entries(counts)) {
+      if (!isCount(rows)) throw new Error(`mask(): the row count of ${table} must be a whole number`);
+      const picked = await sample(staged, table, sampleSize);
+      const sampleRowsRead = Array.isArray(picked) ? picked : [];
+      const hits = await scan(sampleRowsRead);
+      for (const h of hits) kinds.add(h.kind);
+      tables[table] = { rows, sampled: sampleRowsRead.length, sampleHits: hits.length };
+      if (sampleRowsRead.length < Math.min(sampleSize, rows)) problems.push({ table, problem: "undersampled" });
+      if (hits.length) problems.push({ table, problem: "real_looking_values" });
+    }
+  } catch (error) { await fail("scan_failed", {}); throw error; }
+
+  const at = clockSource.now().toISOString();
+  const hitCount = Object.values(tables).reduce((n, t) => n + t.sampleHits, 0);
+  if (problems.length) {
+    await fail("scan_hits", { tables: problems.map((p) => p.table), problems: problems.map((p) => `${p.table}: ${p.problem}`),
+      hits: hitCount, kinds: [...kinds].sort() });
+    return { published: false, tables, scan: { at, hits: hitCount }, problems: problems.map((p) => `${p.table}: ${p.problem}`) };
+  }
+  await publish(staged);
+  return { published: true, tables, scan: { at, hits: 0 }, problems: [] };
+}
 
 export const RECORD_PERMISSION = "nonprod-refresh:record";
 export const APPROVE_PERMISSION = "nonprod-refresh:approve";

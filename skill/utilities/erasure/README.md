@@ -5,7 +5,7 @@ Plain JavaScript, no dependencies, Node 18 or later.
 
 | File | What it is |
 |---|---|
-| `erasure.mjs` | `erasureQueue` (request, job runner, scheduled run, replay), `legalHoldRegister`, the data-class side of `retentionSchedule`, `processingLogFromAudit`, in-memory adapters |
+| `erasure.mjs` | `erasureQueue` (request, job runner, scheduled run, replay), `legalHoldRegister`, the data-class side of `retentionSchedule`, `processingLogFromAudit`, in-memory adapters and `erasureLedger` |
 | `erasure.d.mts` | TypeScript types for `erasure.mjs`: no `allowJs` and no hand-written types needed |
 | `erasure.test.mjs` | One test per verification case a unit test can prove, named by T-ID |
 | `README.md` | This page |
@@ -37,8 +37,10 @@ For each class, the runner (`runErasure(job)` now, or `runDue()` on a schedule) 
    `keptReason` (`minimum`, `hold`, `retention`, `purpose`) and `keptBasis`.
 5. **After it (R11, R15):** every store's `erase`, database stores first and `stage: "after-database"` stores (files,
    caches, indexes) only if they all succeeded; then every store's `holds` (search again); then
-   `processorNotifier.erase`; then `data.erase`. A failure, a leftover or an unconfirmed processor keeps the row open,
-   raises `erasure-step-failed` and writes the event with `outcome: "failure"`. The next run retries it.
+   `processorNotifier.erase`; then one `erasureLedger.append` per store (R12, below); then `data.erase`. A failure, a
+   leftover or an unconfirmed processor keeps the row open, raises `erasure-step-failed` and writes the event with
+   `outcome: "failure"`. A ledger write that fails does the same with `erasure-ledger-failed` (`lastError:
+   "ledger_failed"`): the row is not `erased` until the ledger holds it. The next run retries it.
 6. **The 31 row (R04).** `requestRegister.update(requestId, { status: "in_progress" })` at the start of
    `runErasure`. When every class of the request is `erased` or `restricted` with no error:
    `close(requestId, "partly_fulfilled", { reasonCode, basis: "s.12(3)" })` if any class is kept for a hold
@@ -50,12 +52,19 @@ For each class, the runner (`runErasure(job)` now, or `runDue()` on a schedule) 
 D6 limit (default: the higher of 1,000 and twice the 30-day daily average). A dry run returns the due rows and
 changes nothing.
 
-`replay({ since })` runs after a backup restore (D4). It erases again every class erased since the backup was taken,
-checks every store, and writes `data.erase`. Run it before the restored database takes traffic. **The erasure list
-must come from outside the backup:** if `erasure_jobs` lives in the database you restore, the restored copy predates
-the erasures and lists none of them. Keep the queue tables in a database that is not restored with the personal
-data, or copy each erased row (`id, subject_id, class_id, erased_at`) to an append-only store outside it, and point
-the queue adapter's `erasedSince` at that copy for the replay.
+### Replay after a restore (R12, D4)
+
+`replay({ since })` runs after a backup restore. It erases again, in every store of the class, every job the
+`erasureLedger` lists as erased since the backup was taken, checks every store with `holds`, and writes `data.erase`
+(one per job). Run it before the restored database takes traffic. A ledger store that has no inventory row or eraser
+any more fails that job (`erasure-replay-failed`, category `unknown_store`).
+
+**The list comes from `erasureLedger` only, and the ledger must live outside the backed-up database**: a separate
+SQLite file or database that is not restored with the personal data, or an append-only object store. `erasure_jobs`
+is in the database you restore, so its restored copy predates the erasures and lists none of them; `replay` never
+reads it, and `createErasureQueue` refuses to start without an `erasureLedger`. Keep the ledger at least as long as
+the longest backup retention (DB-15's `erasureReplayLog` is this ledger). Each entry holds ids only: `jobId`,
+`subjectId`, `classId`, `store`, `erasedAt`.
 
 ## Wire it up
 
@@ -67,7 +76,8 @@ files into the project instead, and record that in `.dpdp-kit/project-bindings.m
 // server/src/dpdp/erasure.ts
 import { createErasureQueue, createLegalHoldRegister, createRetentionSchedule } from "../../../dpdp-kit/skill/utilities/erasure/erasure.mjs";
 import { registers, auditRecorder, alertSink, clockSource, notifier, requestRegister, processorNotifier } from "./bindings.js";
-import { queueAdapter, holdAdapter, processingLog, storeErasers } from "./erasure-adapters.js";   // yours, see below
+import { queueAdapter, holdAdapter, processingLog, storeErasers, erasureLedger } from "./erasure-adapters.js";   // yours, see below
+// erasureLedger: on a SEPARATE database file or connection that is not in the backup set (see "Replay after a restore")
 import retentionRows from "../../../docs/dpdp/retention-schedule.json" with { type: "json" };
 
 export const legalHoldRegister = createLegalHoldRegister({ adapter: holdAdapter, dataInventory: registers.dataInventory, clockSource });
@@ -78,6 +88,7 @@ export const erasureQueue = createErasureQueue({
   adapter: queueAdapter, dataInventory: registers.dataInventory, recipientRegister: registers.recipientRegister,
   legalHoldRegister, retentionSchedule, processingLog, storeErasers, processorNotifier, requestRegister, notifier,
   auditRecorder, alertSink, clockSource, erasurePurposeId: "retention-and-erasure", purposeRegister: registers.purposeRegister,
+  erasureLedger,
 });
 
 // 03 withdrawal (and 31 for a request, with its requestId): the caller resolves the classes.
@@ -112,8 +123,9 @@ request, through its `onVerified` router (`../requests/README.md`, "Routing"), w
 | `requestRegister` | `update(requestId, { status }, ctx)` and `close(requestId, outcome, { reasonCode, basis }, ctx)`, with `ctx` the erasure service. The 31 utility's register fits as it is. A refused call raises `erasure-request-update-failed`, leaves the row unclosed, and is tried again when one of the request's classes runs again; until then the desk closes it by hand |
 | `notifier` | `send(subjectId, "inactivity-erasure-warning", { eraseAfter })` |
 | `auditRecorder` | `write(event)`. The 13 recorder with its defaults fits as it is. Each `data.restrict` / `data.erase` names the 31 row it serves in `rightsRequestId` (`requestId` is an HTTP trace ID; a job has none) |
-| `alertSink` | `raise("erasure-needs-decision" \| "erasure-step-failed" \| "erasure-abnormal-count" \| "erasure-replay-failed" \| "erasure-request-update-failed", details)`; details hold job ids, class ids, store names and request references only |
+| `alertSink` | `raise("erasure-needs-decision" \| "erasure-step-failed" \| "erasure-ledger-failed" \| "erasure-abnormal-count" \| "erasure-replay-failed" \| "erasure-request-update-failed", details)`; details hold job ids, class ids, store names and request references only |
 | `clockSource` | `now()` returns a `Date` |
+| `erasureLedger` | `append({ jobId, subjectId, classId, store, erasedAt })` (ignore a repeat of `jobId` and `store`) and `since(sinceIso)` → the entries with `erasedAt >= sinceIso`; each may return a Promise. Outside the backed-up database. `createMemoryErasureLedger()` for tests; SQL in "Adapters" |
 
 **retentionSchedule rows** (D3), one per data class:
 
@@ -176,7 +188,8 @@ Each runner step is retried, so it need not be one transaction, but each eraser 
 
 ## Adapters
 
-`createMemoryQueueAdapter()` and `createMemoryHoldAdapter()` in `erasure.mjs` are the readable reference.
+`createMemoryQueueAdapter()`, `createMemoryHoldAdapter()` and `createMemoryErasureLedger()` in `erasure.mjs` are the
+readable reference.
 
 | Queue method | PostgreSQL |
 |---|---|
@@ -185,7 +198,7 @@ Each runner step is retried, so it need not be one transaction, but each eraser 
 | `due(now)` | `... WHERE status IN ('pending','restricted','blocked') AND (not_before IS NULL OR not_before <= $1) ORDER BY id` |
 | `forSubject(subjectId)` | `... WHERE subject_id = $1 ORDER BY id` |
 | `forRequest(requestId)` | `... WHERE $1 = ANY(request_ids)` |
-| `erasedSince(since)` / `countErasedSince(since)` | `... WHERE status = 'erased' AND erased_at >= $1` |
+| `erasedSince(since)` / `countErasedSince(since)` | `... WHERE status = 'erased' AND erased_at >= $1` (reports and the D6 limit; `replay` reads the ledger) |
 | `isRequestClosed(id)` / `markRequestClosed(id, outcome)` | `SELECT 1 FROM erasure_request_outcomes WHERE request_id = $1` / `INSERT ... ON CONFLICT DO NOTHING` |
 
 | Hold method | PostgreSQL |
@@ -222,6 +235,36 @@ CREATE INDEX legal_holds_lookup ON legal_holds (subject_id, class_id);
 ```
 
 Times are ISO-8601 UTC text, so `not_before <= $1` compares as the utility does.
+
+**`erasureLedger`, in a separate database** (never in the one with the personal data and `erasure_jobs`, never in
+its backup set). Grant the erasure service `INSERT` and `SELECT` only.
+
+| Ledger method | SQL |
+|---|---|
+| `append(entry)` | `INSERT INTO erasure_ledger (job_id, subject_id, class_id, store, erased_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (job_id, store) DO NOTHING` (SQLite: `INSERT OR IGNORE`) |
+| `since(sinceIso)` | `SELECT job_id AS "jobId", subject_id AS "subjectId", class_id AS "classId", store, erased_at AS "erasedAt" FROM erasure_ledger WHERE erased_at >= $1 ORDER BY erased_at, job_id` |
+
+```sql
+-- PostgreSQL: its own database (or cluster), e.g. CREATE DATABASE erasure_ledger; not in the app's backup job
+CREATE TABLE erasure_ledger (
+  job_id TEXT NOT NULL, subject_id TEXT NOT NULL, class_id TEXT NOT NULL, store TEXT NOT NULL, erased_at TEXT NOT NULL,
+  PRIMARY KEY (job_id, store)
+);
+CREATE INDEX erasure_ledger_since ON erasure_ledger (erased_at);
+REVOKE UPDATE, DELETE, TRUNCATE ON erasure_ledger FROM PUBLIC;
+
+-- SQLite: a separate file (e.g. erasure-ledger.db) on its own connection, outside the backed-up path
+CREATE TABLE IF NOT EXISTS erasure_ledger (
+  job_id TEXT NOT NULL, subject_id TEXT NOT NULL, class_id TEXT NOT NULL, store TEXT NOT NULL, erased_at TEXT NOT NULL,
+  PRIMARY KEY (job_id, store)
+);
+CREATE INDEX IF NOT EXISTS erasure_ledger_since ON erasure_ledger (erased_at);
+CREATE TRIGGER IF NOT EXISTS erasure_ledger_no_update BEFORE UPDATE ON erasure_ledger BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER IF NOT EXISTS erasure_ledger_no_delete BEFORE DELETE ON erasure_ledger BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+```
+
+Never prune an entry before the longest backup retention has passed since its `erasedAt`. Keep the ledger file's own backups apart from the main database's, so a restore of one never
+rolls back the other.
 
 **SQLite** (better-sqlite3 or `node:sqlite`). `insertIfAbsent` needs no `ON CONFLICT` target: on the serial queue
 (see "Transactions"), `SELECT` the open row for (subject, class, trigger) and `INSERT` only when there is none; the
@@ -280,4 +323,5 @@ Port `erasure.mjs` and every test in `erasure.test.mjs`, keeping each T-ID in th
 
 Not included, and tested in the host: routing a verified 31 erasure request here (31's `onVerified`), the 31 refusal for data held only on another ground (T03), app routes
 returning nothing for restricted data (T04), real store deletes in file versions, caches and indexes (T05), a real
-backup restore (T12), the grep for cascades and hand-run deletes (T14), and processor contracts.
+backup restore with the ledger on its separate database (T12; the unit test restores the stores and the queue tables
+from a copy taken before the erasure and replays from the ledger alone), the grep for cascades and hand-run deletes (T14), and processor contracts.

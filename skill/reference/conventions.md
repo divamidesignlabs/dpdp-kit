@@ -339,13 +339,13 @@ delivered on a channel (`breach.notice.sent`, outcome `failure`) is `delivery_fa
 - 10: `html-sanitizer-unsafe`, `csp-report-only-expired`, `csp-report-only-without-end`.
 - 12: `rate-limit-provisional`, `rate-limit-store-down`, `captcha-degraded`, `credential-stuffing`,
   `rate-limit-audit-failed`, `account-notice-failed`, `captcha-not-bound`, `rate-limit-policy-store-failed`.
-- 14: `attempt-event-buffered`, `attempt-event-lost`, `attempt-identifier-unhashed`.
+- 14: `attempt-event-buffered`, `attempt-event-lost`, `attempt-identifier-unhashed`, `attempt-buffer-not-durable`.
 
 **Alert names (batch 4).**
 - 04: `purpose-check-undecided`, `purpose-flow-unclassified`, `purpose-ground-provisional`,
   `objection-processor-unconfirmed`, `objection-handover-failed`.
 - 05: `field-cipher-no-high-risk`, `field-cipher-undecryptable`, `field-cipher-plaintext`.
-- 28: `nonprod-unsafe-start`, `nonprod-real-data-exception`.
+- 28: `nonprod-unsafe-start`, `nonprod-real-data-exception`, `nonprod-refresh-scan-failed`.
 - 30: `breach-deadline-provisional`, `breach-notice-overdue`, `breach-delivery-failed`, `breach-delivery-unrecorded`,
   `breach-guardian-missing`, `breach-notice-held`, `breach-narrowing-failed`, `breach-scope-unresolved`.
 - 32: `child-profile-in-adults-only-mode`.

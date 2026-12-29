@@ -166,7 +166,7 @@ sequenceDiagram
    R27). Record a sign-in success inside 09's `sessionStore.create` (`onCreated(tx)`, passing `tx`), so each sign-in
    writes one `auth.signin`. Build the hasher in the same change as 12's sign-in flow (see 12 §8).
 5. **Remove** any default-off flag and any lookup of category from message text.
-6. **Wire** write failures to the bounded `eventBuffer`, with replay, and to `alertSink` (D4).
+6. **Wire** write failures to the bounded, durable `eventBuffer` (a spool that survives a restart, outside the database that is down; `durable: true`), with replay, and to `alertSink` (D4).
 7. **Tests:** turn each T-case in §9 into a test that keeps its T-ID. Report each R-ID as Met, Partly met or Not met.
 
 ### 8.2 Reference pattern
@@ -229,7 +229,7 @@ Cases marked "unit" are implemented in `../utilities/attempts/attempts.test.mjs`
 | T09 | R09 | Type a password into the identifier field; send an OTP and an email in the user agent; grep every event, alert and the log store for the test password, OTP and email | Nothing found; the identifier appears only as a keyed hash (none under D3 "nothing"); "in clear" refused at start | T, unit and database |
 | T10 | R11 | Send a request with a forged `X-Forwarded-For`, and a `sourceAddress` in the input | `sourceAddress` is the resolver's value | T, unit and end to end |
 | T11 | R12 | Send a 5 000-character identifier to a route with a 10 schema, at D1 default and at "all"; then without a schema, send it with a user agent and values with line breaks | With the schema: refused by 10 with `400` before 12 or 14 see it, and recorded (`invalid_input`) only under "all". Without: cut to the byte limits and encoded; each write succeeds with one event | T, unit |
-| T12 | R13 | With the event store down, fail and then pass a sign-in; fill the buffer; restore the store and replay twice; repeat with D4 "closed"; record a success inside 09's session creation with the store up, then down | Sign-in goes on, alerts fire, the overflow alerts as lost; after recovery the buffered events arrive once each, in order; under "closed" the sign-in gets 503. Inside the session's creation: exactly one `auth.signin`; with the store down, 503, no session and nothing buffered (13 D2) | T, unit |
+| T12 | R13 | With the event store down, fail and then pass a sign-in; fill the buffer; restart the process, restore the store and replay twice; repeat with D4 "closed"; record a success inside 09's session creation with the store up, then down | Sign-in goes on, alerts fire, the overflow alerts as lost; after the restart and recovery the buffered events arrive once each, in order (an in-memory buffer is alerted at start as not durable); under "closed" the sign-in gets 503. Inside the session's creation: exactly one `auth.signin`; with the store down, 503, no session and nothing buffered (13 D2) | T, unit |
 | T13 | R10 | Hash an identifier with different case, spaces and full-width letters; hash with another key and with a 16-byte key | Same hash; different hash; refused; the event's hash is the one 12's counter is keyed on | T, unit |
 | T14 | R14 | Fail a sign-in three times through 12's flow, recording each with 14; record one more failure without 12; make hashing fail | 12's count is 3 (one per failure) and stays 3; the recorder has no counting call; the unhashed failure is still recorded, with an alert | T, unit |
 
@@ -249,4 +249,5 @@ Cases marked "unit" are implemented in `../utilities/attempts/attempts.test.mjs`
    The kit proposes a per-call `onFailure: "open"` in 13, so 13's own buffer keeps the original `eventId` and `at`.
 2. **Refresh failures with no session** are recorded as `anonymous` on the public route (13 accepts it there); a
    step-up or second-factor failure with no session is `system` / `unattributed` (alerted by 13).
-3. **In-memory buffer:** a crash during an outage loses buffered events unless a durable `eventBuffer` is bound.
+3. **In-memory buffer:** a crash during an outage loses buffered events unless a durable `eventBuffer` is bound. The
+   reference recorder alerts `attempt-buffer-not-durable` at start and reports `provisional` until one is (R13 Partly met).

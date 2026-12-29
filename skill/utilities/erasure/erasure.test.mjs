@@ -12,7 +12,7 @@ import { loadRegisters } from "../registers/registers.mjs";
 import { createMemoryAdapter as createRequestAdapter, createRequestRegister } from "../requests/requests.mjs";
 import {
   ErasureError, NOT_PROCESSING_EVENTS, addOneYear, createErasureQueue, createLegalHoldRegister, createMemoryHoldAdapter,
-  createMemoryQueueAdapter, createRetentionSchedule, processingLogFromAudit, toHttp, validateJob,
+  createMemoryErasureLedger, createMemoryQueueAdapter, createRetentionSchedule, processingLogFromAudit, toHttp, validateJob,
 } from "./erasure.mjs";
 
 const T0 = new Date("2027-06-01T00:00:00.000Z");
@@ -35,7 +35,7 @@ const SCHEDULE = [
 ];
 
 function setup({ inventory = INVENTORY, schedule = SCHEDULE, recipients = [], processed = {}, failStore, leftover, unconfirmed,
-  safetyLimit, purposeNeed, erasers, closeFails } = {}) {
+  safetyLimit, purposeNeed, erasers, closeFails, erasureLedger = createMemoryErasureLedger() } = {}) {
   let now = T0;
   const clockSource = { now: () => new Date(now) };
   const alerts = [];
@@ -78,11 +78,14 @@ function setup({ inventory = INVENTORY, schedule = SCHEDULE, recipients = [], pr
   const legalHoldRegister = createLegalHoldRegister({ adapter: createMemoryHoldAdapter(), dataInventory, clockSource });
   const retentionSchedule = createRetentionSchedule(schedule, { purposeNeed });
   const adapter = createMemoryQueueAdapter();
-  const queue = createErasureQueue({ adapter, dataInventory, recipientRegister, legalHoldRegister, retentionSchedule, processingLog,
-    storeErasers, processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource, erasurePurposeId: PURPOSE },
-  { safetyLimit });
+  const deps = { adapter, dataInventory, recipientRegister, legalHoldRegister, retentionSchedule, processingLog,
+    storeErasers, processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource, erasurePurposeId: PURPOSE, erasureLedger };
+  const queue = createErasureQueue(deps, { safetyLimit });
   return {
-    queue, adapter, alerts, calls, data, seed, processorCalls, requestCalls, closeDetails, sent, legalHoldRegister, records: () => auditAdapter.records(),
+    queue, adapter, deps, erasureLedger,
+    /** A restore: the queue starts again on the restored copy of its own tables, with the same ledger outside the backup. */
+    restoredQueue: (restoredAdapter) => createErasureQueue({ ...deps, adapter: restoredAdapter }, { safetyLimit }),
+    alerts, calls, data, seed, processorCalls, requestCalls, closeDetails, sent, legalHoldRegister, records: () => auditAdapter.records(),
     advance: (days) => { now = new Date(now.getTime() + days * DAY); }, auditAdapter,
   };
 }
@@ -149,7 +152,7 @@ test("T02 with the real 31 requestRegister: the row moves to in_progress and clo
     legalHoldRegister: createLegalHoldRegister({ adapter: createMemoryHoldAdapter(), dataInventory: { byClass: () => [1] }, clockSource }),
     processingLog: { lastProcessedAt: async () => ago(400) }, storeErasers: { db: { restrict: async () => {}, erase: async () => {}, holds: async () => false } },
     processorNotifier: { restrict: async () => ({ confirmed: true }), erase: async () => ({ confirmed: true }) }, notifier: { send: async () => {} },
-    auditRecorder, alertSink, clockSource, erasurePurposeId: PURPOSE,
+    auditRecorder, alertSink, clockSource, erasurePurposeId: PURPOSE, erasureLedger: createMemoryErasureLedger(),
   });
   const requestId = await requestRegister.open({ type: "erasure", subjectId: "u1", channel: "in-app" }, { actorId: "u1", actorType: "user" });
   await requestRegister.verify(requestId, "proof", { actorId: "u1", actorType: "user" });
@@ -320,15 +323,51 @@ test("T11 a soft delete or any leftover found by the re-search is not erasure: t
 });
 
 test("T12 after a backup restore, replay erases every class erased since the backup again", async () => {
+  const a = setup({ processed: { "learning.notes": ago(400), "contact.email": ago(400) } });
+  a.seed("u1");
+  const backup = { data: new Set(a.data), queue: createMemoryQueueAdapter() };   // taken before the erasure: no job rows yet
+  await a.queue.runErasure({ subjectId: "u1", classIds: ["learning.notes", "contact.email"], trigger: "request" });
+  assert.deepEqual(a.erasureLedger.all().map((e) => [e.subjectId, e.classId, e.store]),
+    [["u1", "learning.notes", "postgres-main"], ["u1", "contact.email", "postgres-main"], ["u1", "contact.email", "s3-uploads"]]);
+  assert.ok(a.erasureLedger.all().every((e) => Object.keys(e).sort().join() === "classId,erasedAt,jobId,store,subjectId"));   // ids only
+  a.data.clear(); for (const k of backup.data) a.data.add(k);                    // restore the stores AND the queue tables
+  const restored = a.restoredQueue(backup.queue);
+  assert.deepEqual(await backup.queue.erasedSince(ago(1).toISOString()), []);  // the restored queue lists none of them
+  const out = await restored.replay({ since: ago(1) });
+  assert.deepEqual(out, { replayed: 2, failed: [] });
+  assert.equal(a.records().filter((r) => r.eventType === "data.erase").length, 4);
+  for (const k of ["postgres-main|u1|learning.notes", "postgres-main|u1|contact.email", "s3-uploads|u1|contact.email"]) assert.ok(!a.data.has(k), k);
+  await assert.rejects(restored.replay({ since: "yesterday" }), (e) => e instanceof ErasureError && e.status === 400);
+});
+
+test("T12 replay has no fallback to the restored queue: no erasureLedger, no queue; an unreadable ledger fails the replay", async () => {
   const a = setup({ processed: { "learning.notes": ago(400) } });
+  assert.throws(() => createErasureQueue({ ...a.deps, erasureLedger: undefined }), /erasureLedger/);
   a.seed("u1");
   await a.queue.runErasure({ subjectId: "u1", classIds: ["learning.notes"], trigger: "request" });
-  a.seed("u1");                                                             // the restore brought the rows back
-  const out = await a.queue.replay({ since: ago(1) });
-  assert.deepEqual(out, { replayed: 1, failed: [] });
-  assert.deepEqual(a.records().map((r) => r.eventType), ["data.erase", "data.erase"]);
-  assert.ok(!a.data.has("postgres-main|u1|learning.notes"));
-  await assert.rejects(a.queue.replay({ since: "yesterday" }), (e) => e instanceof ErasureError && e.status === 400);
+  a.seed("u1");
+  // A ledger that lost its entries (kept inside the restored database): the queue's own erased rows are NOT used.
+  const empty = createErasureQueue({ ...a.deps, erasureLedger: createMemoryErasureLedger() });
+  assert.deepEqual(await empty.replay({ since: ago(1) }), { replayed: 0, failed: [] });
+  assert.ok(a.data.has("postgres-main|u1|learning.notes"));
+  const down = createErasureQueue({ ...a.deps, erasureLedger: { append: async () => {}, since: async () => { throw new Error("ledger down"); } } });
+  await assert.rejects(down.replay({ since: ago(1) }), /ledger down/);
+});
+
+test("T12 a failed ledger write keeps the job open with erasure-ledger-failed, and the next run records it", async () => {
+  const ledger = createMemoryErasureLedger();
+  let down = true;
+  const flaky = { append: async (e) => { if (down) throw new Error("ledger down"); return ledger.append(e); }, since: (s) => ledger.since(s) };
+  const a = setup({ processed: { "learning.notes": ago(400) }, erasureLedger: flaky });
+  a.seed("u1");
+  const res = await a.queue.runErasure({ subjectId: "u1", classIds: ["learning.notes"], trigger: "request" });
+  assert.deepEqual([res.classes[0].status, res.classes[0].lastError], ["pending", "ledger_failed"]);
+  assert.ok(a.alerts.some((x) => x.name === "erasure-ledger-failed" && x.jobId === res.classes[0].jobId));
+  assert.ok(!a.alerts.some((x) => x.name === "erasure-step-failed"));
+  down = false;
+  const again = await a.queue.runDue();
+  assert.equal(again.results[0].status, "erased");
+  assert.deepEqual(ledger.all().map((e) => [e.jobId, e.classId]), [[res.classes[0].jobId, "learning.notes"]]);
 });
 
 test("T13 with the real recorder, registers and classesOnlyFor: every step event has the canonical fields, a purposeId and no personal data", async () => {
@@ -360,6 +399,7 @@ test("T13 with the real recorder, registers and classesOnlyFor: every step event
     processorNotifier: { restrict: async () => ({ confirmed: true, ref: "m-1" }), erase: async () => ({ confirmed: true, ref: "m-2" }) },
     requestRegister: { update: async () => {}, close: async () => {} }, notifier: { send: async () => {} },
     auditRecorder, alertSink, clockSource, erasurePurposeId: PURPOSE, purposeRegister: registers.purposeRegister,
+    erasureLedger: createMemoryErasureLedger(),
   });
   const classIds = await registers.purposeRegister.classesOnlyFor("u1", "course-offers");   // 03 and 31 resolve classIds this way
   assert.deepEqual(classIds, ["contact.phone"]);                            // contact.email is still used by learner-support
@@ -377,7 +417,7 @@ test("T13 with the real recorder, registers and classesOnlyFor: every step event
   assert.deepEqual(alerts, []);
   assert.throws(() => createErasureQueue({ ...Object.fromEntries(["adapter", "dataInventory", "recipientRegister", "legalHoldRegister", "retentionSchedule",
     "processingLog", "storeErasers", "processorNotifier", "requestRegister", "notifier", "auditRecorder", "alertSink", "clockSource"].map((k) => [k, {}])),
-  erasurePurposeId: "not-registered", purposeRegister: registers.purposeRegister }), /not in purposeRegister/);
+  erasurePurposeId: "not-registered", purposeRegister: registers.purposeRegister, erasureLedger: createMemoryErasureLedger() }), /not in purposeRegister/);
 });
 
 test("T15 a scheduled run above the D6 limit stops and alerts; a dry run changes nothing; an interrupted run resumes", async () => {

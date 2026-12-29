@@ -5,7 +5,7 @@ Plain JavaScript, no dependencies, Node 18 or later.
 
 | File | What it is |
 |---|---|
-| `masking.mjs` | Masking plan check and row masker, PII scanner and D4 sample, non-prod start-up guard, refresh record |
+| `masking.mjs` | Masking plan check and row masker, PII scanner and D4 sample, non-prod start-up guard, refresh run (staging, scan, publish) and record |
 | `masking.d.mts` | TypeScript types for `masking.mjs`: no `allowJs` and no hand-written types needed |
 | `masking.test.mjs` | One test per verification case a unit test can prove, named by T-ID |
 | `README.md` | This page |
@@ -20,6 +20,7 @@ Run the tests: `node --test skill/utilities/masking/masking.test.mjs`
 | `createMasker({ dataInventory }, { plan })` | Refuses to start on an incomplete plan. `maskRow` copies only planned columns and refuses a row with an unplanned column or store, or a value kept as non-personal that the scanner flags. Keyed HMAC with a 32-byte key made per run, never exposed, zeroed by `close()`. The output loads back into the same schema: `id` keeps keys joinable, integers integers and 13's fixed actor ids as they are, `shift` keeps timestamps in their format, `constant` fills a NOT NULL or CHECK-listed status, `json` keeps a JSON column valid | R04–R08 |
 | `scanText`, `scanRows`, `sampleRows` | The `piiScanner` checks: real email domains, Indian mobiles, Aadhaar-like numbers (Verhoeff-valid 12 digits), PAN; hits carry kind and position, never the value. A uniform D4 sample | R11, R12, T03 |
 | `createNonProdGuard(...).check(runtime)` | At start-up of a non-prod deployment: refuses when an endpoint names production, a key id is production's, a key's `keyFingerprint` matches a production key's, or outbound mail/SMS is not a sink or allow-list. A live D3 exception returns `treatAsProduction: true` with an alert; an ended one refuses. `allowsRecipient(address)` for your notifier | R09, R10, R14, R15 |
+| `runRefresh({ mask, sample, publish, discard, scan?, alertSink, clockSource }, { sampleSize })` | Masked rows go to staging; the D4 sample of each **staged** table is scanned; only a full, clean sample of every table publishes. A hit, a short sample or a failing step discards the staging output, raises `nonprod-refresh-scan-failed` (tables, kinds, counts; never a value) and publishes nothing. Returns `tables` and `scan` for the record | R12 |
 | `createRefreshLog(...).record(actor, entry, ctx)` | One complete record per refresh: deletion of the unmasked copy after masking, D4 sample clean, scan hits ticketed, approver holds `nonprod-refresh:approve` and is not the operator. Stored with a `data.create` audit record in one transaction | R03, R12, R13 |
 
 **Stays your job** (the tests list these as host-tested):
@@ -126,9 +127,30 @@ export async function postRefresh(req: { session: { actorId: string }; body: Ref
 }
 ```
 
-The masking job itself runs inside production (control 28 §8.2): `createMasker({ dataInventory }, { plan })`,
-`maskRow` per row, `close()` in `finally`, then `scanRows(sampleRows(maskedRows, 20))` per table. Put the counts
-(`masker.counts()`), the sample and the scan result into the refresh entry.
+The masking job itself runs inside production (control 28 §8.2), through `runRefresh`, so a failed scan stops the
+export: nothing reaches the target until the staged output has passed.
+
+```js
+// scripts/nonprod-refresh.mjs: inside production, on a restored snapshot
+import { createMasker, runRefresh, sampleRows } from "../dpdp-kit/skill/utilities/masking/masking.mjs";
+const STAGING = "var/refresh-staging.db";                                     // never the file or bucket non-prod reads
+const result = await runRefresh({
+  alertSink, clockSource,
+  mask: async () => {                                                          // write masked rows to staging only
+    const masker = createMasker({ dataInventory }, { plan });
+    try { for (const t of TABLES) await writeRows(STAGING, t, (await readSnapshot(t)).map((r) => masker.maskRow("postgres-main", r, { table: t }))); }
+    finally { masker.close(); }
+    return { file: STAGING, tables: Object.fromEntries(TABLES.map((t) => [t, countRows(STAGING, t)])) };
+  },
+  sample: async (staged, table, size) => readRows(staged.file, `SELECT * FROM ${table} ORDER BY random() LIMIT ${size}`),   // D4
+  publish: async (staged) => moveToTarget(staged.file),                        // only after a clean scan
+  discard: async () => rm(STAGING, { force: true }),                           // a failed scan leaves nothing behind
+}, { sampleSize: 20 });
+if (!result.published) process.exit(2);                                        // alerted; no refresh record
+// else: refreshLog.record(actor, { ...entry, tables: result.tables, scan: { ...result.scan, tickets: [] } }, ctx)
+```
+
+Put the counts (`masker.counts()`), `result.tables` and `result.scan` into the refresh entry.
 
 **Fixtures in CI** (R11): scan every fixture, seed and snapshot file and fail on any hit:
 
@@ -147,7 +169,7 @@ process.exit(failed ? 1 : 0);
 | `dataInventory` | `list()`: `loadRegisters(...).dataInventory` (27) as it is |
 | `authorizationGuard` | `require(actor, "nonprod-refresh:record", null, ctx)` and `allows(approverId, "nonprod-refresh:approve")`, both before the transaction. Add both to 07's catalogue with `event: null` (this utility writes its own record) |
 | `auditRecorder` | `write(tx, { eventType: "data.create", resourceType: "nonprod-refresh", ... })` inside the transaction; default options (13) |
-| `alertSink` | `nonprod-unsafe-start` (a start refused), `nonprod-real-data-exception` (a D3 environment started) |
+| `alertSink` | `nonprod-unsafe-start` (a start refused), `nonprod-real-data-exception` (a D3 environment started), `nonprod-refresh-scan-failed` (`runRefresh` discarded a refresh: `reason` `scan_hits`, `scan_failed`, `mask_failed` or `discard_failed`) |
 | `clockSource` | `now()`: the record's `at` and the D3 end-date check |
 | `purposeId` | The `purposeRegister` id refresh records are kept under (for example your security-monitoring purpose) |
 

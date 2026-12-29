@@ -14,7 +14,8 @@ import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "
 import { loadRegisters } from "../registers/registers.mjs";
 import {
   APPROVE_PERMISSION, DEFAULT_SYNTHETIC, MASK_RULES, MaskingError, RECORD_PERMISSION, checkMaskingPlan, createMasker,
-  createMemoryAdapter, createNonProdGuard, createRefreshLog, keyFingerprint, PRESERVED_IDS, sampleRows, scanRows, scanText, toHttp, verhoeffValid,
+  createMemoryAdapter, createNonProdGuard, createRefreshLog, keyFingerprint, PRESERVED_IDS, runRefresh, sampleRows, scanRows, scanText,
+  toHttp, verhoeffValid,
 } from "./masking.mjs";
 
 const SEC = "security-monitoring";
@@ -467,6 +468,69 @@ test("T12 scan hits need a ticket each; a refresh with no scan result is refused
   await rejectsWith(a.refreshLog.record("ops1", entry({ scan: undefined })), 400);
   const r = await a.refreshLog.record("ops1", entry({ scan: { at: "2026-12-29T09:00:00.000Z", hits: 2, tickets: ["SEC-1", "SEC-2"] } }));
   assert.deepEqual(r.scan.tickets, ["SEC-1", "SEC-2"]);
+});
+
+/** A refresh job's storage: masked rows land in staging; only publish moves them to the target. */
+function refreshJob(a, rawTables) {
+  const staging = new Map();
+  const target = new Map();
+  const calls = [];
+  const masker = createMasker(a.registers, { plan: PLAN() });
+  const steps = {
+    alertSink: a.alertSink, clockSource: a.clockSource,
+    mask: async () => {
+      calls.push("mask");
+      try {
+        for (const [table, rows] of Object.entries(rawTables)) staging.set(table, rows.map((r) => masker.maskRow(STORE, r, { table })));
+      } finally { masker.close(); }
+      return { location: "staging/run-1", tables: Object.fromEntries([...staging].map(([t, rows]) => [t, rows.length])) };
+    },
+    sample: async (staged, table, size) => { calls.push(`sample:${table}`); assert.equal(staged.location, "staging/run-1"); return sampleRows(staging.get(table), size); },
+    publish: async () => { calls.push("publish"); for (const [t, rows] of staging) target.set(t, rows); staging.clear(); },
+    discard: async () => { calls.push("discard"); staging.clear(); },
+  };
+  return { steps, staging, target, calls };
+}
+
+test("T12 a refresh publishes only after a clean scan of the staged output; a planted real value publishes nothing and removes staging", async () => {
+  const a = setup();
+  const users = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, full_name: `P${i}`, email: `p${i}@gmail.com`, customer_ref: `C-${i}` }));
+  const clean = refreshJob(a, { users });
+  const ok = await runRefresh(clean.steps);
+  assert.equal(ok.published, true);
+  assert.deepEqual(clean.calls, ["mask", "sample:users", "publish"]);
+  assert.deepEqual(ok.tables, { users: { rows: 30, sampled: 20, sampleHits: 0 } });
+  assert.equal(clean.target.get("users").length, 30);
+  const rec = await a.refreshLog.record("ops1", entry({ tables: ok.tables, scan: { ...ok.scan, tickets: [] } }));   // feeds the record
+  assert.deepEqual(rec.tables, ok.tables);
+
+  // A plan that keeps a column it should mask (or a masker bug): the staged rows hold a real-looking value.
+  const leaky = refreshJob(a, { users: users.slice(0, 5) });
+  const realMobile = "98" + "76543210";
+  leaky.steps.mask = async () => {
+    leaky.calls.push("mask");
+    leaky.staging.set("users", users.slice(0, 5).map((r, i) => ({ id: i, email: i === 3 ? `asha.${realMobile}@gmail.com` : "u@example.test" })));
+    return { location: "staging/run-1", tables: { users: 5 } };
+  };
+  const failed = await runRefresh(leaky.steps);
+  assert.equal(failed.published, false);
+  assert.deepEqual(leaky.calls, ["mask", "sample:users", "discard"]);
+  assert.equal(leaky.target.size, 0, "nothing published");
+  assert.equal(leaky.staging.size, 0, "staging removed");
+  assert.deepEqual(failed.problems, ["users: real_looking_values"]);
+  const alert = a.alerts.find((x) => x.name === "nonprod-refresh-scan-failed");
+  assert.deepEqual([alert.reason, alert.tables, alert.kinds], ["scan_hits", ["users"], ["email", "mobile"]]);
+  assert.doesNotMatch(JSON.stringify(a.alerts), /asha|76543210/, "no value in the alert");
+  await rejectsWith(a.refreshLog.record("ops1", entry({ tables: failed.tables })), 400);            // and no record either
+
+  // An undersampled table and a scan that throws stop it the same way.
+  const short = refreshJob(a, { users });
+  short.steps.sample = async (_s, table, size) => { short.calls.push(`sample:${table}`); return short.staging.get(table).slice(0, size - 5); };
+  assert.equal((await runRefresh(short.steps)).published, false);
+  assert.deepEqual([short.calls.at(-1), short.staging.size, short.target.size], ["discard", 0, 0]);
+  const broken = refreshJob(a, { users });
+  await assert.rejects(runRefresh({ ...broken.steps, scan: () => { throw new Error("scanner down"); } }), /scanner down/);
+  assert.deepEqual([broken.calls.at(-1), broken.staging.size, broken.target.size], ["discard", 0, 0]);
 });
 
 test("T13 a complete refresh record is stored with its data.create audit record; approver, sample and permission are enforced", async () => {

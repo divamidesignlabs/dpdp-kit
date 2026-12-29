@@ -128,12 +128,15 @@ export function createIdentifierHasher({ secretStore }, { keyName = "identifier-
 // ---- 4. eventBuffer (D4, R13) ------------------------------------------------------------------------------------
 
 /**
- * In-memory `eventBuffer`: the readable reference for a durable one (a local spool, see README). Never used inside a
- * database transaction: it exists for when the event store is down. Every method may also return a Promise.
+ * In-memory `eventBuffer`: for tests only, and the readable reference for a durable one (a local spool, see README).
+ * It reports `durable: false`: a restart loses what it holds, so a recorder on it is provisional and alerts (R13).
+ * Never used inside a database transaction: it exists for when the event store is down. Every method may also
+ * return a Promise.
  */
 export function createMemoryEventBuffer() {
   const items = [];
   return {
+    durable: false,
     push(event) { items.push(Object.freeze({ ...event })); },
     peek() { return items[0]; },
     shift() { items.shift(); },
@@ -187,6 +190,9 @@ export function createAttemptRecorder(deps, options = {}) {
   for (const m of ["push", "peek", "shift", "size"]) if (typeof eventBuffer[m] !== "function") throw new Error(`eventBuffer needs ${m}()`);
   const channelSet = new Set(channels);
   const alert = async (name, details) => { try { await alertSink.raise(name, details); } catch { /* never hide the cause */ } };
+  // R13 "without loss": only a buffer that declares `durable: true` (a spool that survives a restart) meets it.
+  const provisional = eventBuffer.durable !== true;
+  if (provisional) void alert("attempt-buffer-not-durable", { durable: false });
 
   /**
    * R13: write through 13; on a store outage follow D4. A bad event is a bug and always throws. With `tx` (the
@@ -312,5 +318,7 @@ export function createAttemptRecorder(deps, options = {}) {
       return { written, pending: await eventBuffer.size() };
     },
     pending: () => eventBuffer.size(),
+    /** True while the bound eventBuffer is not durable: a restart during an outage loses buffered events (R13). */
+    provisional,
   };
 }

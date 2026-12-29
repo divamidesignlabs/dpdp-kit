@@ -1,7 +1,7 @@
 // Reference utility for DPDP control 17 Enable Delete Pipeline (../../controls/17-enable-delete-pipeline.md).
 // Plain JavaScript, no dependencies, Node 18+. Every external helper is a binding passed in by its conventions name
 // (dataInventory, recipientRegister, legalHoldRegister, retentionSchedule, processorNotifier, requestRegister,
-// notifier, auditRecorder, alertSink, clockSource). Comments cite the control's R-IDs.
+// notifier, auditRecorder, alertSink, clockSource, erasureLedger). Comments cite the control's R-IDs.
 
 // ---- 1. Values (control 17, section 6) ------------------------------------------------------------------------
 
@@ -236,16 +236,22 @@ export function createMemoryHoldAdapter() {
  * @param {{ write(event: object, options?: object): any }} deps.auditRecorder  the 13 recorder, defaults
  * @param {{ raise(name: string, details?: object): any }} deps.alertSink
  * @param {{ now(): Date }} deps.clockSource
+ * @param {{ append(entry: object): any, since(sinceIso: string): any }} deps.erasureLedger  append-only record of
+ *        completed erasures (ids only) kept OUTSIDE the backed-up database: the list `replay` reads after a restore (R12)
  * @param {string} deps.erasurePurposeId  purposeRegister id for retention and erasure duties: purposeId of every record
  * @param {{ get(purposeId: string): unknown }} [deps.purposeRegister]  start-up check that erasurePurposeId exists
  * @param {{ serviceId?: string, safetyLimit?: number|((ctx: { erasedLast30Days: number }) => number|Promise<number>) }} [options]
  */
 export function createErasureQueue(deps, options = {}) {
   const { adapter, dataInventory, recipientRegister, legalHoldRegister, retentionSchedule, processingLog, storeErasers,
-    processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource, erasurePurposeId, purposeRegister } = deps;
+    processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource, erasurePurposeId, purposeRegister,
+    erasureLedger } = deps;
   for (const [name, v] of Object.entries({ adapter, dataInventory, recipientRegister, legalHoldRegister, retentionSchedule,
     processingLog, storeErasers, processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource }))
     if (!v) throw new Error(`erasureQueue needs ${name}`);
+  // R12: the replay list must survive a restore, so it never comes from the queue's own (backed-up) tables.
+  if (typeof erasureLedger?.append !== "function" || typeof erasureLedger?.since !== "function")
+    throw new Error("erasureQueue needs erasureLedger { append, since }: the record of completed erasures kept outside the backed-up database (README, \"Replay after a restore\")");
   if (!isId(erasurePurposeId)) throw new Error("erasureQueue needs erasurePurposeId: the purposeRegister id for retention and erasure");
   if (purposeRegister && !purposeRegister.get(erasurePurposeId)) throw new Error(`erasureQueue: purpose ${erasurePurposeId} is not in purposeRegister`);
   const { serviceId = "svc-erasure", safetyLimit } = options;
@@ -348,13 +354,18 @@ export function createErasureQueue(deps, options = {}) {
       for (const r of stores)                                                                        // R15: search again
         if (await storeErasers[r.store.name].holds(row.subjectId, row.classId, r)) throw stepError("leftover", r.store.name);
       const confirmations = await tellProcessors(row, "erase");                                     // R10: only now
+      try {                                                    // R12: the replay list, outside the backup; idempotent
+        for (const r of stores)
+          await erasureLedger.append({ jobId: row.id, subjectId: row.subjectId, classId: row.classId, store: r.store.name, erasedAt: iso(now) });
+      } catch { throw stepError("ledger_failed"); }                                                  // not erased until recorded
       await audit(row, "data.erase", "success");
       return adapter.update(row.id, { ...base, status: "erased", notBefore: null, erasedAt: iso(now), keptReason: null, keptBasis: null,
         confirmations: [...(row.confirmations ?? []), ...confirmations], lastError: null });
     } catch (error) {
       const category = error.category ?? "step_failed";
       const attempts = (row.attempts ?? 0) + 1;
-      await alert("erasure-step-failed", { jobId: row.id, classId: row.classId, category, store: error.store ?? null, attempts });
+      await alert(category === "ledger_failed" ? "erasure-ledger-failed" : "erasure-step-failed",
+        { jobId: row.id, classId: row.classId, category, store: error.store ?? null, attempts });
       try { await audit(row, restricting ? "data.restrict" : "data.erase", "failure", category); } catch { /* recorder alerts itself */ }
       return adapter.update(row.id, { attempts, lastError: category, updatedAt: iso(now) });           // stays open, retried
     }
@@ -458,26 +469,58 @@ export function createErasureQueue(deps, options = {}) {
         }
       return n;
     },
-    /** After a backup restore (D4): erase again every class erased since `since`, before the data is used (R12). */
-    async replay({ since }) {
+    /**
+     * After a backup restore (D4): erase again every class erased since `since`, before the data is used (R12). The
+     * list comes from `erasureLedger` only, never from the restored queue tables, which predate the erasures.
+     */
+    async replay({ since } = {}) {
       const from = toDate(since);
       if (!from) throw new ErasureError(400, "bad_since", "since must be the time the restored backup was taken");
+      const jobs = new Map();                                                    // one replay (and record) per job
+      for (const e of (await erasureLedger.since(iso(from))) ?? []) {
+        const job = jobs.get(e.jobId) ?? { id: e.jobId, subjectId: e.subjectId, classId: e.classId, requestIds: [], stores: new Set() };
+        job.stores.add(e.store);
+        jobs.set(e.jobId, job);
+      }
       const failed = [];
       let replayed = 0;
-      for (const row of await adapter.erasedSince(iso(from))) {
+      for (const job of jobs.values()) {
         try {
-          const stores = storesFor(row.classId);
-          for (const r of stores) await storeErasers[r.store.name].erase(row.subjectId, row.classId, r);
-          for (const r of stores) if (await storeErasers[r.store.name].holds(row.subjectId, row.classId, r)) throw stepError("leftover", r.store.name);
-          await audit(row, "data.erase", "success");
+          const stores = storesFor(job.classId);
+          for (const name of job.stores)                       // a store erased then, with no row or eraser now
+            if (!storeErasers[name] || !stores.some((r) => r.store.name === name)) throw stepError("unknown_store", name);
+          for (const r of stores) await storeErasers[r.store.name].erase(job.subjectId, job.classId, r);
+          for (const r of stores) if (await storeErasers[r.store.name].holds(job.subjectId, job.classId, r)) throw stepError("leftover", r.store.name);
+          await audit(job, "data.erase", "success");
           replayed += 1;
         } catch (error) {
-          failed.push(row.id);
-          await alert("erasure-replay-failed", { jobId: row.id, classId: row.classId, category: error.category ?? "step_failed" });
+          failed.push(job.id);
+          await alert("erasure-replay-failed", { jobId: job.id, classId: job.classId, category: error.category ?? "step_failed", store: error.store ?? null });
         }
       }
       return { replayed, failed };
     },
+  };
+}
+
+/**
+ * In-memory `erasureLedger`: for tests, and the readable reference for a real one, which lives OUTSIDE the backed-up
+ * database (a separate SQLite file or database, or an object store; SQL in README.md). Append-only, ids only: one
+ * entry per job and store, a repeated append of the same (jobId, store) is ignored.
+ */
+export function createMemoryErasureLedger() {
+  const entries = [];
+  return {
+    async append({ jobId, subjectId, classId, store, erasedAt }) {
+      for (const v of [jobId, subjectId, classId, store])
+        if (typeof v !== "string" || !v || v.length > 128) throw new Error("erasureLedger entries hold ids only");
+      if (!toDate(erasedAt)) throw new Error("erasureLedger entry needs erasedAt");
+      if (entries.some((e) => e.jobId === jobId && e.store === store)) return;
+      entries.push(Object.freeze({ jobId, subjectId, classId, store, erasedAt }));
+    },
+    async since(sinceIso) { return entries.filter((e) => e.erasedAt >= sinceIso).map((e) => ({ ...e })); },
+    /** Test-only: every entry. */
+    all: () => entries.map((e) => ({ ...e })),
   };
 }
 

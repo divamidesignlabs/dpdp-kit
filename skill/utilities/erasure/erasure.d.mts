@@ -12,7 +12,7 @@ export type JobStatus = "pending" | "restricted" | "blocked" | "erased" | "cance
 export type KeptReason = "minimum" | "hold" | "retention" | "purpose";
 export type BlockReason = "unknown_class" | "no_eraser" | "processing_unknown" | "retention_tbd";
 export type Stage = "database" | "after-database";
-export type StepFailure = "store_failed" | "leftover" | "processor_unconfirmed" | "step_failed";
+export type StepFailure = "store_failed" | "leftover" | "processor_unconfirmed" | "ledger_failed" | "step_failed";
 export type Tbd = `TBD — ${string}`;
 
 export declare const TRIGGERS: readonly Trigger[];
@@ -89,12 +89,33 @@ export interface ErasureQueueAdapter {
   due(nowIso: string): Promise<ErasureRow[]>;
   forSubject(subjectId: string): Promise<ErasureRow[]>;
   forRequest(requestId: string): Promise<ErasureRow[]>;
+  /** Reports only: `replay` never reads it (a restored copy predates the erasures); it reads `erasureLedger`. */
   erasedSince(sinceIso: string): Promise<ErasureRow[]>;
   countErasedSince(sinceIso: string): Promise<number>;
   isRequestClosed(requestId: string): Promise<boolean>;
   markRequestClosed(requestId: string, outcome: "fulfilled" | "partly_fulfilled"): Promise<void>;
 }
 export declare function createMemoryQueueAdapter(): ErasureQueueAdapter & { all(): ErasureRow[] };
+
+/** One completed erasure of one class in one store. Ids only: no personal values. */
+export interface ErasureLedgerEntry {
+  jobId: string;
+  subjectId: string;
+  classId: string;
+  store: string;
+  /** ISO-8601 UTC. */
+  erasedAt: string;
+}
+/**
+ * `erasureLedger`: append-only record of completed erasures, kept OUTSIDE the backed-up database (a separate SQLite
+ * file or database, or an object store). `replay` reads only this. `append` must ignore a repeat of (jobId, store).
+ */
+export interface ErasureLedger {
+  append(entry: ErasureLedgerEntry): unknown | Promise<unknown>;
+  /** Entries with `erasedAt >= sinceIso`. */
+  since(sinceIso: string): readonly ErasureLedgerEntry[] | Promise<readonly ErasureLedgerEntry[]>;
+}
+export declare function createMemoryErasureLedger(): ErasureLedger & { all(): ErasureLedgerEntry[] };
 
 // ---- Bindings ----------------------------------------------------------------------------------------------------
 
@@ -247,6 +268,8 @@ export interface ErasureDeps {
   clockSource: ClockSource;
   /** purposeRegister id for retention and erasure duties: the purposeId of every record. */
   erasurePurposeId: string;
+  /** Required: the replay list, outside the backed-up database (README, "Replay after a restore"). */
+  erasureLedger: ErasureLedger;
   /** Optional `loadRegisters(...).purposeRegister`: refuse to start if erasurePurposeId is missing. */
   purposeRegister?: { get(purposeId: string): unknown };
 }

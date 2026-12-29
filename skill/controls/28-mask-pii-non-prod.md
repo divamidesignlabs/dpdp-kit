@@ -91,7 +91,7 @@ E examine, I interview (NIST SP 800-53A).
 | R09 | Non-production uses its own encryption keys and secrets; production keys never leave production (see 26) | MUST | L1 | T09 |
 | R10 | Non-production integrations point at vendor sandboxes; mail and SMS go to a sink or an allow-list of test addresses | MUST | L1 | T10 |
 | R11 | Non-production logs, backups, analytics and test fixtures follow the same rules; no real data in fixtures, screenshots or bug reports | MUST | L4, S3 | T11 |
-| R12 | `piiScanner` runs after every refresh and weekly, looking for real-looking IDs, phone numbers and email domains; each hit gets a ticket | MUST | P1 | T12 |
+| R12 | `piiScanner` runs after every refresh and weekly, looking for real-looking IDs, phone numbers and email domains; each hit gets a ticket. A refresh is masked into staging and published only when the D4 sample of the staged output is clean: a hit deletes the staged output and nothing is published | MUST | P1 | T12 |
 | R13 | Each refresh is recorded: date, source, masking version, approver (D2), row counts, sample check result (D4), scan result | MUST | P1 | T13 |
 
 ## 6. Refresh record specification
@@ -132,8 +132,9 @@ flowchart LR
 3. Build `seedDataSource` (factories that produce D5 synthetic values) for dev and QA.
 4. Configure `maskingTool` to run inside production: a SQL job, PostgreSQL Anonymizer, a commercial tool, or the
    utility's `createMasker` in a JavaScript job.
-5. Write `refreshProcedure`: snapshot → mask → delete unmasked copy → move → re-encrypt with non-prod keys from
-   `secretStore` → scan → record (`createRefreshLog`, which asks `authorizationGuard` and writes through
+5. Write `refreshProcedure`: snapshot → mask into staging → scan the staged D4 sample (a hit deletes the staging
+   output and stops) → delete unmasked copy → move → re-encrypt with non-prod keys from `secretStore` → weekly
+   scan → record (`createRefreshLog`, which asks `authorizationGuard` and writes through
    `auditRecorder`).
 6. Point integrations at sandboxes; set the mail and SMS sink; run `createNonProdGuard(...).check` at start-up of
    every non-prod deployment; schedule `piiScanner` weekly and run it on fixtures in CI.
@@ -144,16 +145,25 @@ flowchart LR
 ```js
 // Illustrative: a masking job inside production, then the start-up check of a non-prod deployment.
 // Path is relative to your file; from server/src/dpdp/ it is ../../../ (see ../utilities/masking/README.md).
-import { createMasker, createNonProdGuard, scanRows, sampleRows } from "../../../dpdp-kit/skill/utilities/masking/masking.mjs";
-// readSnapshot, writeMasked and readMasked are the job's own I/O; the rest are bindings and settings from project-bindings.md.
+import { createMasker, createNonProdGuard, runRefresh } from "../../../dpdp-kit/skill/utilities/masking/masking.mjs";
+// readSnapshot, writeStaged, countStaged, sampleStaged, moveToTarget and dropStaging are the job's own I/O; the rest
+// are bindings and settings from project-bindings.md.
 
-const masker = createMasker({ dataInventory }, { plan: maskingPlan });   // refuses a plan missing any inventory field
-try {
-  for await (const batch of readSnapshot("users")) await writeMasked("users", batch.map((r) => masker.maskRow("postgres-main", r, { table: "users" })));
-} finally {
-  masker.close();                                                          // the HMAC key is gone: no way back
-}
-const hits = scanRows(sampleRows(await readMasked("users"), 20));         // D4 sample; must be []
+const result = await runRefresh({ alertSink, clockSource,
+  mask: async () => {                                                      // masked rows go to STAGING, never the target
+    const masker = createMasker({ dataInventory }, { plan: maskingPlan }); // refuses a plan missing any inventory field
+    try {
+      for await (const batch of readSnapshot("users")) await writeStaged("users", batch.map((r) => masker.maskRow("postgres-main", r, { table: "users" })));
+    } finally {
+      masker.close();                                                      // the HMAC key is gone: no way back
+    }
+    return { tables: { users: await countStaged("users") } };
+  },
+  sample: (staged, table, size) => sampleStaged(table, size),              // D4 sample of the staged output
+  publish: () => moveToTarget(),                                           // only after every sample is clean
+  discard: () => dropStaging(),                                            // a hit: staging deleted, nothing published, alerted
+});
+if (!result.published) throw new Error("refresh stopped: real-looking values in the masked output");
 
 const nonProdGuard = createNonProdGuard({ clockSource, alertSink }, { productionMarkers, productionKeyIds });
 await nonProdGuard.check({ environment, endpoints: { db: databaseUrl, payments: paymentsUrl }, keyIds, outbound: "sink" });
@@ -204,7 +214,7 @@ Cases marked "unit" are implemented in `../utilities/masking/masking.test.mjs`.
 | T09 | R09 | Start a non-prod deployment configured with a production key id, then with production key material under a non-prod name (keyed fingerprint); compare non-prod key ids and secret fingerprints with production | Start refused each time, naming the setting; all differ | T unit, E |
 | T10 | R10 | Start non-prod with a live vendor endpoint and with live outbound mail; trigger a password-reset email in non-prod | Start refused; the email lands in the sink or allow-list only | T unit, end to end |
 | T11 | R11 | Scan test fixtures, logs and bug-report attachments for real email domains, 10-digit mobiles, Aadhaar-like 12-digit and PAN numbers | No hits; synthetic D5 values pass | T, unit and CI |
-| T12 | R12 | Check the latest `piiScanner` run date; submit a refresh record with fewer tickets than hits, and with no scan | Within a week, zero hits or each hit ticketed; both records refused | T unit, E |
+| T12 | R12 | Check the latest `piiScanner` run date; submit a refresh record with fewer tickets than hits, and with no scan; run a refresh whose staged output holds one planted real-looking value | Within a week, zero hits or each hit ticketed; both records refused; the planted refresh publishes nothing and its staging output is deleted | T unit, E |
 | T13 | R13 | Record a complete refresh; then one approved by its operator, one by a non-owner, one with a short or dirty sample, one by someone without the record permission, one with the audit store down; review the last year's records | First stored with server-set id, operator and time and a `data.create` record; the rest refused (403 for the permission, 503 for audit); every refresh has a complete record | T unit, E |
 | T14 | R14 | Start an environment under a live D3 exception, and one whose exception has ended | First treated as production with an alert; second refused | T unit, I |
 | T15 | R15 | Start a non-prod deployment whose database URL names a production host | Start refused, naming the setting but never the value; production itself starts | T, unit |

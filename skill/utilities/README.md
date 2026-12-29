@@ -111,8 +111,8 @@ const identifierHasher = createIdentifierHasher({ secretStore });               
 const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier, notifier,
   auditRecorder, alertSink, clockSource, authorizationGuard }, { securityPurposeId: "security-monitoring" });   // 12 counts, locks
   // no CAPTCHA provider yet (29 not built): captchaVerifier: null and { captcha: "none" } (provisional, 12 README)
-const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink, redactionFilter },
-  { purposeId: "security-monitoring" });                                             // 14 records 12's result
+const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink, redactionFilter, eventBuffer: attemptSpool },
+  { purposeId: "security-monitoring" });                                             // 14 records 12's result; durable spool (R13)
 const csrfGuard = createCsrfGuard({ auditRecorder, eventLogger }, { allowedOrigins, securityPurposeId: "security-monitoring" });   // 10
   // the token lives on 09's session row: sessionStore.setCsrfToken(sessionId, csrfGuard.issue({ ...view })), check returns it
 const securityHeaders = createSecurityHeaders({ alertSink, clockSource }, { reportUri: "/csp-reports" });             // 10
@@ -138,7 +138,7 @@ const requestRegister = createRequestRegister({ adapter: requestAdapter, clockSo
   serviceActorId: "rights-desk", deadlines: { grievance: D1_DAYS } });              // 31
 const erasureQueue = createErasureQueue({ adapter: erasureAdapter, ...registers, legalHoldRegister, retentionSchedule,
   processingLog, storeErasers, processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource,
-  erasurePurposeId });                                                               // 17
+  erasurePurposeId, erasureLedger });                                                // 17: the ledger lives outside the backup
 const objections = createObjections({ adapter: purposeAdapter, purposeRegister: registers.purposeRegister,
   recipientRegister: registers.recipientRegister, authorizationGuard, auditRecorder, processorNotifier, erasureQueue,
   alertSink, clockSource });                                                         // 04: s.7(a) objections, the objectionRegister

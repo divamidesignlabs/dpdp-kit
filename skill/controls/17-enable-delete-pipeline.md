@@ -14,7 +14,7 @@
 | Not applicable when | Never as a whole. §5.5 is N/A when D7 is "does not apply", recorded in `.dpdp-kit/project-bindings.md` |
 | Owner (control) | DPO or the authorised privacy contact |
 | Owner (implementation) | Engineering lead of the product |
-| Bindings | `erasureQueue`, `dataInventory`, `retentionSchedule`, `legalHoldRegister`, `recipientRegister`, `processorNotifier`, `requestRegister`, `notifier`, `auditRecorder`, `alertSink`, `clockSource`; control-local: `processingLog`, `storeErasers` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`) |
+| Bindings | `erasureQueue`, `dataInventory`, `retentionSchedule`, `legalHoldRegister`, `recipientRegister`, `processorNotifier`, `requestRegister`, `notifier`, `auditRecorder`, `alertSink`, `clockSource`; control-local: `processingLog`, `storeErasers`, `erasureLedger` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`) |
 | Reference utility | `../utilities/erasure/` (`erasure.mjs`, types in `erasure.d.mts`, tests in `erasure.test.mjs` named by T-ID) |
 | Related controls | 02 Capture consent, 03 Consent withdrawal, 04 Purpose restriction, 05 Remove unnecessary fields, 13 Enable CRUD logs, 15 Retain logs, 27 Document data flows, 31 Run a rights and grievance desk |
 
@@ -97,7 +97,7 @@ E examine, I interview (NIST SP 800-53A).
 | ID | Requirement | Level | Basis | Verified by |
 |---|---|---|---|---|
 | R11 | A soft-delete flag never counts as erasure; erasure covers every store `dataInventory` lists: databases, files with all versions, caches, search indexes, analytics and exports | MUST | L1 | T05, T11 |
-| R12 | Backups expire per D4, and a restore replays the erasure list before the data is used | MUST | P1 | T12 |
+| R12 | Backups expire per D4, and a restore replays the erasure list before the data is used. The list (`erasureLedger`) is kept outside the backed-up database, so a restore cannot roll it back | MUST | P1 | T12 |
 | R13 | Each step writes an `auditRecorder` event with the canonical fields and no personal data (see 13) | MUST | P1 | T13 |
 | R14 | A scheduled run stops and alerts when its count exceeds the D6 limit, supports a dry run, and is idempotent so it can resume | MUST | P1 | T15 |
 | R15 | After erasing, the pipeline searches every `dataInventory` store for the subject; a failed store step or a leftover is retried, alerts to `alertSink`, and the job is not marked done. Files are removed only after the database commit | MUST | L1, P1 | T10, T11 |
@@ -179,6 +179,7 @@ const erasureQueue = createErasureQueue({
   adapter: queueAdapter, dataInventory, recipientRegister, legalHoldRegister, retentionSchedule, processingLog,
   storeErasers, processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource,
   erasurePurposeId: "retention-and-erasure", purposeRegister,
+  erasureLedger,                     // R12: completed erasures, ids only, on a database that is NOT in the backup set
 });
 
 // 03, 31: the caller resolves the classes no other live purpose uses.
@@ -189,7 +190,9 @@ await erasureQueue.runDue();                                                 // 
 // Per class, in order: keep until max(lastProcessedAt + 1 year, this class's hold, retention need)
 // -> before then, or while that date is unknown (TBD, unknown processing): restrict every store,
 //    processorNotifier.restrict({ eraseAfter }) (null when unknown), data.restrict; an unknown date then blocks the erase
-// -> after: erase database stores, then files; search every store again; processorNotifier.erase; data.erase
+// -> after: erase database stores, then files; search every store again; processorNotifier.erase;
+//    erasureLedger.append per store (a failure keeps the row open, erasure-ledger-failed); data.erase
+// After a restore: await erasureQueue.replay({ since: backupTakenAt }) reads the ledger, never the restored queue
 // -> close the 31 row: fulfilled, or partly_fulfilled when kept for a hold, a law or the purpose.
 ```
 
@@ -223,7 +226,7 @@ Cases marked "unit" are implemented in `../utilities/erasure/erasure.test.mjs`.
 | T09 | R08 | Erase a test person; compare the configured consent retention with 02 D3 | Consent records stay, kept with basis "see 02"; configuration matches | T unit, E |
 | T10 | R15 | Make the database store fail during erasure; run again | Job open with `store_failed`, alert raised, file store untouched; retried on the next run | T, unit |
 | T11 | R11, R15 | Make one store keep the data (soft delete) after `erase` | The re-search finds it: job open with `leftover`, alert raised | T, unit |
-| T12 | R12 | Restore a test backup taken before an erasure, run the replay | The class is erased again and checked before use | T unit, end to end |
+| T12 | R12 | Restore a test backup taken before an erasure (data and queue tables), run the replay | The class is erased again from the ledger alone and checked before use | T unit, end to end |
 | T13 | R13 | Run restrict and erase with the real `auditRecorder`; grep the records for the test person's name, email and phone | Every record has the canonical fields, the erasure `purposeId` and actor `service`; none found | T, unit |
 | T14 | R16 | Grep for `ON DELETE CASCADE` and `DELETE FROM` on personal-data tables; review a one-off script's record | Only pipeline code; the script has a dry run, a second approval and an audit event | E |
 | T15 | R14 | Seed a run above the D6 limit; run a dry run; stop a run part-way and run again | Stops, erases nothing, alerts; dry run changes nothing; the rerun finishes without repeating erased rows | T, unit |

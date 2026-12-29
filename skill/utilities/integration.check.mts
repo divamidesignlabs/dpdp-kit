@@ -10,7 +10,8 @@ import { createMemoryProvider, createSecretStore } from "./secrets/secrets.mjs";
 import { createMemoryAdapter as noticeMemory, createNoticeRegistry } from "./notice/notice.mjs";
 import { createMemoryAdapter as requestMemory, createRequestRegister } from "./requests/requests.mjs";
 import {
-  createErasureQueue, createLegalHoldRegister, createMemoryHoldAdapter, createMemoryQueueAdapter, createRetentionSchedule,
+  createErasureQueue, createLegalHoldRegister, createMemoryErasureLedger, createMemoryHoldAdapter, createMemoryQueueAdapter,
+  createRetentionSchedule,
 } from "./erasure/erasure.mjs";
 import { createMemoryAdapter as withdrawalMemory, createWithdrawal } from "./withdrawal/withdrawal.mjs";
 import { createCorrections, createMemoryCorrectionStore, loadFieldRules } from "./corrections/corrections.mjs";
@@ -18,7 +19,7 @@ import { createAccessExport } from "./export/export.mjs";
 import { createMemoryAdapter as sessionMemory, createSessions } from "./session/session.mjs";
 import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter, createRouteTable, toHttp as rateToHttp,
   type PolicyStore } from "./ratelimit/ratelimit.mjs";
-import { createAttemptRecorder, createIdentifierHasher, outcomeFor } from "./attempts/attempts.mjs";
+import { createAttemptRecorder, createIdentifierHasher, outcomeFor, type EventBuffer } from "./attempts/attempts.mjs";
 import { createCsrfGuard, createSecurityHeaders, validateInput } from "./webguard/webguard.mjs";
 import { createDisclosureLog, createMemoryAdapter as purposeMemory, createObjections, createPurposeCheck, loadFlowPurposeMap,
   toHttp as purposeToHttp } from "./purpose/purpose.mjs";
@@ -133,8 +134,9 @@ const erasureQueue = createErasureQueue({
   processingLog: { lastProcessedAt: async (_s: string, _c: string) => null },
   storeErasers: { "postgres-main": { restrict: async () => {}, erase: async () => {}, holds: async () => false } },
   processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource, erasurePurposeId: "privacy-duties",
-  purposeRegister: registers.purposeRegister,
+  purposeRegister: registers.purposeRegister, erasureLedger: createMemoryErasureLedger(),   // 17 R12: outside the backup
 });
+void erasureQueue.replay({ since: "2026-12-01T00:00:00.000Z" });
 const withdrawal = createWithdrawal({
   consentStore, auditRecorder, authorizationGuard, clockSource, recipientRegister: registers.recipientRegister, processorNotifier, erasureQueue,
   purposeRegister: registers.purposeRegister, alertSink, adapter: withdrawalMemory(), requestRegister, notifier,
@@ -288,7 +290,10 @@ const identifierHasher = createIdentifierHasher({ secretStore });           // o
 const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher,
   captchaVerifier: { verify: async (_t: string, _a: string, _ip?: string) => true }, notifier, auditRecorder, alertSink, clockSource,
   authorizationGuard }, { securityPurposeId: "security-monitoring" });
-const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink }, { purposeId: "security-monitoring" });
+declare const attemptSpool: EventBuffer;                                    // 14 R13: the durable spool (README, "Event buffer")
+const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink, eventBuffer: attemptSpool }, { purposeId: "security-monitoring" });
+const attemptsProvisional: boolean = attempts.provisional;
+void attemptsProvisional;
 declare const httpReq: { method: string; path: string; headers: Record<string, string>; socket: { remoteAddress: string }; body: { identifier: string } };
 const publicCtx = auditContext3.fromRequest(httpReq, { publicRoute: true });
 void authThrottle.signin(httpReq, { identifier: httpReq.body.identifier }, async () => ({ ok: false, accountId: null }), publicCtx)

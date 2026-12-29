@@ -18,14 +18,15 @@ import { createMemoryProvider, createSecretStore } from "./secrets/secrets.mjs";
 import { createMemoryAdapter as createNoticeAdapter, createNoticeRegistry } from "./notice/notice.mjs";
 import { createMemoryAdapter as createRequestAdapter, createRequestRegister } from "./requests/requests.mjs";
 import {
-  createErasureQueue, createLegalHoldRegister, createMemoryHoldAdapter, createMemoryQueueAdapter, createRetentionSchedule,
+  createErasureQueue, createLegalHoldRegister, createMemoryErasureLedger, createMemoryHoldAdapter, createMemoryQueueAdapter,
+  createRetentionSchedule,
 } from "./erasure/erasure.mjs";
 import { createMemoryAdapter as createWithdrawalAdapter, createWithdrawal } from "./withdrawal/withdrawal.mjs";
 import { createCorrections, createMemoryCorrectionStore, loadFieldRules } from "./corrections/corrections.mjs";
 import { createAccessExport } from "./export/export.mjs";
 import { createMemoryAdapter as createSessionAdapter, createSessions } from "./session/session.mjs";
 import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter, createRouteTable } from "./ratelimit/ratelimit.mjs";
-import { createAttemptRecorder, createIdentifierHasher, outcomeFor } from "./attempts/attempts.mjs";
+import { createAttemptRecorder, createIdentifierHasher, createMemoryEventBuffer, outcomeFor } from "./attempts/attempts.mjs";
 import { createCsrfGuard, validateInput } from "./webguard/webguard.mjs";
 import { createDisclosureLog, createMemoryAdapter as createPurposeAdapter, createObjections, createPurposeCheck, loadFlowPurposeMap,
   toHttp as purposeHttp } from "./purpose/purpose.mjs";
@@ -380,12 +381,16 @@ function app2({ breachSubjects = ["u1", "c1"] } = {}) {
     purposeRegister: registers.purposeRegister, subjectProfile });
   const requestRegister = createRequestRegister({ adapter: createRequestAdapter(), clockSource, auditRecorder, alertSink, identityVerifier,
     contactSource, purposeRegister: registers.purposeRegister, purposeId: DUTIES, serviceActorId: "rights-desk", deadlines: { grievance: 30 } });
-  const erasureQueue = createErasureQueue({ adapter: createMemoryQueueAdapter(), dataInventory: registers.dataInventory,
-    recipientRegister: registers.recipientRegister, purposeRegister: registers.purposeRegister,
-    legalHoldRegister: createLegalHoldRegister({ adapter: createMemoryHoldAdapter(), dataInventory: registers.dataInventory, clockSource }),
+  const held = new Set();                                                  // "subject|class" postgres-main still holds
+  const erasureLedger = createMemoryErasureLedger();                       // 17 R12: outside the backed-up database
+  const legalHoldRegister = createLegalHoldRegister({ adapter: createMemoryHoldAdapter(), dataInventory: registers.dataInventory, clockSource });
+  const makeErasureQueue = (adapter) => createErasureQueue({ adapter, dataInventory: registers.dataInventory,
+    recipientRegister: registers.recipientRegister, purposeRegister: registers.purposeRegister, legalHoldRegister,
     retentionSchedule, processingLog: { lastProcessedAt: async () => "2026-12-01T00:00:00.000Z" },
-    storeErasers: { "postgres-main": { restrict: async () => {}, erase: async () => {}, holds: async () => false } },
-    processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource, erasurePurposeId: DUTIES });
+    storeErasers: { "postgres-main": { restrict: async () => {}, erase: async (s, c) => { held.delete(`${s}|${c}`); },
+      holds: async (s, c) => held.has(`${s}|${c}`) } },
+    processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource, erasurePurposeId: DUTIES, erasureLedger });
+  const erasureQueue = makeErasureQueue(createMemoryQueueAdapter());
   objections = createObjections({ adapter: purposeAdapter, purposeRegister: registers.purposeRegister,
     recipientRegister: registers.recipientRegister, authorizationGuard, auditRecorder, processorNotifier, erasureQueue, alertSink, clockSource });
   const purposeCheck = createPurposeCheck({ flowPurposeMap, purposeRegister: registers.purposeRegister,
@@ -426,6 +431,7 @@ function app2({ breachSubjects = ["u1", "c1"] } = {}) {
   return { alerts, stops, restricts, corrections, verifications, proofs, extraData, noticeRegistry, consent, consentStore, requestRegister,
     erasureQueue, withdrawal, correctionsApi, correctionStore, exporter, records, ctxOf, routeVerified, retentionSchedule,
     purposeCheck, objections, disclosureLog, fieldCipher, sealedRows, guardian, breach, sent, auditContext, authorizationGuard,
+    held, erasureLedger, restoredErasureQueue: makeErasureQueue,
     setNow: (d) => { now = new Date(d); } };
 }
 
@@ -480,6 +486,31 @@ test("batch 2: a withdrawal through the desk hands its classes to the real erasu
   assert.ok(a.records("consent.withdraw").every((r) => r.rightsRequestId === rid && r.requestId === ctx.requestId));
   assert.deepEqual([a.stops.length, a.restricts.map((r) => r.classId)], [1, ["marketing.prefs"]]);
   assert.deepEqual(a.alerts, []);                                                       // no refused 31 call anywhere
+});
+
+test("scan fix: after a restore of the data and the queue tables, 17 replays from its ledger with 13's records", async () => {
+  const a = app2();
+  a.held.add("u1|marketing.prefs");
+  const backupAt = "2026-12-28T10:00:00.000Z";
+  const backup = new Set(a.held);                                          // taken before the erasure, queue tables included (empty)
+  await a.erasureQueue.request({ subjectId: "u1", classIds: ["marketing.prefs"], trigger: "withdrawal" });
+  a.setNow("2027-12-02T00:00:00.000Z");                                    // the r.8(3) year from the last processing has passed
+  const due = await a.erasureQueue.runDue();
+  assert.deepEqual(due.results.map((r) => r.status), ["erased"]);
+  assert.ok(!a.held.has("u1|marketing.prefs"));
+  assert.deepEqual(a.erasureLedger.all().map((e) => [e.subjectId, e.classId, e.store]), [["u1", "marketing.prefs", "postgres-main"]]);
+  for (const k of backup) a.held.add(k);                                   // the restore brings the data back
+  const restoredAdapter = createMemoryQueueAdapter();                      // and the queue as it was: no job rows
+  assert.deepEqual(await restoredAdapter.erasedSince(backupAt), []);
+  const out = await a.restoredErasureQueue(restoredAdapter).replay({ since: backupAt });
+  assert.deepEqual(out, { replayed: 1, failed: [] });
+  assert.ok(!a.held.has("u1|marketing.prefs"));
+  const erases = a.records("data.erase");
+  assert.equal(erases.length, 2);                                          // the erase and its replay, both through 13
+  for (const r of erases)
+    assert.deepEqual([r.outcome, r.actorId, r.actorType, r.subjectId, r.purposeId, r.resourceType, r.resourceId],
+      ["success", "svc-erasure", "service", "u1", DUTIES, "data-class", "marketing.prefs"]);
+  assert.deepEqual(a.alerts, []);
 });
 
 test("batch 2: a self-service download through export opens, verifies and closes one real 31 row", async () => {
@@ -851,7 +882,9 @@ function app3() {
   const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher,
     captchaVerifier: { verify: async (token) => token === "human" }, notifier: { send: async () => {} }, auditRecorder, alertSink,
     clockSource, authorizationGuard }, { securityPurposeId: SECURITY });
-  const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink }, { purposeId: SECURITY });
+  // 14 R13: the README wires a durable spool (its own SQLite file); this in-memory one stands in for it and says so.
+  const attemptSpool = { ...createMemoryEventBuffer(), durable: true };
+  const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink, eventBuffer: attemptSpool }, { purposeId: SECURITY });
   const logLines = [];
   const csrfGuard = createCsrfGuard({ auditRecorder, eventLogger: { warn: async (m, f) => { logLines.push(f); }, error: async () => {} } },
     { allowedOrigins: [ORIGIN], securityPurposeId: SECURITY });

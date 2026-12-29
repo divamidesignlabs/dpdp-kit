@@ -132,6 +132,36 @@ export declare function createNonProdGuard(deps: { clockSource: ClockSource; ale
 // ---- Refresh record ------------------------------------------------------------------------------------------------
 
 export interface TableCheck { rows: number; sampled: number; sampleHits: number }
+
+// ---- Refresh run ---------------------------------------------------------------------------------------------------
+
+/** What `mask()` returns: the staged tables with their row counts, plus any handle the other steps need. */
+export interface StagedOutput { tables: Readonly<Record<string, number>> }
+export interface RefreshSteps<S extends StagedOutput = StagedOutput> {
+  /** Writes masked rows to a staging location only, never the target. */
+  mask(): Promise<S>;
+  /** Up to `size` random rows of `table`, read from the staged output (D4). */
+  sample(staged: S, table: string, size: number): Promise<readonly Row[]> | readonly Row[];
+  /** Moves the staged output to the target. Called only after every table's sample is full and clean. */
+  publish(staged: S): Promise<unknown> | unknown;
+  /** Deletes the staged output. `staged` is undefined when `mask()` itself threw. */
+  discard(staged: S | undefined): Promise<unknown> | unknown;
+  /** Default `scanRows`. */
+  scan?(rows: readonly Row[]): readonly { kind: string }[] | Promise<readonly { kind: string }[]>;
+  alertSink: AlertSink;
+  clockSource: ClockSource;
+}
+export interface RefreshRunResult {
+  published: boolean;
+  /** Fits `RefreshEntry.tables`. */
+  tables: Record<string, TableCheck>;
+  scan: { at: string; hits: number };
+  /** `<table>: real_looking_values` or `<table>: undersampled`; empty when published. */
+  problems: string[];
+}
+/** Mask to staging, scan the staged D4 sample, publish only when clean; otherwise discard and alert (R12). */
+export declare function runRefresh<S extends StagedOutput>(steps: RefreshSteps<S>, options?: { sampleSize?: number }): Promise<RefreshRunResult>;
+
 export interface RefreshEntry {
   environment: string;
   sourceSnapshot: string;

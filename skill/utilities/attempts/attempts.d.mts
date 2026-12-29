@@ -71,14 +71,20 @@ export interface AttemptEvent {
   rightsRequestId?: string;
 }
 
-/** Durable or in-memory buffer for events the store refused (D4). Never used inside a transaction. */
+/**
+ * Buffer for events the store refused (D4). Never used inside a transaction. Events hold ids and the identifier's
+ * hash only, never a typed identifier. R13 "without loss" needs `durable: true`: a spool that survives a restart,
+ * outside the database that is down (README, "Event buffer"). Anything else makes the recorder provisional.
+ */
 export interface EventBuffer {
+  readonly durable?: boolean;
   push(event: AttemptEvent): unknown;
   peek(): AttemptEvent | undefined | Promise<AttemptEvent | undefined>;
   shift(): unknown;
   size(): number | Promise<number>;
 }
-export declare function createMemoryEventBuffer(): EventBuffer & { size(): number; peek(): AttemptEvent | undefined };
+/** Tests only: `durable: false`, so a recorder on it alerts `attempt-buffer-not-durable` and is provisional. */
+export declare function createMemoryEventBuffer(): EventBuffer & { readonly durable: false; size(): number; peek(): AttemptEvent | undefined };
 
 /** `createAuditRecorder(...)` (13) fits as it is. `write(tx, event)` is used only when `record` gets a `tx`. */
 export interface AuditWriter {
@@ -134,6 +140,8 @@ export interface AttemptRecorder {
   }): Promise<{ status: WriteStatus | "skipped" }>;
   replay(): Promise<{ written: number; pending: number }>;
   pending(): number | Promise<number>;
+  /** True unless the bound eventBuffer declares `durable: true` (alerted at start: `attempt-buffer-not-durable`). */
+  readonly provisional: boolean;
 }
 
 export declare function createAttemptRecorder(
