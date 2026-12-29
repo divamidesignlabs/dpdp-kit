@@ -18,10 +18,10 @@ Run the tests: `node --test skill/utilities/purpose/purpose.test.mjs`
 |---|---|---|
 | `loadFlowPurposeMap(def, { purposeRegister })` | Loads the versioned flow map at start-up. Each flow names ONE purpose from the register and the 07 permission that runs it (or, for staff reports, `reasons`: purpose id -> permission, D6), the data classes it uses (inside the purpose) and, for a consent purpose with channels, its channel. A wrong map stops the app (500 `flow_map_invalid`, every problem listed) | R03, R05 |
 | `checkFlowCoverage(map, uses)` | For CI: `uses` is your route and job inventory (`[{ name, flowId }]`). Fail the build when `unmapped` is not empty | R04, R05 |
-| `purposeCheck.check(actor, flowId, { subjectId, dataClasses?, reason? })` | Before every use. In order: unclassified flow (D4) -> D6 reason -> classes inside the purpose -> ground recorded (TBD refuses) -> s.7(b)–(i) names its law -> the 07 permission for the flow (`authorizationGuard.require`, with the purpose as `ctx.purposeId`) -> consent (`consentStore.hasConsent` with the flow's channel) or no objection (s.7(a)) -> child limit for tracking, profiling and advertising unless the purpose records an exemption | R02, R06–R10, R14, R15, R18 |
-| `purposeCheck.disclose(actor, flowId, { subjectId, recipientId, dataClasses?, reason?, lawfulRequest?, suppressed? })` | The same check, plus: the recipient is in `recipientRegister`, allowed by the purpose, has a contract reference and is registered for every class sent. Then ONE `disclosureLog` row and its `data.disclose` record (with `dataClasses`) in one transaction. `lawfulRequest` and `suppressed` are always stored as booleans | R11–R13 |
+| `purposeCheck.check(actor, flowId, { subjectId, dataClasses?, reason? })` | Before every use. In order: unclassified flow (D4) -> D6 reason -> classes inside the purpose -> ground recorded (TBD refuses, or runs provisionally: see below) -> s.7(b)–(i) names its law -> the 07 permission for the flow (`authorizationGuard.require`, with the purpose as `ctx.purposeId`) -> consent (`consentStore.hasConsent` with the flow's channel) or no objection (s.7(a)) -> child limit for tracking, profiling and advertising unless the purpose records an exemption. An allowed on-behalf use writes the one `data.read` (see "One record per use") | R02, R06–R10, R14, R15, R18 |
+| `purposeCheck.disclose(actor, flowId, { subjectId, recipientId, dataClasses?, reason?, lawfulRequest?, suppressed? })` | The same check, plus: the recipient is in `recipientRegister`, allowed by the purpose, has a contract reference that is not `TBD — owner` (`recipient_contract_undecided`, never provisional) and is registered for every class sent. Then ONE `disclosureLog` row and its `data.disclose` record (with `dataClasses`) in one transaction. `lawfulRequest` and `suppressed` are always stored as booleans | R11–R13 |
 | `createDisclosureLog({ adapter })` | The `disclosureLog` binding: `record(row, { onRecorded? })` and `forSubject(subjectId)`, in the shared `DisclosureRow` shape. Pass the same object to 18 and 19 | R12 |
-| `objections.choices(session)` / `.object(session, { purposeId })` | One entry per s.7(a) purpose for the privacy settings screen, beside the consents. Objecting is one call needing `consent:write`, the same permission as giving or withdrawing a consent (`OBJECT_PERMISSION`). Only `purposeId` is read from the body. A repeat answers 200 `alreadyObjected` | R16 |
+| `objections.choices(session)` / `.object(session, { purposeId })` | One entry per s.7(a) purpose for the privacy settings screen, beside the consents. Listing is a read: the person always lists her own; staff need `consent:read` (`CHOICES_PERMISSION`). Objecting is one call needing `consent:write`, the same permission as giving or withdrawing a consent (`OBJECT_PERMISSION`). Only `purposeId` is read from the body. A repeat answers 200 `alreadyObjected` | R16 |
 | (inside `object`) | The objection row, `objection.received` and the processor and erasure tasks commit in one transaction. Then `processorNotifier.stop` per processor of the purpose (`channel: "any"`, `noticeId` = task id); once every processor confirmed, `endPurpose(..., { trigger: "objection" })` | R17, R19 |
 | `objections.has(subjectId, purposeId)` | The `objectionRegister` binding: what the check and your `groundFor` (27) read | R08 |
 | `objections.retryOpen()` / `.confirmStop(noticeId, { ref })` | A scheduled job retries open tasks; a processor's late confirmation (webhook) closes its task and releases the hand-over. Task rows hold each confirmation `ref` and 17's job ids: the audit evidence | R17 |
@@ -39,6 +39,18 @@ with 503 `purpose_check_unavailable` (and `purpose.denied` with `check_error`); 
 `service`, an s.7 ground, no recipient) runs with `degraded: true`. Both raise `purpose-check-undecided` with the mode.
 `undecided: "closed"` refuses every one. A person whose `isChild` flag is unknown is never assumed to be an adult.
 A role check is never opened on doubt: the guard refuses on its own errors.
+
+**A ground still `TBD — owner` (D2).** Default `undecidedGround: "refuse"`: the use is refused (`ground_undecided`).
+`undecidedGround: "provisional"` lets an internal `use` run while counsel decides: the result has `provisional: true`
+and `degraded: true`, `purpose-ground-provisional` is raised (at most once per purpose per hour), and every other
+step (classes, the 07 permission, the child flag, the use record) still runs. A disclosure, a purpose with consent
+channels and a child-restricted purpose are never provisional. `purposeCheck.provisional` lists the purposes that run
+this way: refuse to start production while it is not empty
+(`if (isProduction && purposeCheck.provisional.length) throw ...`).
+
+**Law basis (s.7(b)–(i), R18).** 27's `loadRegisters` already refuses such a purpose without `groundBasis`, so with
+27's registers the `ground_basis_missing` refusal is not reachable. It stays as defence in depth for a host that
+builds `purposeRegister` without 27's loader.
 
 **Unclassified flows (D4).** Default `unclassified: "block"`. `"alert"` lets an unknown `check` flow run with
 `unclassified: true` and raises `purpose-flow-unclassified`; an unknown `disclose` flow is always refused.
@@ -109,9 +121,18 @@ A flow map (`docs/dpdp/flow-purpose-map.json`, reviewed like the registers):
   "staff-report": { "reasons": { "learner-support": "report:support", "security-monitoring": "report:security" } } } }
 ```
 
-Add each flow's permission to 07's catalogue. For `disclose` flows set `event: null` (04 writes `data.disclose` with
-the classes); for `use` flows keep 07's default event, so an on-behalf use is recorded by the guard. 27's `groundFor`
-reads `objections.has` for s.7(a) purposes (`../registers/README.md`): bind it to the same `objections` object.
+Add each flow's permission to 07's catalogue **with `event: null`**. 27's `groundFor` reads `objections.has` for
+s.7(a) purposes (`../registers/README.md`): bind it to the same `objections` object.
+
+**One record per use.** One read writes exactly one `data.read`, and 04 writes it: for an allowed `use` where the
+actor is not the person (on behalf, as 07 D8 records), `check` writes `data.read` with the flow's `dataClasses`,
+`resourceType: "flow"`, `resourceId` the flow id and `onFailure: "closed"` (no record, no use: 503). A `disclose`
+writes `data.disclose` instead. Because the flow's permission has `event: null`, the route may then read the record
+with `authorizationGuard.findInScope(actor, <the same permission>, id, { ..., purposeId })`: the guard still applies
+the scope and the same 404, and writes nothing more. `createPurposeCheck` refuses to start when the guard's catalogue
+gives a flow permission an event, because each read would then be recorded twice. Use a flow's permission only on
+routes that run this check; a person's own use writes no record (07's default). Run the check before the read: if the
+read then finds nothing (404), the use record stands as the attempt.
 
 | Binding | Called as |
 |---|---|

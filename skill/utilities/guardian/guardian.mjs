@@ -24,6 +24,10 @@ export const ADULT_AGE = 18;
 export const R10_COMMENCEMENT = "2027-05-13";
 /** The permission a staff reviewer of guardian orders needs in 07's catalogue (with `event: null`: this file logs it). */
 export const REVIEW_PERMISSION = "guardian:review";
+/** The permission staff need to submit an order on a guardian's behalf (with `event: null`: this file logs it). */
+export const SUBMIT_PERMISSION = "guardian:submit";
+/** What `guardianConsentGuard` grants a parent or guardian for her own ward; every other permission goes to 07. */
+export const GUARDIAN_PERMISSIONS = Object.freeze(["consent:write", "consent:read"]);
 /** Free-text limits, in UTF-8 bytes. */
 export const LIMITS = Object.freeze({ id: 128, orderRef: 128, issuer: 200, documentRef: 256 });
 
@@ -126,7 +130,50 @@ export function createMemoryOrderAdapter() {
   };
 }
 
-// ---- 6. The control ------------------------------------------------------------------------------------------
+// ---- 6. The guardian's consent role (R04, R05) ---------------------------------------------------------------
+
+/**
+ * Wrap 07's guard for 02's consent capture (and the consent screens): `consent:write` and `consent:read` on a ward are
+ * granted to her recorded guardian only (a child's `guardianSubjectId`, or a guarded adult's with an approved order);
+ * every other call, and every other person, goes to the real guard unchanged. No parent role in 07 is needed, so a
+ * parent can never act for someone else's child. A profile or order store that fails falls back to the real guard.
+ * 02 still needs the `guardianVerifier` result per consent: this decides only who may ask.
+ * @param {{ require: Function, allows?: Function }} authorizationGuard  07's guard
+ * @param {{ subjectProfile: { get(subjectId: string): any }, adapter: { findApproved(guardianId: string, subjectId: string): any } }} deps
+ */
+export function guardianConsentGuard(authorizationGuard, { subjectProfile, adapter } = /** @type {any} */ ({})) {
+  if (typeof authorizationGuard?.require !== "function" || !subjectProfile?.get || !adapter?.findApproved)
+    throw new Error("guardianConsentGuard needs 07's guard, subjectProfile and the guardian order adapter");
+  const idOf = (actor) => (typeof actor === "string" ? actor : actor?.id ?? actor?.actorId);
+  async function isGuardian(actor, permission, subjectId) {
+    const actorId = idOf(actor);
+    if (!GUARDIAN_PERMISSIONS.includes(permission) || typeof actorId !== "string" || !actorId
+      || typeof subjectId !== "string" || !subjectId || actorId === subjectId) return false;
+    try {
+      const ward = await subjectProfile.get(subjectId);
+      if (!ward || ward.guardianSubjectId !== actorId || !(ward.isChild === true || ward.guardedAdult === true)) return false;
+      if ((await subjectProfile.get(actorId))?.isChild !== false) return false;                         // an adult, known
+      return ward.isChild === true || Boolean(await adapter.findApproved(actorId, subjectId));            // r.11: an approved order
+    } catch { return false; }                                                                            // doubt: 07 decides
+  }
+  const decision = (actor, subjectId) => Object.freeze({ allowed: true, actorId: idOf(actor),
+    actorType: typeof actor === "object" && actor?.type ? actor.type : "user", subjectId, self: false, onBehalf: true,
+    privileged: false, roles: Object.freeze([]), guardian: true });
+  return Object.freeze({
+    ...authorizationGuard,
+    async require(actor, permission, subjectId, ctx) {
+      if (await isGuardian(actor, permission, subjectId)) return decision(actor, subjectId);
+      return authorizationGuard.require(actor, permission, subjectId, ctx);
+    },
+    async allows(actor, permission, subjectId, ctx) {
+      if (await isGuardian(actor, permission, subjectId)) return true;
+      if (typeof authorizationGuard.allows === "function") return authorizationGuard.allows(actor, permission, subjectId, ctx);
+      try { await authorizationGuard.require(actor, permission, subjectId, ctx); return true; } catch { return false; }
+    },
+  });
+}
+
+// ---- 7. The control ------------------------------------------------------------------------------------------
 
 /**
  * @param {Object} deps  bindings from .dpdp-kit/project-bindings.md
@@ -246,11 +293,15 @@ export function createGuardian(deps, options = /** @type {any} */ ({})) {
     },
   };
 
-  /** R05, D3: a guardian uploads the appointment order; staff review it. Allow-listed fields only. */
+  /**
+   * R05, D3: a guardian uploads her appointment order (self), or staff with `guardian:submit` upload it for her
+   * (`guardianId` in the body); staff review it. Allow-listed fields only.
+   */
   async function submitOrder(ctx, body) {
     const actor = actorOf(ctx);
+    const guardianId = body?.guardianId === undefined ? actor.actorId : text(body.guardianId, LIMITS.id, "guardianId");
     const order = {
-      guardianId: actor.actorId,
+      guardianId,
       subjectId: text(body?.subjectId, LIMITS.id, "subjectId"),
       appointedBy: body?.appointedBy,
       orderRef: text(body?.orderRef, LIMITS.orderRef, "orderRef"),
@@ -260,6 +311,8 @@ export function createGuardian(deps, options = /** @type {any} */ ({})) {
     };
     if (!APPOINTED_BY.includes(order.appointedBy)) throw fail(400, "bad_input", `appointedBy must be one of ${APPOINTED_BY.join(", ")} (r.11)`);
     if (order.subjectId === order.guardianId) throw fail(400, "bad_input", "a guardian cannot be appointed for herself");
+    if (guardianId !== actor.actorId)                                                                    // staff-assisted: 07 decides
+      await authorizationGuard.require({ id: actor.actorId, type: actor.actorType }, SUBMIT_PERMISSION, order.subjectId, trace(ctx));
     const stored = await adapter.transaction(async (tx) => {
       const row = await adapter.insert(tx, order);
       await auditRecorder.write(tx, { eventType: "data.create", outcome: "success", ...actor, subjectId: order.subjectId,

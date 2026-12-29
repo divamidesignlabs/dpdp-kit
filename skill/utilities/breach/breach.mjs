@@ -43,6 +43,8 @@ const DAY_MS = 24 * HOUR_MS;
 const isId = (v) => typeof v === "string" && OPAQUE_ID.test(v);
 const bytes = (s) => Buffer.byteLength(s, "utf8");
 const RANK = { held: 0, failed: 1, queued: 2, sent: 3, delivered: 4 };
+/** One delivery per recipient, per person the notice is about, per channel: a guardian told about herself and her ward gets two. */
+const deliveryKey = (recipientId, subjectId, channel) => JSON.stringify([recipientId, subjectId, channel]);
 
 // ---- 2. Errors -------------------------------------------------------------------------------------------------
 
@@ -144,7 +146,7 @@ export function newIncidentId() {
  * @property {(tx: any) => Promise<object[]>} listIncidents
  * @property {(tx: any, incidentId: string, subjectIds: string[]) => Promise<void>} putAffected  replaces the set
  * @property {(tx: any, incidentId: string) => Promise<string[]>} affected
- * @property {(tx: any, row: object) => Promise<void>} putDelivery  upsert on (incidentId, seq, recipientId, channel)
+ * @property {(tx: any, row: object) => Promise<void>} putDelivery  upsert on (incidentId, seq, recipientId, subjectId, channel)
  * @property {(tx: any, incidentId: string) => Promise<object[]>} deliveries
  */
 
@@ -358,10 +360,10 @@ export function createBreachNotices(deps, options = {}) {
       let tpl = null;
       try { tpl = await breachTemplates.get(templateId, lang); } catch { /* reported below */ }
       const approvedAt = Date.parse(tpl?.approvedAt ?? "");
-      if (!tpl) problems.push(`${templateId}.${lang}:missing`);
-      else if (!tpl.version || !isId(String(tpl.version))) problems.push(`${templateId}.${lang}:no_version`);
+      if (!tpl || typeof tpl !== "object") problems.push(`${templateId}.${lang}:missing`);   // checked here: the binding may return parsed JSON
+      else if (!["string", "number"].includes(typeof tpl.version) || !isId(String(tpl.version))) problems.push(`${templateId}.${lang}:no_version`);
       else if (!isId(tpl.approvedBy ?? "") || !(approvedAt <= t0)) problems.push(`${templateId}.${lang}:not_approved`);
-      else if (!TEMPLATE_SLOTS.every((s) => tpl.slots?.includes(s))) problems.push(`${templateId}.${lang}:missing_slot`);
+      else if (!Array.isArray(tpl.slots) || !TEMPLATE_SLOTS.every((s) => tpl.slots.includes(s))) problems.push(`${templateId}.${lang}:missing_slot`);
       else versions[lang] = String(tpl.version);
     }
     return { problems, versions };
@@ -411,8 +413,8 @@ export function createBreachNotices(deps, options = {}) {
 
   /** One send on one channel: queued row, notifier outside any transaction, then status and audit together. */
   async function attempt(ctx, inc, rec, channel, data) {
-    const key = { incidentId: inc.incidentId, seq: inc.seq, recipientId: rec.to, channel };
-    const base = { ...key, subjectId: rec.subjectId, role: rec.role, language: data.language, languageFallback: rec.fallback,
+    const key = { incidentId: inc.incidentId, seq: inc.seq, recipientId: rec.to, subjectId: rec.subjectId, channel };   // who, and about whom
+    const base = { ...key, role: rec.role, language: data.language, languageFallback: rec.fallback,
       templateVersion: data.templateVersion, heldReason: null, ref: null };
     await adapter.transaction((tx) => adapter.putDelivery(tx, { ...base, status: "queued", at: now().toISOString() }));
     let status = "sent";
@@ -441,7 +443,7 @@ export function createBreachNotices(deps, options = {}) {
     const lang = languages.includes(rec.profile?.preferredLanguage) && inc.facts[rec.profile.preferredLanguage] ? rec.profile.preferredLanguage : fallbackLanguage;
     rec.fallback = lang !== rec.profile?.preferredLanguage && rec.profile?.preferredLanguage != null;
     const data = noticeData(inc, lang, contact, rec.role);
-    const statusOf = (channel) => done.get(`${rec.to}|${channel}`)?.status;
+    const statusOf = (channel) => done.get(deliveryKey(rec.to, rec.subjectId, channel))?.status;
     const results = [];
     if (!["sent", "delivered"].includes(statusOf(INBOX))) results.push(await attempt(ctx, inc, rec, INBOX, data));
     const registered = (Array.isArray(rec.profile?.registeredChannels) ? rec.profile.registeredChannels : [])
@@ -476,14 +478,14 @@ export function createBreachNotices(deps, options = {}) {
       await adapter.updateIncident(tx, next);
       return { inc: next, affected: await adapter.affected(tx, incidentId), rows: await adapter.deliveries(tx, incidentId) };
     });
-    const done = new Map(rows.filter((r) => r.seq === inc.seq).map((r) => [`${r.recipientId}|${r.channel}`, r]));
+    const done = new Map(rows.filter((r) => r.seq === inc.seq).map((r) => [deliveryKey(r.recipientId, r.subjectId, r.channel), r]));
     const contact = pickContact(await contactSource.current());                            // R05: read now, every run
     const summary = { recipients: 0, sent: 0, failed: 0, held: 0, skipped: 0 };
     let guardianMissing = 0;
     for (const subjectId of affected) {
       const disclosures = await disclosureLog.forSubject(subjectId);
       if (disclosures.some((d) => d.suppressed === true && inc.scope.recipientIds.includes(d.recipientId))) {   // R08
-        if (!done.has(`${subjectId}|${INBOX}`))
+        if (!done.has(deliveryKey(subjectId, subjectId, INBOX)))
           await adapter.transaction((tx) => adapter.putDelivery(tx, { incidentId, seq: inc.seq, recipientId: subjectId, channel: INBOX,
             subjectId, role: "subject", status: "held", heldReason: "r23-suppressed", language: null, languageFallback: false,
             templateVersion: null, ref: null, at: now().toISOString() }));
@@ -516,12 +518,19 @@ export function createBreachNotices(deps, options = {}) {
     return summary;
   }
 
-  /** A provider receipt (`delivered` or `failed`) for one channel; a failure is retried on the next send (R13). */
-  async function receipt({ incidentId, recipientId, channel, status, ref }) {
+  /**
+   * A provider receipt (`delivered` or `failed`) for one channel; a failure is retried on the next send (R13).
+   * `subjectId` (whom the notice is about) is needed when the recipient got more than one notice: a guardian told
+   * about herself and about her ward.
+   */
+  async function receipt({ incidentId, recipientId, subjectId, channel, status, ref }) {
     if (!["delivered", "failed"].includes(status)) throw new BreachError(400, "bad_status", "a receipt is delivered or failed");
     return adapter.transaction(async (tx) => {
       const inc = await load(tx, incidentId);
-      const row = (await adapter.deliveries(tx, incidentId)).find((r) => r.seq === inc.seq && r.recipientId === recipientId && r.channel === channel);
+      const matches = (await adapter.deliveries(tx, incidentId)).filter((r) => r.seq === inc.seq && r.recipientId === recipientId
+        && r.channel === channel && (subjectId === undefined || r.subjectId === subjectId));
+      if (matches.length > 1) throw new BreachError(409, "ambiguous_delivery", "this recipient got more than one notice: name subjectId");
+      const [row] = matches;
       if (!row) throw new BreachError(404, "not_found", "no such delivery");
       await adapter.putDelivery(tx, { ...row, status, ref: isId(ref) ? ref : row.ref, at: now().toISOString() });
       return status;
@@ -535,7 +544,7 @@ export function createBreachNotices(deps, options = {}) {
       inc: await load(tx, incidentId), affected: await adapter.affected(tx, incidentId), rows: await adapter.deliveries(tx, incidentId) }));
     const people = new Map();
     for (const r of rows) {
-      const k = `${r.seq}|${r.recipientId}`;
+      const k = `${r.seq}|${r.recipientId}|${r.subjectId}`;                                 // a guardian's notice about her ward is its own row
       const p = people.get(k) ?? { seq: r.seq, recipientId: r.recipientId, subjectId: r.subjectId, role: r.role, status: "held",
         channels: {}, lastAt: r.at, heldReason: null };
       p.channels[r.channel] = r.status;
@@ -547,7 +556,7 @@ export function createBreachNotices(deps, options = {}) {
     const reached = new Set(rows.map((r) => r.subjectId));
     for (const s of affected) if (!reached.has(s))
       people.set(`0|${s}`, { seq: inc.seq, recipientId: s, subjectId: s, role: "subject", status: "not_sent", channels: {}, lastAt: null, heldReason: null });
-    const list = [...people.values()].sort((a, b) => a.seq - b.seq || a.recipientId.localeCompare(b.recipientId));
+    const list = [...people.values()].sort((a, b) => a.seq - b.seq || a.recipientId.localeCompare(b.recipientId) || a.subjectId.localeCompare(b.subjectId));
     const summary = {};
     for (const p of list) summary[p.status] = (summary[p.status] ?? 0) + 1;
     await auditRecorder.write(event("data.export", ctx, incidentId, { rowCount: list.length, subjectIds: [...new Set(list.map((p) => p.subjectId))] }));
@@ -632,7 +641,7 @@ export function createMemoryAdapter() {
   let open = null;
   let queue = Promise.resolve();
   const use = (tx) => { if (!open || tx !== open) throw new Error("breach adapter called outside the open transaction: pass tx"); };
-  const dkey = (r) => `${r.incidentId}|${r.seq}|${r.recipientId}|${r.channel}`;
+  const dkey = (r) => `${r.incidentId}|${r.seq}|${deliveryKey(r.recipientId, r.subjectId, r.channel)}`;
   return {
     transaction(work) {
       const run = queue.then(async () => {

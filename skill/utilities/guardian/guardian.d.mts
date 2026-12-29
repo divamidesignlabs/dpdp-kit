@@ -21,6 +21,10 @@ export declare const ORDER_STATUSES: readonly OrderStatus[];
 export declare const ADULT_AGE: 18;
 export declare const R10_COMMENCEMENT: string;
 export declare const REVIEW_PERMISSION: "guardian:review";
+/** Staff submitting an order on a guardian's behalf need this in 07's catalogue, with `event: null`. */
+export declare const SUBMIT_PERMISSION: "guardian:submit";
+/** What `guardianConsentGuard` grants a recorded guardian for her own ward. */
+export declare const GUARDIAN_PERMISSIONS: readonly ["consent:write", "consent:read"];
 export declare const LIMITS: Readonly<{ id: number; orderRef: number; issuer: number; documentRef: number }>;
 
 export declare class GuardianError extends Error {
@@ -123,6 +127,21 @@ export interface GuardianOrder {
 }
 export type NewGuardianOrder = Omit<GuardianOrder, "id">;
 
+/** Any guard with 07's `require` (and optionally `allows`): 07's `createAuthorizationGuard(...)` fits as it is. */
+export interface WrappableGuard {
+  require(actor: any, permission: string, subjectId?: any, ctx?: any): any;
+  allows?(actor: any, permission: string, subjectId?: any, ctx?: any): any;
+}
+/**
+ * 07's guard, with `consent:write` and `consent:read` granted to a person's recorded guardian for her own ward only
+ * (a child's `guardianSubjectId`; a guarded adult's with an approved order). Every other call goes to `guard`. Pass the
+ * result to 02's `createConsentCapture` instead of giving parents a role. Its grant has `guardian: true`.
+ */
+export declare function guardianConsentGuard<G extends WrappableGuard>(guard: G, deps: {
+  subjectProfile: SubjectProfileReader;
+  adapter: Pick<GuardianOrderAdapter<any>, "findApproved">;
+}): G;
+
 /** Storage adapter. `insert`, `lockForReview` and `update` run only inside `transaction`, with its `tx`. */
 export interface GuardianOrderAdapter<Tx = unknown> {
   transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T>;
@@ -194,6 +213,7 @@ export interface Guardian {
   /** Throws GuardianError 400 (no answer), 403 `adults_only`. */
   declareAge(answer: AgeAnswer | null | undefined): AgeResult;
   readonly guardianVerifier: GuardianVerifier;
+  /** `body`: `{ subjectId, appointedBy, orderRef, issuer, documentRef?, guardianId? }`; a `guardianId` other than the actor needs `guardian:submit`. */
   submitOrder(ctx: GuardianContext, body: unknown): Promise<{ status: 201; body: { orderId: string; status: "pending" } }>;
   reviewOrder(ctx: GuardianContext, orderId: string, decision: { decision: "approved" | "rejected"; reasonCode?: string }): Promise<{
     orderId: string; status: "approved" | "rejected"; subjectId: string; guardianId: string;

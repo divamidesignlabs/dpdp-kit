@@ -36,8 +36,14 @@ export function toHttp(error) {
 
 // ---- 1. Masking plan and masker (R04-R08) -----------------------------------------------------------------------
 
-/** `keep` is for columns that hold no personal data; it is refused for every dataInventory field. */
-export const MASK_RULES = Object.freeze(["keep", "name", "email", "phone", "birthDate", "pincode", "token", "null", "text", "file"]);
+/**
+ * `keep` is for columns that hold no personal data. For a dataInventory field it needs the plan's reviewed reason,
+ * `{ "rule": "keep", "nonPersonal": "<reason>" }`, and every kept value is scanned. `id` masks keys so joins and integer
+ * types survive; `shift` moves timestamps by one per-run number of days, the same for every row.
+ */
+export const MASK_RULES = Object.freeze(["keep", "id", "shift", "name", "email", "phone", "birthDate", "pincode", "token", "null", "text", "file"]);
+/** `shift` moves every timestamp back by a whole number of days in this range, picked once per run. */
+export const SHIFT_DAYS = Object.freeze({ min: 30, max: 395 });
 
 /** D5 defaults: reserved names (RFC 2606, RFC 6761) and a phone prefix the scanner treats as synthetic. */
 export const DEFAULT_SYNTHETIC = Object.freeze({
@@ -49,23 +55,41 @@ export const DEFAULT_SYNTHETIC = Object.freeze({
   filePlaceholder: "placeholders/sample.pdf",
 });
 
+const isPlainObject = (o) => o !== null && typeof o === "object" && !Array.isArray(o);
+/** A plan entry is a rule name, or `{ rule: "keep", nonPersonal: "<reason>" }`. Anything else is `{ rule: undefined }`. */
+function entryOf(e) {
+  if (typeof e === "string") return { rule: e, nonPersonal: null };
+  if (isPlainObject(e) && Object.keys(e).every((k) => k === "rule" || k === "nonPersonal") && e.rule === "keep"
+    && typeof e.nonPersonal === "string" && e.nonPersonal.trim() && Buffer.byteLength(e.nonPersonal, "utf8") <= 200)
+    return { rule: "keep", nonPersonal: e.nonPersonal };
+  return { rule: undefined, nonPersonal: null };
+}
+
 /**
- * Every field of every dataInventory row must have a masking rule other than `keep`. The plan is
- * `{ version, stores: { <store name>: { <field as written in dataInventory>: <rule> } } }`.
+ * Every field of every dataInventory row must have a masking rule. `keep` on one needs `nonPersonal` with a reason:
+ * 27's inventory has no marker for "identifies a person", so a reviewed reason in the plan is what decides, and the
+ * masker scans every kept value (a hit stops the run). The plan is
+ * `{ version, stores: { <store name>: { <field as written in dataInventory>: <rule> } } }`. It is checked here at run
+ * time, so `JSON.parse(text)` goes in as it is.
  */
 export function checkMaskingPlan(plan, dataInventory) {
   const problems = [];
-  if (!plan || typeof plan !== "object" || typeof plan.version !== "string" || !plan.version)
+  if (!isPlainObject(plan) || typeof plan.version !== "string" || !plan.version)
     problems.push("plan.version is required (the refresh record names it)");
-  const stores = plan && typeof plan.stores === "object" && plan.stores ? plan.stores : {};
-  for (const [store, fields] of Object.entries(stores))
-    for (const [field, rule] of Object.entries(fields ?? {}))
-      if (!MASK_RULES.includes(rule)) problems.push(`${store}.${field}: unknown rule "${String(rule)}"`);
+  const stores = isPlainObject(plan) && isPlainObject(plan.stores) ? plan.stores : {};
+  for (const [store, fields] of Object.entries(stores)) {
+    if (!isPlainObject(fields)) { problems.push(`${store}: must be an object of field -> rule`); continue; }
+    for (const [field, e] of Object.entries(fields))
+      if (!MASK_RULES.includes(entryOf(e).rule))
+        problems.push(`${store}.${field}: unknown rule ${typeof e === "string" ? `"${e}"` : "(only { rule: \"keep\", nonPersonal: \"<reason>\" } is an object)"}`);
+  }
   for (const row of dataInventory.list()) {
     for (const field of row.fields) {
-      const rule = Object.hasOwn(stores, row.store.name) ? stores[row.store.name]?.[field] : undefined;
-      if (rule === undefined) problems.push(`${row.store.name}.${field}: personal field (${row.class}) has no masking rule`);
-      else if (rule === "keep") problems.push(`${row.store.name}.${field}: personal field (${row.class}) cannot be kept`);
+      const fields = Object.hasOwn(stores, row.store.name) && isPlainObject(stores[row.store.name]) ? stores[row.store.name] : {};
+      const e = Object.hasOwn(fields, field) ? entryOf(fields[field]) : undefined;
+      if (e === undefined) problems.push(`${row.store.name}.${field}: personal field (${row.class}) has no masking rule`);
+      else if (e.rule === "keep" && !e.nonPersonal)
+        problems.push(`${row.store.name}.${field}: personal field (${row.class}) cannot be kept without nonPersonal and a reason`);
     }
   }
   return { ok: problems.length === 0, problems };
@@ -96,11 +120,39 @@ export function createMasker({ dataInventory }, options = {}) {
   const stores = plan.stores;
   let key = randomBytes(32);
   const counts = new Map();
+  const shiftDays = randomInt(SHIFT_DAYS.min, SHIFT_DAYS.max + 1);                 // one offset per run, every row
+  const ids = new Map();                                                          // masked id -> input, to catch a collision
+  const scanKept = scanner({ phonePrefix: syn.phonePrefix });
+
+  /** Keys: an integer stays an integer and a digit string stays digits, so 5 and "5" still join (R06). */
+  const maskId = (value) => {
+    const integer = typeof value === "number" ? Number.isSafeInteger(value) : typeof value === "bigint" || /^\d{1,18}$/.test(String(value));
+    const input = integer ? String(BigInt(value)) : String(value);
+    const h = hex(key, "id", input);
+    const n = BigInt(`0x${h.slice(0, 14)}`) % BigInt(Number.MAX_SAFE_INTEGER) + 1n;
+    const out = integer ? n.toString() : `id_${letters(h.slice(0, 24))}`;
+    if (ids.has(out) && ids.get(out) !== input) throw new MaskingError(500, "id_collision", "two keys masked to one value: run the refresh again (a new key)");
+    ids.set(out, input);
+    if (integer && typeof value === "number") return Number(n);
+    return integer && typeof value === "bigint" ? n : out;
+  };
+  /** Timestamps move back by the run's whole days; the time of day, precision and zone are kept. Unreadable: null. */
+  const shift = (value) => {
+    const ms = shiftDays * 86_400_000;
+    if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : new Date(value.getTime() - ms);
+    if (typeof value === "number" && Number.isFinite(value)) return Math.abs(value) >= 1e11 ? value - ms : value - ms / 1000;   // ms or s
+    const m = /^(\d{4}-\d{2}-\d{2})((?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?(?:Z|[+-]\d{2}:?\d{2})?)$/.exec(String(value));
+    const day = m ? new Date(`${m[1]}T00:00:00Z`) : null;
+    if (!day || Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== m[1]) return null;
+    return new Date(day.getTime() - ms).toISOString().slice(0, 10) + m[2];
+  };
 
   const apply = (rule, value) => {
     if (value === null || value === undefined) return null;
     switch (rule) {
       case "keep": return value;
+      case "id": return maskId(value);
+      case "shift": return shift(value);
       case "null": return null;
       case "text": return syn.textPlaceholder;                                   // R08: replaced, not partly masked
       case "file": return syn.filePlaceholder;
@@ -139,9 +191,11 @@ export function createMasker({ dataInventory }, options = {}) {
       const unplanned = [];
       for (const column of Object.keys(row)) {
         const name = table ? `${table}.${column}` : column;
-        const rule = Object.hasOwn(fields, name) ? fields[name] : undefined;
-        if (rule === undefined) { unplanned.push(`${storeName}.${name}`); continue; }
-        out[column] = apply(rule, row[column]);
+        const e = Object.hasOwn(fields, name) ? entryOf(fields[name]) : undefined;
+        if (e === undefined) { unplanned.push(`${storeName}.${name}`); continue; }
+        if (e.nonPersonal && row[column] != null && typeof row[column] !== "object" && scanKept(String(row[column])).length)
+          throw new MaskingError(422, "kept_value_looks_personal", "a column kept as non-personal holds a real-looking value", [`${storeName}.${name}`]);
+        out[column] = apply(e.rule, row[column]);
       }
       if (unplanned.length) throw new MaskingError(422, "unplanned_column", "a column is not in the masking plan", unplanned);
       const k = table ? `${storeName}.${table}` : storeName;
@@ -236,6 +290,19 @@ export function sampleRows(rows, size = 20) {
 export const PRODUCTION = "production";
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const FINGERPRINT = /^kfp1:[A-Za-z0-9_-]{22}$/;
+
+/**
+ * A keyed fingerprint of key material, never the key: HMAC-SHA256 keyed with the material over a fixed label, first 16
+ * bytes, base64url. Two secrets with the same name but different material differ; the same material matches wherever
+ * it is loaded. A hex string is decoded first (as 05 and 26 count it); other strings are UTF-8.
+ */
+export function keyFingerprint(material) {
+  const bytes = material instanceof Uint8Array ? Buffer.from(material)
+    : typeof material === "string" && material ? Buffer.from(material, /^(?:[0-9a-fA-F]{2})+$/.test(material) ? "hex" : "utf8") : null;
+  if (!bytes || bytes.length === 0) throw new Error("keyFingerprint needs the key material (a non-empty string or bytes)");
+  return `kfp1:${createHmac("sha256", bytes).update("dpdp-kit key fingerprint v1").digest().subarray(0, 16).toString("base64url")}`;
+}
 
 /** A production marker matches as a whole token (`db.prod.example.in`); a leading dot matches any subdomain. */
 function markerMatcher(markers) {
@@ -250,17 +317,22 @@ function markerMatcher(markers) {
 
 /**
  * options: productionMarkers (hostnames, database, bucket and account names of production), productionKeyIds,
- * exceptions (D3: [{ environment, owner, endsOn: "YYYY-MM-DD", reason }]), allowedRecipients ({ addresses, domains }).
+ * productionKeyFingerprints (`keyFingerprint` of each production key: catches the same material under a non-prod name,
+ * and tells apart same-named secrets), exceptions (D3: [{ environment, owner, endsOn: "YYYY-MM-DD", reason }]),
+ * allowedRecipients ({ addresses, domains }).
  */
 export function createNonProdGuard({ clockSource, alertSink }, options = {}) {
   if (!clockSource || !alertSink) throw new Error("createNonProdGuard needs clockSource and alertSink");
-  const { productionMarkers = [], productionKeyIds = [], exceptions = [], allowedRecipients = {} } = options;
+  const { productionMarkers = [], productionKeyIds = [], productionKeyFingerprints = [], exceptions = [], allowedRecipients = {} } = options;
   if (!productionMarkers.length) throw new Error("productionMarkers is required: the hostnames and names that mean production");
+  if (!Array.isArray(productionKeyFingerprints) || !productionKeyFingerprints.every((f) => FINGERPRINT.test(f)))
+    throw new Error("productionKeyFingerprints must be keyFingerprint(...) values (kfp1:...), never key material");
   for (const [i, e] of exceptions.entries())
     if (!e || typeof e.environment !== "string" || !e.owner || !DAY.test(e.endsOn ?? "") || !e.reason)
       throw new Error(`exceptions[${i}] needs environment, owner, endsOn (YYYY-MM-DD) and reason (D3)`);
   const isProd = markerMatcher(productionMarkers);
   const prodKeys = new Set(productionKeyIds);
+  const prodFingerprints = new Set(productionKeyFingerprints);
   const addresses = new Set((allowedRecipients.addresses ?? []).map((a) => a.toLowerCase()));
   const domains = (allowedRecipients.domains ?? DEFAULT_SYNTHETIC.allowedEmailDomains).map((d) => d.toLowerCase());
 
@@ -286,6 +358,8 @@ export function createNonProdGuard({ clockSource, alertSink }, options = {}) {
         if (typeof value === "string" && isProd(value)) problems.push(`endpoints.${name}: names production`);   // never the value
       for (const [name, id] of Object.entries(runtime.keyIds ?? {}))
         if (prodKeys.has(id)) problems.push(`keyIds.${name}: production key`);
+      for (const [name, fp] of Object.entries(runtime.keyFingerprints ?? {}))
+        if (prodFingerprints.has(fp)) problems.push(`keyFingerprints.${name}: production key material`);
       if (!["sink", "allowList"].includes(runtime.outbound)) problems.push("outbound: must be sink or allowList");
       if (problems.length) {
         await alertSink.raise("nonprod-unsafe-start", { environment: env, problems });

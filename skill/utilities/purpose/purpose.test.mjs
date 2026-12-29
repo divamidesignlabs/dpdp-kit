@@ -44,6 +44,7 @@ const REGISTERS = {
     purpose("child-safety", "s.7(a)", "tracking", ["device.id"], { exemption: "Fourth Schedule item recorded by 32" }),
     purpose("state-disclosure", "s.7(d)", "legal", ["contact.email"], { recipients: ["police-portal"], groundBasis: "written request under a named law" }),
     purpose("open-question", "TBD — legal owner", "service", ["contact.email"]),
+    purpose("open-tracking", "TBD — legal owner", "tracking", ["device.id"]),
   ],
   recipientRegister: [
     recipient("helpdesk-co", "processor", ["learning.notes"], ["learner-support"], "s.7(a)"),
@@ -52,6 +53,7 @@ const REGISTERS = {
   ],
 };
 REGISTERS.dataInventory[0].purposeIds.push("open-question");
+REGISTERS.dataInventory[3].purposeIds.push("open-tracking");
 
 const FLOWS = {
   version: "2026-12-29",
@@ -65,6 +67,8 @@ const FLOWS = {
     "child-safety-check": { purposeId: "child-safety", permission: "ads:track" },
     "staff-report": { reasons: { "learner-support": "report:support", [SECURITY]: "report:security" } },
     "open-use": { purposeId: "open-question", permission: "note:read" },
+    "open-send": { purposeId: "open-question", permission: "support:send", kind: "disclose" },
+    "open-track": { purposeId: "open-tracking", permission: "ads:track" },
     "state-request": { purposeId: "state-disclosure", permission: "state:disclose", kind: "disclose" },
     "state-as-use": { purposeId: "state-disclosure", permission: "state:disclose" },
   },
@@ -72,23 +76,25 @@ const FLOWS = {
 const CATALOGUE = {
   version: "2026-12-29",
   permissions: {
-    "note:read": { self: true, purposeId: "learner-support" }, "offers:send": { event: null }, "support:send": { event: null },
+    "note:read": { self: true, event: null, purposeId: "learner-support" }, "offers:send": { event: null }, "support:send": { event: null },
     "ads:track": { self: true, event: null }, "report:support": { event: null }, "report:security": { event: null },
-    "state:disclose": { event: null }, "consent:write": { self: true, event: null },
+    "state:disclose": { event: null }, "consent:write": { self: true, event: null }, "consent:read": { self: true, event: null },
   },
   roles: {
     "support-agent": { permissions: ["note:read", "support:send", "report:support", "consent:write"] },
     "mail-job": { permissions: ["offers:send"] },
     "legal-desk": { permissions: ["state:disclose"], privileged: true },
+    "consent-viewer": { permissions: ["consent:read"] },
   },
 };
 const actor = (actorId, actorType = "user") => ({ actorId, actorType, requestId: `req-${actorId}`, sourceAddress: "203.0.113.9" });
 const session = (subjectId, a = actor(subjectId)) => ({ subjectId, ...a });
 const within = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("no answer within 2 s: deadlock?")), 2000).unref())]);
 
-function setup({ options = {}, registers: regInput = REGISTERS, erasure = true, confirm = () => true } = {}) {
+function setup({ options = {}, registers: regInput = REGISTERS, erasure = true, confirm = () => true, catalogue = CATALOGUE } = {}) {
   const alerts = [], stops = [], erasures = [];
-  const clockSource = { now: () => new Date("2026-12-29T10:00:00.000Z") };
+  let now = new Date("2026-12-29T10:00:00.000Z");
+  const clockSource = { now: () => new Date(now) };
   const alertSink = { raise: async (name, details) => { alerts.push({ name, ...details }); } };
   const adapter = createMemoryAdapter();
   let objections, consentStore;
@@ -102,11 +108,12 @@ function setup({ options = {}, registers: regInput = REGISTERS, erasure = true, 
   const auditAdapter = createAuditAdapter();
   const auditRecorder = createAuditRecorder({ adapter: auditAdapter, clockSource, alertSink });   // defaults
   const roleStore = createMemoryRoleStore({
-    actors: { u1: "user", u2: "user", c1: "user", s1: "staff", an1: "staff", j1: "service", l1: "staff" },
-    assignments: [["s1", "support-agent"], ["j1", "mail-job"], ["l1", "legal-desk"]],
+    actors: { u1: "user", u2: "user", c1: "user", s1: "staff", an1: "staff", j1: "service", l1: "staff", v1: "staff" },
+    assignments: [["s1", "support-agent"], ["j1", "mail-job"], ["l1", "legal-desk"], ["v1", "consent-viewer"]],
   });
-  const authorizationGuard = createAuthorizationGuard({ catalogue: loadCatalogue(CATALOGUE), roleStore, auditRecorder, alertSink,
-    clockSource, securityPurposeId: SECURITY, purposeRegister: registers.purposeRegister });
+  const authorizationGuard = createAuthorizationGuard({ catalogue: loadCatalogue(catalogue), roleStore, auditRecorder, alertSink,
+    clockSource, securityPurposeId: SECURITY, purposeRegister: registers.purposeRegister,
+    scopeResolver: { filterFor: async () => ({ tenantId: "t1" }) } });
   consentStore = createConsentStore({ adapter: createConsentAdapter(), secretStore: { read: async () => "a1".repeat(32) }, alertSink, clockSource });
   const processorNotifier = { stop: async (recipientId, notice) => { stops.push({ recipientId, ...notice }); return confirm(recipientId) ? { confirmed: true, ref: `ack-${recipientId}` } : { confirmed: false }; } };
   const erasureQueue = { request: async (job) => { erasures.push(job); return { jobIds: [`job-${erasures.length}`], created: 1 }; } };
@@ -124,7 +131,7 @@ function setup({ options = {}, registers: regInput = REGISTERS, erasure = true, 
     proxy: false, actorId: subjectId, actorType: "user", at: "2026-12-28T10:00:00.000Z",
   });
   return { alerts, stops, erasures, adapter, auditAdapter, records, registers, consentStore, objections, disclosureLog, purposeCheck, deps,
-    flowPurposeMap, grant, subjectProfile };
+    flowPurposeMap, grant, subjectProfile, setNow: (iso) => { now = new Date(iso); } };
 }
 const denied = (e) => e.status === 403 && e.code === "purpose_denied";
 const lastDenial = (d) => d.records("purpose.denied").at(-1);
@@ -133,6 +140,32 @@ test("T02 a purpose whose ground is still TBD is refused: code never assumes a g
   const d = setup();
   await assert.rejects(d.purposeCheck.check(actor("u1"), "open-use", { subjectId: "u1" }), denied);
   assert.deepEqual([lastDenial(d).purposeId, lastDenial(d).failureCategory], ["open-question", "ground_undecided"]);
+});
+
+test("T02 with undecidedGround 'provisional' an internal use under a TBD ground runs provisionally and alerts once an hour", async () => {
+  const d = setup({ options: { undecidedGround: "provisional" } });
+  assert.deepEqual(d.purposeCheck.provisional, ["open-question"]);                          // the host refuses production on this
+  const r = await d.purposeCheck.check(actor("s1", "staff"), "open-use", { subjectId: "u1" });
+  assert.deepEqual([r.allowed, r.provisional, r.degraded, r.purposeId], [true, true, true, "open-question"]);
+  await d.purposeCheck.check(actor("s1", "staff"), "open-use", { subjectId: "u2" });
+  assert.deepEqual(d.alerts.filter((a) => a.name === ALERTS.provisional).map((a) => a.purposeId), ["open-question"]);   // once per purpose
+  d.setNow("2026-12-29T11:00:01.000Z");
+  await d.purposeCheck.check(actor("s1", "staff"), "open-use", { subjectId: "u1" });
+  assert.equal(d.alerts.filter((a) => a.name === ALERTS.provisional).length, 2);            // again after an hour
+  const settled = await d.purposeCheck.check(actor("s1", "staff"), "support-note-read", { subjectId: "u1" });
+  assert.equal(settled.provisional, false);
+});
+
+test("T02 a disclosure or a child-restricted use under a TBD ground is refused even in provisional mode; the default refuses all", async () => {
+  const d = setup({ options: { undecidedGround: "provisional" } });
+  await assert.rejects(d.purposeCheck.disclose(actor("s1", "staff"), "open-send", { subjectId: "u1", recipientId: "helpdesk-co" }), denied);
+  assert.equal(lastDenial(d).failureCategory, "ground_undecided");
+  await assert.rejects(d.purposeCheck.check(actor("u1"), "open-track", { subjectId: "u1" }), denied);
+  assert.equal(lastDenial(d).failureCategory, "ground_undecided");
+  assert.ok(!d.purposeCheck.provisional.includes("open-tracking"));
+  const strict = setup();
+  assert.deepEqual(strict.purposeCheck.provisional, []);
+  assert.throws(() => createPurposeCheck(strict.deps, { securityPurposeId: SECURITY, undecidedGround: "allow" }));
 });
 
 test("T03 the flow map names only registered purposes, classes they use and their consent channel", () => {
@@ -179,6 +212,27 @@ test("T06 a flow reading a data class outside its purpose is refused and logged"
   await assert.rejects(d.purposeCheck.check(actor("s1", "staff"), "offers-mailer-send", { subjectId: "u1" }), (e) => e.code === "wrong_call");
 });
 
+test("T06 one staff read writes exactly one data.read, from the check, with the classes; findInScope with the flow's permission adds none", async () => {
+  const d = setup();
+  const r = await d.purposeCheck.check(actor("s1", "staff"), "support-note-read", { subjectId: "u1" });
+  const note = await d.deps.authorizationGuard.findInScope({ id: "s1", type: "staff" }, "note:read", "n1", {
+    findOne: async () => ({ id: "n1", subjectId: "u1" }), exists: async () => true, subjectOf: (n) => n.subjectId, requestId: "req-s1", purposeId: r.purposeId });
+  assert.equal(note.id, "n1");
+  const reads = d.records("data.read");
+  assert.equal(reads.length, 1);
+  assert.deepEqual([reads[0].actorId, reads[0].subjectId, reads[0].purposeId, reads[0].dataClasses, reads[0].resourceId],
+    ["s1", "u1", "learner-support", ["learning.notes"], "support-note-read"]);
+  await d.purposeCheck.check(actor("u1"), "support-note-read", { subjectId: "u1" });          // the person's own use: none (07 D8)
+  assert.equal(d.records("data.read").length, 1);
+  d.auditAdapter._setDown(true);                                                              // no record, no use
+  await assert.rejects(d.purposeCheck.check(actor("s1", "staff"), "support-note-read", { subjectId: "u1" }), (e) => e.status === 503);
+});
+
+test("T06 a flow permission that 07 audits itself (event not null) is refused at start-up: it would write a second record", () => {
+  const audited = { ...CATALOGUE, permissions: { ...CATALOGUE.permissions, "note:read": { self: true, purposeId: "learner-support" } } };
+  assert.throws(() => setup({ catalogue: audited }), /event: null.*note:read/);
+});
+
 test("T07 a consent-based flow is refused with no grant and runs with one (real consentStore)", async () => {
   const d = setup();
   await assert.rejects(d.purposeCheck.check(actor("j1", "service"), "offers-email", { subjectId: "u1" }), denied);
@@ -222,6 +276,15 @@ test("T10 a payload to a recipient the purpose does not allow is refused; an all
   assert.deepEqual(r.disclosure, rows[0]);
   const [ev] = d.records("data.disclose");
   assert.deepEqual([ev.resourceId, ev.dataClasses, ev.purposeId, ev.requestId], ["mailer", ["contact.email"], "course-offers", "req-j1"]);
+});
+
+test("T10 a recipient whose contract reference is still TBD is refused like a TBD ground, even in provisional mode", async () => {
+  const regs = { ...REGISTERS, recipientRegister: REGISTERS.recipientRegister.map((r) => (r.id === "mailer" ? { ...r, contract: { ...contract, ref: "TBD — legal owner" } } : r)) };
+  const d = setup({ registers: regs, options: { undecidedGround: "provisional" } });
+  await d.grant("u1", "course-offers");
+  await assert.rejects(d.purposeCheck.disclose(actor("j1", "service"), "offers-mailer-send", { subjectId: "u1", recipientId: "mailer" }), denied);
+  assert.equal(lastDenial(d).failureCategory, "recipient_contract_undecided");
+  assert.deepEqual(await d.disclosureLog.forSubject("u1"), []);
 });
 
 test("T10 a recipient registered for the purpose but not for a class sent is refused", async () => {
@@ -311,6 +374,14 @@ test("T14 one objection per s.7(a) purpose, beside the consents, with the same p
   assert.equal(r.status, 201);
   assert.equal(await d.objections.has("u2", "learner-support"), false);
   assert.equal((await d.objections.object(session("u1"), { purposeId: "learner-support" })).body.alreadyObjected, true);
+});
+
+test("T14 listing the choices is a read: the person lists her own; staff need consent:read, and consent:write alone is not enough", async () => {
+  const d = setup();
+  await assert.rejects(d.objections.choices(session("u1", actor("s1", "staff"))), (e) => e.status === 404);   // a writer, not a reader (07: self-only)
+  assert.equal((await d.objections.choices(session("u1", actor("v1", "staff")))).length, 3);
+  assert.equal((await d.objections.choices(session("u1"))).length, 3);
+  await assert.rejects(d.objections.choices({ subjectId: "u1", actorId: "u1", actorType: "system" }), (e) => e.status === 401);
 });
 
 test("T15 an objection writes objection.received, stops the next use and gets a processor stop confirmation", async () => {

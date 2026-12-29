@@ -124,7 +124,9 @@ flowchart LR
 1. **Inspect** the project. List `nonProdEnvironments` and how each was filled; check DB names, refresh scripts,
    buckets, backups and fixtures. Resolve the bindings and ask D1–D5.
 2. Take the field list from `dataInventory` (27) and write the masking plan: one rule per field, `keep` only for
-   columns that hold no personal data.
+   columns that hold no personal data. Where the inventory lists keys, statuses and timestamps too, mask keys so joins
+   survive, shift timestamps by one offset per run, and keep a status only with a reviewed reason that it identifies
+   no one, so the masked copy still loads into the same schema.
 3. Build `seedDataSource` (factories that produce D5 synthetic values) for dev and QA.
 4. Configure `maskingTool` to run inside production: a SQL job, PostgreSQL Anonymizer, a commercial tool, or the
    utility's `createMasker` in a JavaScript job.
@@ -192,12 +194,12 @@ Cases marked "unit" are implemented in `../utilities/masking/masking.test.mjs`.
 | T01 | R01 | Read every refresh, restore and seed script and job | No restore of a raw production snapshot into a non-prod account | E |
 | T02 | R02, R03 | Check the masking job's run location; submit a refresh record with no deletion time, then one with deletion before masking finished | Runs in the production account; both records refused | E, T unit |
 | T03 | R04 | Sample D4 rows per personal-data table in each environment and scan them | No real-looking values; the same scan on raw rows finds them | T, unit and database |
-| T04 | R04 | Check the masking plan against `dataInventory`; drop one field, mark one `keep`; mask a row with a column not in the plan | Complete plan passes; each gap is named and the masker refuses to start; the row is refused | T, unit |
+| T04 | R04 | Check the masking plan against `dataInventory`; drop one field, mark one `keep` without a reason; mask a row with a column not in the plan, and a kept column holding an email | Complete plan passes; each gap is named and the masker refuses to start; both rows are refused | T, unit |
 | T05 | R05 | Mask the same value twice in one run and once in another; compare with an unkeyed hash and base64; use the masker after `close()`; grep the masking script for `md5(`, unkeyed `sha256(`, `encode(...,'base64')`, reversible encryption | Same within a run, different across runs, matches neither; refused after close; no match in the script | T unit, E |
-| T06 | R06 | Mask one email and customer ref in two tables; check formats; run the host's join tests and form validators on masked data | Same masked value in both tables; valid email and 10-digit mobile; joins and validators pass | T unit, end to end |
+| T06 | R06 | Mask one email and customer ref in two tables; check formats; load the masked rows into the original schema with its constraints; run the host's join tests and form validators on masked data | Same masked value in both tables; valid email and 10-digit mobile; the rows load and joins match; validators pass | T unit, end to end |
 | T07 | R07 | Mask birth dates and pin codes, including unreadable values | Year only (`YYYY-01-01`); three digits then `000`; unreadable values become null | T, unit |
 | T08 | R08 | Mask free text and file keys; open 5 random uploaded files in non-prod | All are placeholders | T unit, E |
-| T09 | R09 | Start a non-prod deployment configured with a production key id; compare non-prod key ids and secret hashes with production | Start refused, naming the setting; all differ | T unit, E |
+| T09 | R09 | Start a non-prod deployment configured with a production key id, then with production key material under a non-prod name (keyed fingerprint); compare non-prod key ids and secret fingerprints with production | Start refused each time, naming the setting; all differ | T unit, E |
 | T10 | R10 | Start non-prod with a live vendor endpoint and with live outbound mail; trigger a password-reset email in non-prod | Start refused; the email lands in the sink or allow-list only | T unit, end to end |
 | T11 | R11 | Scan test fixtures, logs and bug-report attachments for real email domains, 10-digit mobiles, Aadhaar-like 12-digit and PAN numbers | No hits; synthetic D5 values pass | T, unit and CI |
 | T12 | R12 | Check the latest `piiScanner` run date; submit a refresh record with fewer tickets than hits, and with no scan | Within a week, zero hits or each hit ticketed; both records refused | T unit, E |

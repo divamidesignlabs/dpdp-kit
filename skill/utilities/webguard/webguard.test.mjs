@@ -177,6 +177,15 @@ test("T15 uploads are served as attachments in a sandbox, whatever their type or
   assert.equal(h.download("a.html", "text/html\r\nX: y")["Content-Type"], "application/octet-stream");
 });
 
+test("T15 a download type with parameters keeps them when the base type is well formed; a bad base or parameter is octet-stream", () => {
+  const h = createSecurityHeaders({ alertSink: sink(), clockSource: clockAt("2027-01-01T00:00:00Z") }, { reportUri: "/csp-reports" });
+  const type = (t) => h.download("x.csv", t)["Content-Type"];
+  assert.equal(type("text/csv; charset=utf-8"), "text/csv; charset=utf-8");
+  assert.equal(type('text/plain;charset="utf-8"'), 'text/plain; charset="utf-8"');
+  for (const bad of ["text; charset=utf-8", "text/csv; charset", "text/csv; a=b\r\nX: y", 'text/csv; a="x"y"', "not a type"])
+    assert.equal(type(bad), "application/octet-stream", bad);
+});
+
 test("T16 page, API, error and download headers all carry nosniff; JSON is application/json", () => {
   const h = createSecurityHeaders({ alertSink: sink(), clockSource: clockAt("2027-01-01T00:00:00Z") }, { reportUri: "/csp-reports" });
   const page = h.html(newNonce());

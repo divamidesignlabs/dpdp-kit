@@ -5,7 +5,7 @@ Plain JavaScript, no dependencies, Node 18 or later.
 
 | File | What it is |
 |---|---|
-| `guardian.mjs` | The age step, `guardianVerifier` (r.10 parent, r.11 guardian), the D3 order review, the SDK gate, child-data recipients, the r.10 back-fill check, an in-memory order adapter |
+| `guardian.mjs` | The age step, `guardianVerifier` (r.10 parent, r.11 guardian), `guardianConsentGuard` (the guardian's consent role), the D3 order review, the SDK gate, child-data recipients, the r.10 back-fill check, an in-memory order adapter |
 | `guardian.d.mts` | TypeScript types for `guardian.mjs`: no `allowJs` and no hand-written types needed |
 | `guardian.test.mjs` | One test per verification case a unit test can prove, named by T-ID, on the real 13, 07, 27 and 02 utilities |
 | `README.md` | This page |
@@ -38,16 +38,23 @@ submodule being present wherever it is built; otherwise copy `guardian.mjs` and 
 
 ```ts
 // server/src/dpdp/guardian.ts
-import { createGuardian, toHttp, type VerificationMethod } from "../../../dpdp-kit/skill/utilities/guardian/guardian.mjs";
-// Bound helpers from .dpdp-kit/project-bindings.md (13 auditRecorder and auditContext, 07 guard, 27 registers, 02 consent):
+import { createGuardian, guardianConsentGuard, toHttp, type VerificationMethod } from "../../../dpdp-kit/skill/utilities/guardian/guardian.mjs";
+import { createConsentCapture } from "../../../dpdp-kit/skill/utilities/consent/consent.mjs";
+// Bound helpers from .dpdp-kit/project-bindings.md (13 auditRecorder and auditContext, 07 guard, 27 registers, 01 notices, 02 consent):
 import { app, auditRecorder, auditContext, authorizationGuard, clockSource, alertSink, registers, subjectProfile,
-         ageVerifier, consentStore, consent } from "./bindings.js";
+         ageVerifier, consentStore, noticeRegistry } from "./bindings.js";
 import { guardianOrderAdapter } from "./guardian-adapter.js";   // your database, see "Adapter" below
 
 export const guardian = createGuardian({ subjectProfile, ageVerifier, adapter: guardianOrderAdapter, authorizationGuard,
   auditRecorder, clockSource, alertSink, purposeRegister: registers.purposeRegister, consentStore },
   { mode: "children", purposeId: "guardian-verification" });   // adults only: mode "adults-only" and no ageVerifier
 export const { guardianVerifier } = guardian;                    // the binding 02 takes its guardian fields from
+
+// The guardian's consent role: consent:write and consent:read on her own ward only; everything else is 07's guard.
+// Give the same wrapped guard to 01's createNoticeRegistry (markShown asks for consent:write on an assisted session).
+export const consentGuard = guardianConsentGuard(authorizationGuard, { subjectProfile, adapter: guardianOrderAdapter });
+export const consent = createConsentCapture({ consentStore, noticeRegistry, authorizationGuard: consentGuard, auditRecorder,
+  clockSource, purposeRegister: registers.purposeRegister, subjectProfile });
 
 app.post("/api/signup/age", (req, res) => {
   try {
@@ -90,9 +97,14 @@ consent subject, so a check made for one child cannot be reused for another.
 | `purposeRegister` (optional) | `get(purposeId)`: start-up refuses a `purposeId` that is not registered |
 | `consentStore` (backfill) | `latest(subjectId, purposeId, channel?)`. 02's store fits as it is |
 
-Add to 07's catalogue: `"guardian:review": { event: null }` (this utility writes its own `guardian.verify`) and give
-it to the staff role that reviews orders. A parent acting for a dependant needs `consent:write` from a role, because
-she is not the subject; the link check here is what limits her to her own dependants.
+Add to 07's catalogue: `"guardian:review": { event: null }` (this utility writes its own `guardian.verify`) for the
+staff role that reviews orders, and `"guardian:submit": { event: null }` for staff who submit an order on a guardian's
+behalf. A parent or guardian needs **no role**: `guardianConsentGuard(authorizationGuard, { subjectProfile, adapter })`
+grants `consent:write` and `consent:read` on a subject only to that subject's recorded guardian (a child's
+`guardianSubjectId`, who must be a known adult; a guarded adult's, with an approved order), and sends every other call
+and every other person to 07 unchanged. If the profile or order store fails, 07 decides, so a parent with no role is
+refused. Pass the wrapped guard to 01's notice registry (`markShown`) and 02's capture; it decides only who may ask,
+and 02 still needs the `guardianVerifier` result for each consent.
 
 ### What each call returns
 
@@ -100,7 +112,7 @@ she is not the subject; the link check here is what limits her to her own depend
 |---|---|
 | `declareAge({ dateOfBirth } or { isAdult })` | `{ isChild, parentRequired, adultOn }`. Exactly one answer; no answer is 400 (silence is not "adult"). `adultOn` (the 18th birthday, for a child who gave a date) is what the D6 job needs instead of the date of birth |
 | `guardianVerifier.verify(ctx, { subjectId, method, proof? })` | `{ guardianSubjectId, verificationMethod, verificationRef, verifiedBy, subjectId }`, or a thrown `GuardianError`. Every call writes one `guardian.verify` |
-| `submitOrder(ctx, { subjectId, appointedBy, orderRef, issuer, documentRef? })` | 201 `{ orderId, status: "pending" }`. `appointedBy` is `court`, `designated_authority` or `local_level_committee` (r.11). Other body fields are ignored |
+| `submitOrder(ctx, { subjectId, appointedBy, orderRef, issuer, documentRef?, guardianId? })` | 201 `{ orderId, status: "pending" }`. `appointedBy` is `court`, `designated_authority` or `local_level_committee` (r.11). The guardian submits her own order (no `guardianId`, or her own); a `guardianId` naming someone else needs `guardian:submit` (07 refuses otherwise). Other body fields are ignored |
 | `reviewOrder(ctx, orderId, { decision, reasonCode? })` | `{ orderId, status, subjectId, guardianId }`. The reviewer needs `guardian:review` and is never the guardian or the person. On approval set `guardedAdult: true` and `guardianSubjectId` in `subjectProfile` |
 | `allowsTrackers(subjectId)` | `true` only for a profile with `isChild: false`. Load ad and analytics SDKs only then (R12); a store error, no profile or no session gives `false` |
 | `backfill(subjectIds, [{ purposeId, channel? }])` | Per child or guarded person: `verified`, `pending` (before `commencement`, default 13 May 2027) or `stop` with the missing items. Run it over your list of child profiles; stop processing for `stop` rows, apart from 17's retention |
@@ -122,6 +134,9 @@ node -e 'import("./skill/utilities/guardian/guardian.mjs").then(m => { const d =
 
 The real `createAuditRecorder`, `createAuthorizationGuard`, `loadRegisters` and `createConsentStore` results pass into
 `createGuardian` with no cast, and its `guardianVerifier` result passes into 02's `capture` as `{ guardian }`.
+`guardianConsentGuard(guard, ...)` returns the type of the guard it wraps, so it goes wherever 07's guard goes.
+`options.mode` is required by the types: control 32 T18's "no mode" case can only happen in plain JavaScript, so it is a
+unit test of the kit, not something a TypeScript host can hit.
 
 ## Adapter
 

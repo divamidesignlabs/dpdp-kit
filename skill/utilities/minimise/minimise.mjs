@@ -72,6 +72,9 @@ export function toHttp(error) {
  * be in `dataInventory` for that store with that purpose (R01, R02, R05). Outbound lists name a recipient whose
  * register entry allows the purpose and every class sent (R09, 27). Snapshot lists need a retention for every class
  * (R15). Any problem stops start-up: a list is never half-loaded.
+ * A field entry is an inventory field name, or `{ field, as }` to give it an API name: `bind` reads API names and
+ * returns inventory names, `shape` returns API names, `check`, `required` and `partial` use API names.
+ * `spec` is checked at run time, so `JSON.parse(text)` goes in as it is.
  */
 export function loadFieldLists(spec, { dataInventory, purposeRegister, recipientRegister, retentionSchedule }) {
   if (!isPlain(spec)) throw fail(500, "bad_field_list", "field lists must be an object of named lists");
@@ -88,11 +91,17 @@ export function loadFieldLists(spec, { dataInventory, purposeRegister, recipient
     if (typeof s.store !== "string" || dataInventory.byStore(s.store).length === 0) bad("store is not in dataInventory");
     const purpose = typeof s.purposeId === "string" ? purposeRegister.get(s.purposeId) : undefined;
     if (!purpose) bad("purposeId is not in purposeRegister");
-    const fields = Array.isArray(s.fields) ? s.fields : (bad("fields must be a list"), []);
-    const nonPersonal = s.nonPersonal === undefined ? [] : Array.isArray(s.nonPersonal) ? s.nonPersonal : (bad("nonPersonal must be a list"), []);
-    const names = [...fields, ...nonPersonal];
-    for (const f of names) if (typeof f !== "string" || !FIELD.test(f) || RESERVED.has(f)) bad(`bad field name ${String(f).slice(0, 64)}`);
-    if (unique(names).length !== names.length) bad("a field is listed twice");
+    const entry = (e) => (isPlain(e) && Object.keys(e).every((k) => k === "field" || k === "as")
+      ? { field: e.field, as: e.as ?? e.field } : { field: e, as: e });
+    const entries = (v, key) => (v === undefined && key === "nonPersonal" ? [] : Array.isArray(v) ? v.map(entry) : (bad(`${key} must be a list`), []));
+    const fieldEntries = entries(s.fields, "fields");
+    const nonPersonalEntries = entries(s.nonPersonal, "nonPersonal");
+    const fields = fieldEntries.map((e) => e.field), nonPersonal = nonPersonalEntries.map((e) => e.field);
+    const all = [...fieldEntries, ...nonPersonalEntries];
+    const names = all.map((e) => e.as);                                            // API names
+    for (const e of all) for (const f of [e.field, e.as])
+      if (typeof f !== "string" || !FIELD.test(f) || RESERVED.has(f)) bad(`bad field name ${String(f).slice(0, 64)}`);
+    if (unique(names).length !== names.length || unique(all.map((e) => e.field)).length !== all.length) bad("a field is listed twice");
     const classes = new Map();                                                     // field -> class
     for (const f of fields) {
       const row = typeof f === "string" ? dataInventory.field(s.store, f) : undefined;
@@ -109,7 +118,7 @@ export function loadFieldLists(spec, { dataInventory, purposeRegister, recipient
     const partial = s.partial ?? {};
     if (!isPlain(partial)) bad("partial must be an object");
     for (const [f, p] of Object.entries(isPlain(partial) ? partial : {})) {
-      if (!fields.includes(f)) bad(`partial ${f} is not in fields`);
+      if (!fieldEntries.some((e) => e.as === f)) bad(`partial ${f} is not in fields`);
       if (!isPlain(p) || !Number.isInteger(p.keepLast) || p.keepLast < 1 || Object.keys(p).length !== 1) bad(`partial ${f} must be { keepLast: n }`);
     }
     if (Object.keys(partial).length && !["response", "outbound"].includes(s.kind)) bad("partial is for response and outbound lists");
@@ -129,6 +138,7 @@ export function loadFieldLists(spec, { dataInventory, purposeRegister, recipient
       name, kind: s.kind, store: s.store, purposeId: s.purposeId, recipientId: s.recipientId ?? null,
       fields: Object.freeze([...fields]), nonPersonal: Object.freeze([...nonPersonal]), required: Object.freeze([...required]),
       partial: Object.freeze({ ...partial }), classIds: Object.freeze(unique([...classes.values()])),
+      apiNames: Object.freeze(Object.fromEntries(all.map((e) => [e.field, e.as]))),
     }));
   }
   if (problems.length) throw fail(500, "bad_field_list", `field lists refused: ${problems.join("; ")}`);
@@ -139,13 +149,27 @@ export function loadFieldLists(spec, { dataInventory, purposeRegister, recipient
     if (kinds && !kinds.includes(list.kind)) throw fail(500, "wrong_list_kind", `${name} is a ${list.kind} list`);
     return list;
   };
-  const allowed = (list) => new Set([...list.fields, ...list.nonPersonal]);
+  /** API name -> inventory name, in list order. */
+  const allowed = (list) => new Map(Object.entries(list.apiNames).map(([field, as]) => [as, field]));
 
   return Object.freeze({
     get: (name) => get(name),
     names: (kind) => [...lists.values()].filter((l) => !kind || l.kind === kind).map((l) => l.name),
     /** The data classes a list carries: `dataClasses` for audit events, `classIds` for a snapshot row (R15). */
     classesOf: (name) => get(name).classIds,
+    /** The API names of a list, in order: build 10's `validateInput` schema from these, not from a second list. */
+    schemaKeys: (name) => [...allowed(get(name)).keys()],
+    /**
+     * Compare a 10 schema (or any object keyed by API name) with the list: `missing` are listed fields the schema
+     * lacks (10 would refuse them before 05 sees them), `extra` are schema keys the list lacks (05 refuses them).
+     */
+    checkSchema(name, schema) {
+      const keys = allowed(get(name));
+      const schemaKeys = isPlain(schema) ? Object.keys(schema) : [];
+      const missing = [...keys.keys()].filter((k) => !schemaKeys.includes(k));
+      const extra = schemaKeys.filter((k) => !keys.has(k));
+      return { ok: missing.length === 0 && extra.length === 0, missing, extra };
+    },
 
     /**
      * R07, D6: copy ONLY the listed fields of a request body. Any other key is a 400 and nothing is returned, so the
@@ -164,7 +188,7 @@ export function loadFieldLists(spec, { dataInventory, purposeRegister, recipient
       const missing = list.required.filter((f) => !own(body, f) || body[f] === null || body[f] === undefined || body[f] === "");
       if (missing.length) throw fail(400, "missing_fields", "required fields are missing", missing);
       const out = {};
-      for (const f of ok) if (own(body, f) && body[f] !== undefined) out[f] = body[f];
+      for (const [as, field] of ok) if (own(body, as) && body[as] !== undefined) out[field] = body[as];   // inventory names
       return out;
     },
 
@@ -177,13 +201,13 @@ export function loadFieldLists(spec, { dataInventory, purposeRegister, recipient
       const list = get(name, ["response", "outbound", "snapshot"]);
       if (!isPlain(record)) throw fail(500, "bad_record", `${name}: the record must be a plain object`);
       const out = {};
-      for (const f of allowed(list)) {
+      for (const [as, f] of allowed(list)) {                                         // read inventory names, return API names
         if (!own(record, f) || record[f] === undefined) continue;
         let v = record[f];
-        if (isSealedValue(v)) throw fail(500, "sealed_value", `${name}.${f} is sealed: open it with fieldCipher first`, [f]);
-        const p = list.partial[f];
+        if (isSealedValue(v)) throw fail(500, "sealed_value", `${name}.${as} is sealed: open it with fieldCipher first`, [as]);
+        const p = list.partial[as];
         if (p && v !== null) v = [...String(v)].slice(-p.keepLast).join("");        // R10: only the part shown
-        out[f] = v;
+        out[as] = v;
       }
       return out;
     },

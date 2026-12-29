@@ -19,13 +19,13 @@ import { createMemoryAdapter as sessionMemory, createSessions } from "./session/
 import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter, createRouteTable, toHttp as rateToHttp,
   type PolicyStore } from "./ratelimit/ratelimit.mjs";
 import { createAttemptRecorder, createIdentifierHasher, outcomeFor } from "./attempts/attempts.mjs";
-import { createCsrfGuard, createSecurityHeaders } from "./webguard/webguard.mjs";
+import { createCsrfGuard, createSecurityHeaders, validateInput } from "./webguard/webguard.mjs";
 import { createDisclosureLog, createMemoryAdapter as purposeMemory, createObjections, createPurposeCheck, loadFlowPurposeMap,
   toHttp as purposeToHttp } from "./purpose/purpose.mjs";
 import { createFieldCipher, loadFieldLists } from "./minimise/minimise.mjs";
-import { createMemoryAdapter as refreshMemory, createNonProdGuard, createRefreshLog } from "./masking/masking.mjs";
+import { checkMaskingPlan, createMasker, createMemoryAdapter as refreshMemory, createNonProdGuard, createRefreshLog, keyFingerprint } from "./masking/masking.mjs";
 import { createBreachNotices, createMemoryAdapter as breachMemory, type StoreScanners } from "./breach/breach.mjs";
-import { createGuardian, createMemoryOrderAdapter } from "./guardian/guardian.mjs";
+import { createGuardian, createMemoryOrderAdapter, guardianConsentGuard } from "./guardian/guardian.mjs";
 import type { DisclosureLog, GuardianVerification, ProcessorNotifier, RateLimiter } from "./shared-bindings.mjs";
 
 declare const registerFiles: { dataInventory: unknown; purposeRegister: unknown; recipientRegister: unknown };
@@ -182,16 +182,31 @@ void createAccessExport({ identityVerifier, authorizationGuard, rateLimiter: own
 
 const subjectProfile = { get: async (_id: string) => ({ isChild: false, guardedAdult: false, guardianSubjectId: null as string | null,
   preferredLanguage: "en", registeredChannels: ["email"] }) };
-declare const flowMapFile: Parameters<typeof loadFlowPurposeMap>[0];
-declare const fieldListFile: Parameters<typeof loadFieldLists>[0];
-const nonProdGuard = createNonProdGuard({ clockSource, alertSink }, { productionMarkers: ["db.prod.example.in"], productionKeyIds: ["kms-prod-1"] });
-void nonProdGuard.check({ environment: "qa", endpoints: { db: "postgres://db.qa.example.in/app" }, keyIds: {}, outbound: "sink" })
+// Reviewed JSON files go into the loaders straight from JSON.parse: they check at run time, so no type assertion.
+declare function readText(file: string): string;
+const flowMapFile: unknown = JSON.parse(readText("docs/dpdp/flow-purpose-map.json"));
+const fieldListFile: unknown = JSON.parse(readText("docs/dpdp/field-lists.json"));
+const maskingPlanFile: unknown = JSON.parse(readText("docs/dpdp/masking-plan.json"));
+const templateFile: unknown = JSON.parse(readText("docs/dpdp/breach-templates.json"));
+void checkMaskingPlan(maskingPlanFile, registers.dataInventory).ok;
+const masker = createMasker({ dataInventory: registers.dataInventory }, { plan: maskingPlanFile });
+void masker.maskRow("postgres-main", { id: 1 }, { table: "users" });
+const nonProdGuard = createNonProdGuard({ clockSource, alertSink }, { productionMarkers: ["db.prod.example.in"], productionKeyIds: ["kms-prod-1"],
+  productionKeyFingerprints: [keyFingerprint(new Uint8Array(32))] });
+void nonProdGuard.check({ environment: "qa", endpoints: { db: "postgres://db.qa.example.in/app" }, keyIds: {},
+  keyFingerprints: { fieldEncryption: keyFingerprint("ab".repeat(32)) }, outbound: "sink" })
   .then((r) => r.treatAsProduction);
 const refreshLog = createRefreshLog({ adapter: refreshMemory(), auditRecorder, authorizationGuard, alertSink, clockSource },
   { purposeId: "security-monitoring" });
 void refreshLog;
 const fieldAllowList = loadFieldLists(fieldListFile, { ...registers, retentionSchedule });
 void fieldAllowList.shape("profile.self", { displayName: "A" });
+// 10 then 05, from one list: the schema is built from 05's API names (minimise/README.md).
+declare const body: unknown;
+const signupSchema = Object.fromEntries(fieldAllowList.schemaKeys("signup").map((k) => [k, { type: "string" as const, maxBytes: 200 }]));
+const bound: Record<string, unknown> = fieldAllowList.bind("signup", validateInput(body, signupSchema));
+void bound;
+void fieldAllowList.checkSchema("signup", signupSchema).missing;
 const fieldCipher = createFieldCipher({ dataInventory: registers.dataInventory, secretStore, auditRecorder, alertSink },
   { highRiskClasses: { "identity.govid": "field-key-govid" }, rightsPurposeIds: ["privacy-duties"] });
 const flowPurposeMap = loadFlowPurposeMap(flowMapFile, { purposeRegister: registers.purposeRegister });
@@ -200,15 +215,31 @@ const objections = createObjections({ adapter: purposeAdapter, purposeRegister: 
 const purposeCheck = createPurposeCheck({ flowPurposeMap, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
   consentStore, objectionRegister: objections, subjectProfile, authorizationGuard, auditRecorder, alertSink, clockSource, disclosureLog },
 { securityPurposeId: "security-monitoring" });
+// D2 provisional mode: the host refuses production while purposeCheck.provisional is not empty.
+const provisionalCheck = createPurposeCheck({ flowPurposeMap, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
+  consentStore, objectionRegister: objections, subjectProfile, authorizationGuard, auditRecorder, alertSink, clockSource, disclosureLog },
+{ securityPurposeId: "security-monitoring", undecidedGround: "provisional" });
+const stillTbd: readonly string[] = provisionalCheck.provisional;
+void stillTbd;
+void provisionalCheck.check(auditContext.forJob("svc-report"), "support-read", { subjectId: "u1" }).then((d) => d.provisional);
+void objections.choices({ subjectId: "u1", actorId: "u1", actorType: "user" });
 void purposeCheck.disclose(auditContext.forJob("svc-mail"), "support-mail-send", { subjectId: "u1", recipientId: "mailer" })
   .then((r) => r.dataClasses)
   .catch((e: unknown) => purposeToHttp(e).status);
 void objections.object({ subjectId: "u1", actorId: "u1", actorType: "user" }, { purposeId: "learner-support" }, { rightsRequestId: "RQ-1" });
 
-const guardian = createGuardian({ subjectProfile, adapter: createMemoryOrderAdapter(), authorizationGuard, auditRecorder, clockSource, alertSink,
+const guardianOrders = createMemoryOrderAdapter();
+const guardian = createGuardian({ subjectProfile, adapter: guardianOrders, authorizationGuard, auditRecorder, clockSource, alertSink,
   purposeRegister: registers.purposeRegister, consentStore,
   ageVerifier: { verify: async (_i: { subjectId: string }) => ({ adult: true, ref: "kyc-1" }) } }, { mode: "children", purposeId: "privacy-duties" });
-const consentForChildren = createConsentCapture({ consentStore, authorizationGuard, auditRecorder, clockSource,
+// 32's guardian consent role wraps 07's guard for 01's markShown and 02's capture (guardian/README.md).
+const consentGuard = guardianConsentGuard(authorizationGuard, { subjectProfile, adapter: guardianOrders });
+void createNoticeRegistry({ adapter: noticeMemory(), purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
+  retentionSchedule, contactSource, authorizationGuard: consentGuard, auditRecorder, alertSink, clockSource, notifier },
+{ noticePurposeId: "privacy-duties", links: { notice: "/privacy", withdraw: "/privacy/consents", rights: "/privacy/requests",
+  grievance: "/privacy/grievance", board: "https://board.example.in" } });
+void guardian.submitOrder(ctx, { subjectId: "w1", appointedBy: "court", orderRef: "GO-1", issuer: "Court", guardianId: "g1" });
+const consentForChildren = createConsentCapture({ consentStore, authorizationGuard: consentGuard, auditRecorder, clockSource,
   purposeRegister: registers.purposeRegister, noticeRegistry, subjectProfile });
 void (async () => {
   const verified: GuardianVerification = await guardian.guardianVerifier.verify(ctx, { subjectId: "c1", method: "held_details" });
@@ -236,7 +267,9 @@ void createAccessExport({
 
 const storeScanners: StoreScanners = { "postgres-main": { subjectsWith: async () => ({ subjectIds: ["u1"], query: "SELECT 1" }) } };
 const breach = createBreachNotices({ adapter: breachMemory(), dataInventory: registers.dataInventory, storeScanners, subjectProfile,
-  disclosureLog, breachTemplates: { get: async () => null }, notifier, contactSource, auditRecorder, alertSink, clockSource,
+  disclosureLog, breachTemplates: { get: (id: string, language: string) => (Array.isArray(templateFile)
+    ? templateFile.find((t: { templateId?: unknown; language?: unknown }) => t?.templateId === id && t?.language === language) ?? null : null) },
+  notifier, contactSource, auditRecorder, alertSink, clockSource,
   authorizationGuard, requestRegister, purposeRegister: registers.purposeRegister },
 { purposeId: "privacy-duties", languages: ["en"], allowedOrigins: ["https://app.example.in"], templateIds: ["export-leak"],
   deadlines: { noticeHours: "TBD — DPO" } });

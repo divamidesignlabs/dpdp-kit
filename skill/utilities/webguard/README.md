@@ -43,7 +43,7 @@ they are set up too.
 | `checkSanitizer` refuses start-up (500 and `html-sanitizer-unsafe`) unless the bound sanitiser keeps bold and neutralises script, `onerror`, `iframe`, `object`, `svg onload` and `javascript:` links; pass `render` to test the Markdown path too | R08 | T09 |
 | `escapeHtml` encodes the six HTML-significant characters: ampersand, angle brackets, both quotes and the backtick | R07 | T11 |
 | `safeUrl` returns the normalised URL for `https:` and `mailto:` only (case, whitespace and tab tricks included), otherwise `null`; it refuses to be configured with `javascript:` or `data:` | R11 | T14 |
-| `securityHeaders.download` always sends `attachment`, `Content-Security-Policy: sandbox`, `nosniff`, a filename with no quote or line break, and `application/octet-stream` for a malformed type | R12, R13 | T15, T16 |
+| `securityHeaders.download` always sends `attachment`, `Content-Security-Policy: sandbox`, `nosniff`, a filename with no quote or line break, and `application/octet-stream` for a malformed type (a well-formed type keeps its parameters: `text/csv; charset=utf-8`) | R12, R13 | T15, T16 |
 | Every builder (`html`, `json`, `download`) sends `nosniff`; `json()` sends `application/json; charset=utf-8` | R13 | T16 |
 | `safeCell` / `csvField` prefix `'` to cells starting with `= + - @`, tab or CR; idempotent; same rule as 19's export | R14 | T17 |
 | `html(nonce)` sends `script-src 'nonce-…' 'strict-dynamic'; object-src 'none'; base-uri 'none'; frame-ancestors …; report-uri …; report-to csp`; a malformed nonce is refused; `checkCsp` lists what a policy lacks (use it on captured headers) | R15 | T18 |

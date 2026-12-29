@@ -26,8 +26,8 @@ the affected set → **approve** (D1) → **send** → **report**. Follow-up not
 | `approve(ctx, incidentId)` | `breach:approve` | Refuses (422) a notice with an empty, over-long or unsafe field in any D4 language, and (409) a template that is not stored, versioned and approved with all five slots. Two different approvers when `approvals: 2` (R12) |
 | `preview(ctx, incidentId, language)` | `breach:manage` | The data a notice would carry now, with today's contact: the samples for review (T05, T06, T08) |
 | `send(ctx, incidentId)` | `breach:manage` | Needs the approval of the current notice. Per person: hold on a suppressed disclosure (R08), else inbox plus the D2 channels, guardian per D5. Safe to run again: skips what went, resends queued rows, tries the next registered channel after a failure |
-| `receipt({ incidentId, recipientId, channel, status, ref? })` | your webhook | A provider's `delivered` or `failed`; the next `send` retries a failure on another channel |
-| `report(ctx, incidentId)` / `toCsv(report)` | `breach:report` | One row per person and notice with each channel's status, held reasons, and people not yet sent. Writes `data.export` |
+| `receipt({ incidentId, recipientId, subjectId?, channel, status, ref? })` | your webhook | A provider's `delivered` or `failed`; the next `send` retries a failure on another channel. Name `subjectId` (whom the notice is about) when the recipient got more than one notice, or it is 409 `ambiguous_delivery` |
+| `report(ctx, incidentId)` / `toCsv(report)` | `breach:report` | One row per recipient, per person the notice is about, per notice: a guardian affected herself and told about her ward has two rows. Each channel's status, held reasons, and people not yet sent. Writes `data.export` |
 | `checkDeadlines()` | a schedule | Alerts `breach-notice-overdue` (no notice by `noticeDueAt`) and `breach-delivery-failed` |
 | `checkReadiness()` | release check | Templates in every language for each `templateIds` entry; the last dry run within D7 (`dry-run-overdue`) |
 | `raiseQuestion(ctx, incidentId)` | the notified person | Opens one 31 `grievance` row for her questions (R18); the desk's reply carries the same contact |
@@ -46,7 +46,7 @@ texts and their legal approval; the notifier and the provider webhook; the plain
 | `auditLogReader` | `reach({ incidentId, classIds, stores, from, to, subjectIds }) → { provenNotReached?, confirmedReached?, basis }` | Optional. Built on 13's records (`resolveManifest` for an export's `exportManifestId`). Ids outside the scanned set are ignored; no `basis`, or a throw, keeps everyone in (D3) |
 | `subjectProfile` | `get(subjectId) → { preferredLanguage, isChild, guardedAdult, guardianSubjectId, registeredChannels }` | `isChild`: a boolean on every profile (32). `registeredChannels`: the channels the person registered, primary first (for example `["email", "sms"]`) |
 | `disclosureLog` | `DisclosureLog` (`shared-bindings.d.mts`) | A row with `suppressed: true` whose `recipientId` is in the incident's `scope.recipientIds` holds that person's notice |
-| `breachTemplates` | `get(templateId, language) → { templateId, language, version, approvedBy, approvedAt, slots }` | Written and approved before any incident (R11) |
+| `breachTemplates` | `get(templateId, language) → { templateId, language, version, approvedBy, approvedAt, slots }` or null | Written and approved before any incident (R11). Checked at run time, so an entry of `JSON.parse(file)` can be returned as it is (typed `unknown`) |
 | `notifier` | `send(subjectId, templateId, data, { channels: [channel] })` | One channel per call; the notifier finds the address. A throw, `{ ok: false }` or `{ status: "failed" }` is a failure; `{ status: "delivered", ref }` is recorded as delivered |
 | `contactSource` | `current()` (20) | Read at approval and at every send; never stored in the facts |
 | `auditRecorder`, `alertSink`, `clockSource`, `authorizationGuard` | 13, 07 | Default options |
@@ -164,7 +164,7 @@ utility calls only this adapter, `auditRecorder.write(tx, ...)` and the clock: s
 | `listIncidents(tx)` | `SELECT * FROM breach_incident WHERE status <> 'closed'` |
 | `putAffected(tx, id, ids)` | `DELETE FROM breach_affected WHERE incident_id = $1`, then `INSERT INTO breach_affected (incident_id, subject_id) SELECT $1, unnest($2::text[])` |
 | `affected(tx, id)` | `SELECT subject_id FROM breach_affected WHERE incident_id = $1 ORDER BY subject_id` |
-| `putDelivery(tx, row)` | `INSERT INTO breach_delivery (...) VALUES (...) ON CONFLICT (incident_id, seq, recipient_id, channel) DO UPDATE SET status = EXCLUDED.status, ref = EXCLUDED.ref, at = EXCLUDED.at` |
+| `putDelivery(tx, row)` | `INSERT INTO breach_delivery (...) VALUES (...) ON CONFLICT (incident_id, seq, recipient_id, subject_id, channel) DO UPDATE SET status = EXCLUDED.status, ref = EXCLUDED.ref, at = EXCLUDED.at` |
 | `deliveries(tx, id)` | `SELECT * FROM breach_delivery WHERE incident_id = $1` |
 
 **PostgreSQL:** one client per transaction from the pool (`const client = await pool.connect()`; `BEGIN`; `work(client)`;
@@ -230,7 +230,7 @@ CREATE TABLE breach_delivery (
   template_version text,
   ref           text,
   at            timestamptz NOT NULL,
-  PRIMARY KEY (incident_id, seq, recipient_id, channel)
+  PRIMARY KEY (incident_id, seq, recipient_id, subject_id, channel)   -- a guardian told about herself and her ward: two rows
 );
 ```
 
@@ -249,7 +249,7 @@ CREATE TABLE breach_delivery (
   role TEXT NOT NULL CHECK (role IN ('subject','guardian')), channel TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('queued','sent','delivered','failed','held')), held_reason TEXT, language TEXT,
   language_fallback INTEGER NOT NULL DEFAULT 0, template_version TEXT, ref TEXT, at TEXT NOT NULL,
-  PRIMARY KEY (incident_id, seq, recipient_id, channel)
+  PRIMARY KEY (incident_id, seq, recipient_id, subject_id, channel)
 ) STRICT;
 ```
 

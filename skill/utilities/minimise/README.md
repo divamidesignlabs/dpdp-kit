@@ -19,9 +19,10 @@ Run the tests: `node --test skill/utilities/minimise/minimise.test.mjs`
 | Call | Rule | What it guarantees |
 |---|---|---|
 | `loadFieldLists(spec, { dataInventory, purposeRegister, recipientRegister?, retentionSchedule? })` | R01, R02, R05, R09, R15 | Refuses to start if a list names a field that is not in `dataInventory` for its store, a field whose inventory row does not list the list's purpose, a "non-personal" field that is in the inventory, an outbound list whose recipient is not in `recipientRegister`, not allowed for the purpose or not agreed for a class it sends, or a snapshot list with a class that has no `retentionSchedule` entry |
-| `fieldAllowList.bind(name, body)` | R06, R07 (D6) | Only the listed fields come back. Any other key (`role`, `status`, `__proto__`) is a 400 `unknown_fields` and nothing is returned, so nothing is changed. A non-object body is 400 `bad_body`. Missing `required` fields are 400 `missing_fields`; every other field is optional |
-| `fieldAllowList.shape(name, record)` | R08, R09, R10, R15 | A response, payload or snapshot built from the list, never from the record: a new column changes nothing. `partial` fields carry only their last n characters. A sealed value is refused (open it first, or leave it out) |
-| `fieldAllowList.check(name, payload)` | R19 | `{ ok, extra }` for the CI test: `ok` is false when the payload has a key the list does not |
+| `fieldAllowList.bind(name, body)` | R06, R07 (D6) | Reads API names, returns inventory names. Only the listed fields come back. Any other key (`role`, `status`, `__proto__`) is a 400 `unknown_fields` and nothing is returned, so nothing is changed. A non-object body is 400 `bad_body`. Missing `required` fields are 400 `missing_fields`; every other field is optional |
+| `fieldAllowList.shape(name, record)` | R08, R09, R10, R15 | Reads inventory names, returns API names. A response, payload or snapshot built from the list, never from the record: a new column changes nothing. `partial` fields carry only their last n characters. A sealed value is refused (open it first, or leave it out) |
+| `fieldAllowList.check(name, payload)` | R19 | `{ ok, extra }` for the CI test, on API names: `ok` is false when the payload has a key the list does not |
+| `fieldAllowList.schemaKeys(name)` / `.checkSchema(name, schema)` | R07 | The list's API names, to build 10's `validateInput` schema from (one list, not two); `checkSchema` returns `{ ok, missing, extra }`: listed fields the schema lacks (10 would refuse them first) and schema keys the list lacks. Run it in CI for every write list |
 | `inventoryGaps(dataInventory, columns, nonPersonal?)` | R01, R18 | Schema columns that are neither inventoried nor declared non-personal: a non-empty result fails the release review |
 | `fieldCipher.seal({ store, subjectId }, record)` | R13 (D3, D4) | Every high-risk field sealed (AES-256-GCM, key from `secretStore`), bound to its store, field and person |
 | `fieldCipher.open(ctx, ref, record, fields)` | R13, R14 | Opens only the named high-risk fields, only for a purpose on their inventory row (or a rights-desk purpose with a `rightsRequestId`). Writes one `data.read` with `dataClasses` and `onFailure: "closed"` **before** returning: no record, no plaintext (503). A value that does not decrypt alerts and throws, never comes back empty. A plaintext high-risk value alerts and throws (backfill not done) |
@@ -30,6 +31,16 @@ Run the tests: `node --test skill/utilities/minimise/minimise.test.mjs`
 | `queueRemovedClass({ fieldAllowList, erasureQueue }, classId, subjectIds, { requestId? })` | R16 | 409 while any list still carries the class; otherwise one `erasureQueue.request({ subjectId, classIds: [classId], trigger: "field_removed" })` per person |
 
 Errors carry an HTTP status and field **names** only (`error.fields`), never values (R12); `toHttp(error)` maps them.
+
+**Inventory names and API names.** `dataInventory` names fields as the store does (`users.display_name` under 27 D2);
+requests and responses use API names (`displayName`). A list entry may map one to the other:
+`{ "field": "users.display_name", "as": "displayName" }`. A bare name is both. `bind` reads the API names from the body
+and returns the inventory names (what `fieldCipher.seal` and your SQL use); `shape` reads inventory names from the
+record and returns API names; `check`, `required`, `partial`, `schemaKeys` and error `fields` use API names.
+
+**05 and 10 both refuse unknown fields.** Run 10's `validateInput(body, schema)` first (types, sizes, no nested
+objects), then 05's `bind` (necessity, and the inventory names). Build the schema from `fieldAllowList.schemaKeys(name)`
+so the two never drift, and put `checkSchema` in CI for schemas written by hand.
 Unknown keys that do not look like field names are counted, not echoed, because a key can itself be personal data.
 
 **What stays the host's job:** keeping personal data out of URLs and browser storage (R11), routing log lines through
@@ -43,11 +54,15 @@ the network capture of forms and SDKs (T05).
 
 ```ts
 // server/src/dpdp/minimise.ts
-import { loadFieldLists, createFieldCipher, toHttp, type FieldListSpecs } from "../../../dpdp-kit/skill/utilities/minimise/minimise.mjs";
+import { readFileSync } from "node:fs";
+import { loadFieldLists, createFieldCipher, toHttp } from "../../../dpdp-kit/skill/utilities/minimise/minimise.mjs";
+import { validateInput } from "../../../dpdp-kit/skill/utilities/webguard/webguard.mjs";
 import { db, registers, retentionSchedule, secretStore, auditRecorder, auditContext, alertSink } from "./bindings.js";
-import { fieldListFile } from "./field-lists.js";                        // docs/dpdp/field-lists.json, reviewed like a register
 
-export const fieldAllowList = loadFieldLists(fieldListFile satisfies FieldListSpecs, { ...registers, retentionSchedule });
+// docs/dpdp/field-lists.json, reviewed like a register. Checked at run time: no type assertion needed.
+const fieldListFile: unknown = JSON.parse(readFileSync(new URL("../../../docs/dpdp/field-lists.json", import.meta.url), "utf8"));
+export const fieldAllowList = loadFieldLists(fieldListFile, { ...registers, retentionSchedule });
+const taxIdSchema = Object.fromEntries(fieldAllowList.schemaKeys("kyc.submit").map((k) => [k, { type: "string" as const, maxBytes: 20 }]));
 export const fieldCipher = createFieldCipher(
   { dataInventory: registers.dataInventory, secretStore, auditRecorder, alertSink },
   { highRiskClasses: { "identity.govid": "field-key-govid" },           // D3: class -> secretStore key name
@@ -61,7 +76,7 @@ type Reply = { status: number; body: unknown };
 export async function putTaxId(req: Req): Promise<Reply> {
   try {
     const ctx = auditContext.fromRequest(req);
-    const bound = fieldAllowList.bind("kyc.submit", req.body);           // 400 on any extra field (D6)
+    const bound = fieldAllowList.bind("kyc.submit", validateInput(req.body, taxIdSchema));   // 10 first, then 05 (D6)
     const row = await fieldCipher.seal({ store: "main", subjectId: ctx.actorId }, bound);   // before BEGIN
     db.transaction(() => { db.prepare("UPDATE users SET tax_id = ? WHERE id = ?").run(row.taxId, ctx.actorId); })();
     return { status: 204, body: {} };
@@ -82,8 +97,7 @@ export async function getKyc(req: Req, subjectId: string): Promise<Reply> {
 }
 ```
 
-`field-lists.json` (one entry per write, response per caller, outbound payload and snapshot), exported from
-`field-lists.js` as `fieldListFile`:
+`field-lists.json` (one entry per write, response per caller, outbound payload and snapshot):
 
 ```json
 {
@@ -95,6 +109,9 @@ export async function getKyc(req: Req, subjectId: string): Promise<Reply> {
   "profile.snapshot": { "kind": "snapshot", "store": "main", "purposeId": "profile-service", "fields": ["displayName", "city"] }
 }
 ```
+
+Where the inventory names fields `table.column`, map each to its API name, for example
+`"fields": [{ "field": "users.display_name", "as": "displayName" }, { "field": "users.phone", "as": "phone" }]`.
 
 A response per caller is a list per caller (`profile.self`, `profile.staff`): pick the name from the session's role,
 never from the request. Lists are shallow: a JSON column is one field, so list it only if all of it is needed.

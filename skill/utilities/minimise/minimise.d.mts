@@ -88,19 +88,21 @@ export interface ActorContext {
 
 // ---- Field lists -------------------------------------------------------------------------------------------------
 
+/** An inventory field with the API name a route uses for it (`{ field: "users.display_name", as: "displayName" }`). */
+export interface FieldEntry { field: string; as?: string }
 export interface FieldListSpec {
   kind: ListKind;
   store: string;
   purposeId: string;
-  /** Personal fields: each in dataInventory for `store`, with `purposeId`. */
-  fields: readonly string[];
-  /** write only: fields that must be present. Every other field is optional (R06). */
+  /** Personal fields: each in dataInventory for `store`, with `purposeId`. A bare name is its own API name. */
+  fields: readonly (string | FieldEntry)[];
+  /** write only: API names that must be present. Every other field is optional (R06). */
   required?: readonly string[];
   /** Fields that are not personal data (ids, timestamps); must not be in dataInventory. */
-  nonPersonal?: readonly string[];
+  nonPersonal?: readonly (string | FieldEntry)[];
   /** outbound only: the recipientRegister entry the payload is agreed with. */
   recipientId?: string;
-  /** response and outbound only: send only the last n characters of a field (R10). */
+  /** response and outbound only, keyed by API name: send only the last n characters of a field (R10). */
   partial?: Readonly<Record<string, { keepLast: number }>>;
 }
 export type FieldListSpecs = Readonly<Record<string, FieldListSpec>>;
@@ -116,6 +118,8 @@ export interface FieldList {
   readonly required: readonly string[];
   readonly partial: Readonly<Record<string, { keepLast: number }>>;
   readonly classIds: readonly string[];
+  /** Inventory name -> API name, for every field and non-personal field. */
+  readonly apiNames: Readonly<Record<string, string>>;
 }
 
 /** The `fieldAllowList` binding. */
@@ -123,15 +127,20 @@ export interface FieldAllowList {
   get(name: string): FieldList;
   names(kind?: ListKind): string[];
   classesOf(name: string): readonly string[];
-  /** 400 `unknown_fields`, `missing_fields` or `bad_body`; otherwise only the listed fields. */
+  /** The list's API names, in order: build 10's `validateInput` schema from them. */
+  schemaKeys(name: string): string[];
+  /** `missing`: listed API names the schema lacks (10 would refuse them); `extra`: schema keys the list lacks (05 refuses them). */
+  checkSchema(name: string, schema: unknown): { ok: boolean; missing: string[]; extra: string[] };
+  /** Reads API names, returns inventory names. 400 `unknown_fields`, `missing_fields` or `bad_body`; otherwise only the listed fields. */
   bind(name: string, body: unknown): Record<string, unknown>;
-  /** Only the listed fields of `record`; `partial` fields cut to their last n characters; sealed values refused. */
+  /** Reads inventory names, returns API names: only the listed fields; `partial` fields cut to their last n characters; sealed values refused. */
   shape(name: string, record: Readonly<Record<string, unknown>>): Record<string, unknown>;
-  /** The CI check (R19). */
+  /** The CI check (R19), on API names. */
   check(name: string, payload: unknown): { ok: boolean; extra: string[] };
 }
 
-export declare function loadFieldLists(spec: FieldListSpecs, deps: {
+/** `spec` is checked at run time (500 `bad_field_list`): pass `JSON.parse(text)` as it is, or a typed `FieldListSpecs`. */
+export declare function loadFieldLists(spec: unknown, deps: {
   dataInventory: DataInventoryBinding;
   purposeRegister: PurposeRegisterBinding;
   /** Needed for outbound lists. */

@@ -189,6 +189,25 @@ test("T02 a child's notice also reaches the guardianSubjectId account, in the gu
   assert.ok(!c.sent.some((s) => s.to === "g1"));
 });
 
+test("T02 a guardian affected herself and told about her ward gets both notices: two rows, both in the report, none sent twice", async () => {
+  const data = { "postgres-main": [["c1", "contact.email", "2027-05-31"], ["g1", "contact.email", "2027-05-31"]], "s3-exports": [] };
+  const a = setup({ data });
+  const id = await a.ready();
+  await a.breach.send(a.ctx("im1"), id);
+  const inbox = a.adapter._deliveries().filter((r) => r.recipientId === "g1" && r.channel === INBOX);
+  assert.deepEqual(inbox.map((r) => [r.subjectId, r.role, r.status]).sort(), [["c1", "guardian", "sent"], ["g1", "subject", "sent"]]);
+  assert.deepEqual(a.sent.filter((m) => m.to === "g1" && m.channels[0] === INBOX).map((m) => m.data.forGuardian).sort(), [false, true]);
+  const report = await a.breach.report(a.ctx("im1"), id);
+  assert.deepEqual(report.rows.filter((p) => p.recipientId === "g1").map((p) => [p.subjectId, p.role, p.status]),
+    [["c1", "guardian", "sent"], ["g1", "subject", "sent"]]);
+  assert.equal(toCsv(report).split("\n").filter((l) => l.includes(",g1,")).length, 2);
+  const before = a.sent.length;
+  await a.breach.send(a.ctx("im1"), id);                                                      // a rerun sends neither again
+  assert.equal(a.sent.length, before);
+  await rejectsWith(a.breach.receipt({ incidentId: id, recipientId: "g1", channel: INBOX, status: "delivered" }), 409, "ambiguous_delivery");
+  assert.equal(await a.breach.receipt({ incidentId: id, recipientId: "g1", subjectId: "c1", channel: INBOX, status: "delivered" }), "delivered");
+});
+
 test("T03 a subject with a suppressed disclosure tied to the incident gets no notice; the hold is on the incident", async () => {
   const disclosures = [{ subjectId: "u2", recipientId: "leaky-processor", purposeId: "learner-support", dataClasses: ["contact.email"], at: "2027-05-20T00:00:00.000Z", suppressed: true },
     { subjectId: "u4", recipientId: "other-recipient", purposeId: "learner-support", dataClasses: ["contact.email"], at: "2027-05-20T00:00:00.000Z", suppressed: true }];
@@ -314,7 +333,10 @@ test("T09 notices hold no breached values and no password or OTP prompt; such fa
 test("T10 only stored, versioned, approved templates with all five slots can be used; the version is recorded per notice", async () => {
   const cases = [[{ en: template("en") }, "export-leak.hi:missing"], [{ en: template("en"), hi: template("hi", { approvedBy: undefined }) }, "export-leak.hi:not_approved"],
     [{ en: template("en", { approvedAt: "2027-07-01T00:00:00.000Z" }), hi: template("hi") }, "export-leak.en:not_approved"],
-    [{ en: template("en", { slots: ["description"] }), hi: template("hi") }, "export-leak.en:missing_slot"], [{ en: template("en", { version: "" }), hi: template("hi") }, "export-leak.en:no_version"]];
+    [{ en: template("en", { slots: ["description"] }), hi: template("hi") }, "export-leak.en:missing_slot"], [{ en: template("en", { version: "" }), hi: template("hi") }, "export-leak.en:no_version"],
+    // a template file read with JSON.parse is checked here, not trusted: slots as one string, a version object
+    [{ en: template("en", { slots: "description consequences mitigation safetySteps contact" }), hi: template("hi") }, "export-leak.en:missing_slot"],
+    [{ en: template("en", { version: { v: 3 } }), hi: template("hi") }, "export-leak.en:no_version"], [{ en: "approved", hi: template("hi") }, "export-leak.en:missing"]];
   for (const [templates, problem] of cases) {
     const a = setup({ templates });
     const id = (await a.breach.open(a.ctx("im1"), { scope: a.scope, templateId: "export-leak", facts: FACTS })).incidentId;

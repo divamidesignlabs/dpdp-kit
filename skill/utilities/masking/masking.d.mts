@@ -2,12 +2,17 @@
 // Keep in step with masking.mjs. masking.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
-export type MaskRule = "keep" | "name" | "email" | "phone" | "birthDate" | "pincode" | "token" | "null" | "text" | "file";
+export type MaskRule = "keep" | "id" | "shift" | "name" | "email" | "phone" | "birthDate" | "pincode" | "token" | "null" | "text" | "file";
+/** `keep` for a dataInventory field: the reviewed reason it holds no personal data. Every kept value is scanned. */
+export interface KeepNonPersonal { rule: "keep"; nonPersonal: string }
+export type MaskEntry = MaskRule | KeepNonPersonal;
 export type ScanKind = "email" | "mobile" | "aadhaar" | "pan";
 /** As 07 types it: `system` only for an unattributed write (13). */
 export type ActorType = "user" | "staff" | "service" | "system";
 
 export declare const MASK_RULES: readonly MaskRule[];
+/** `shift` moves timestamps back by one whole number of days in this range, picked per run. */
+export declare const SHIFT_DAYS: Readonly<{ min: number; max: number }>;
 export declare const SCAN_KINDS: readonly ScanKind[];
 export declare const PRODUCTION: "production";
 export declare const RECORD_PERMISSION: "nonprod-refresh:record";
@@ -35,16 +40,18 @@ export declare function toHttp(error: unknown): { status: number; body: { error:
 /** `{ version, stores: { <store name>: { <field as written in dataInventory>: <rule> } } }`. */
 export interface MaskingPlan {
   version: string;
-  stores: Readonly<Record<string, Readonly<Record<string, MaskRule>>>>;
+  stores: Readonly<Record<string, Readonly<Record<string, MaskEntry>>>>;
 }
 /** The fields read from dataInventory. `loadRegisters(...).dataInventory` (27) fits as it is. */
 export interface InventorySource {
   list(): readonly { readonly class: string; readonly store: { readonly name: string }; readonly fields: readonly string[] }[];
 }
-export declare function checkMaskingPlan(plan: MaskingPlan, dataInventory: InventorySource): { ok: boolean; problems: string[] };
+/** `plan` is checked here at run time (a `MaskingPlan`): pass `JSON.parse(text)` as it is. */
+export declare function checkMaskingPlan(plan: unknown, dataInventory: InventorySource): { ok: boolean; problems: string[] };
 
 export interface MaskerOptions {
-  plan: MaskingPlan;
+  /** A `MaskingPlan`, checked by `checkMaskingPlan` before any row is masked (500 `masking_plan_incomplete`). */
+  plan: unknown;
   /** D5. Default "example.test". */
   emailDomain?: string;
   /** D5. 1-6 digits starting 6-9. Default "99999". */
@@ -55,7 +62,7 @@ export interface MaskerOptions {
 export type Row = Readonly<Record<string, unknown>>;
 export interface Masker {
   readonly version: string;
-  /** Throws MaskingError 422 `unplanned_column` / `unplanned_store`, 500 `masker_closed`. */
+  /** Throws MaskingError 422 `unplanned_column` / `unplanned_store` / `kept_value_looks_personal`, 500 `masker_closed` / `id_collision`. */
   maskRow(storeName: string, row: Row, options?: { table?: string }): Record<string, unknown>;
   counts(): Record<string, number>;
   /** Zero and drop the per-run key. */
@@ -89,6 +96,8 @@ export interface NonProdGuardOptions {
   /** Hostnames, database, bucket and account names of production, matched as whole tokens; ".x" matches subdomains. */
   productionMarkers: readonly string[];
   productionKeyIds?: readonly string[];
+  /** `keyFingerprint(material)` of each production key (`kfp1:...`): never the key itself. */
+  productionKeyFingerprints?: readonly string[];
   exceptions?: readonly RealDataException[];
   /** Default domains: DEFAULT_SYNTHETIC.allowedEmailDomains. */
   allowedRecipients?: { addresses?: readonly string[]; domains?: readonly string[] };
@@ -98,6 +107,8 @@ export interface RuntimeSettings {
   /** Connection strings and base URLs by setting name. Values are never echoed. */
   endpoints?: Readonly<Record<string, string>>;
   keyIds?: Readonly<Record<string, string>>;
+  /** `keyFingerprint(material)` of each key this deployment loaded, by setting name. */
+  keyFingerprints?: Readonly<Record<string, string>>;
   outbound?: "sink" | "allowList" | "live";
 }
 export interface GuardResult { environment: string; treatAsProduction: boolean; exception: RealDataException | null }
@@ -106,6 +117,8 @@ export interface NonProdGuard {
   check(runtime: RuntimeSettings): Promise<GuardResult>;
   allowsRecipient(address: string): boolean;
 }
+/** A keyed fingerprint of key material (`kfp1:` + 22 base64url characters): safe to store in config, never the key. */
+export declare function keyFingerprint(material: string | Uint8Array): string;
 export declare function createNonProdGuard(deps: { clockSource: ClockSource; alertSink: AlertSink }, options: NonProdGuardOptions): NonProdGuard;
 
 // ---- Refresh record ------------------------------------------------------------------------------------------------

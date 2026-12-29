@@ -117,20 +117,21 @@ const csrfGuard = createCsrfGuard({ auditRecorder, eventLogger }, { allowedOrigi
   // the token lives on 09's session row: sessionStore.setCsrfToken(sessionId, csrfGuard.issue({ ...view })), check returns it
 const securityHeaders = createSecurityHeaders({ alertSink, clockSource }, { reportUri: "/csp-reports" });             // 10
 const retentionSchedule = createRetentionSchedule(retentionScheduleFile);           // 17: one source of periods
-const fieldAllowList = loadFieldLists(fieldListFile, { ...registers, retentionSchedule });                 // 05
+const fieldAllowList = loadFieldLists(fieldListFile, { ...registers, retentionSchedule });                 // 05: JSON.parse output, no cast
 const fieldCipher = createFieldCipher({ dataInventory: registers.dataInventory, secretStore, auditRecorder, alertSink },
   { highRiskClasses, rightsPurposeIds: [rightsPurposeId] });                         // 05: seal before BEGIN, open after the read
 await fieldCipher.checkKeys();
 const flowPurposeMap = loadFlowPurposeMap(flowMapFile, { purposeRegister: registers.purposeRegister });   // 04
 const disclosureLog = createDisclosureLog({ adapter: purposeAdapter });             // 04: the one log, for 18, 19 and 30
+const consentGuard = guardianConsentGuard(authorizationGuard, { subjectProfile, adapter: guardianAdapter });   // 32: a parent needs no role
 const noticeRegistry = createNoticeRegistry({ adapter: noticeAdapter, purposeRegister: registers.purposeRegister,
-  recipientRegister: registers.recipientRegister, retentionSchedule, contactSource, authorizationGuard,
+  recipientRegister: registers.recipientRegister, retentionSchedule, contactSource, authorizationGuard: consentGuard,
   auditRecorder, alertSink, clockSource, notifier }, { noticePurposeId, links });   // 01: states 17's periods
 const consentStore = createConsentStore({ adapter: consentAdapter, secretStore, alertSink, clockSource });   // 02
 const guardian = createGuardian({ subjectProfile, ageVerifier, adapter: guardianAdapter, authorizationGuard, auditRecorder,
   clockSource, alertSink, purposeRegister: registers.purposeRegister, consentStore },
   { mode: "children", purposeId: guardianPurposeId });                               // 32: D8 "children" or "adults-only"
-const consent = createConsentCapture({ consentStore, noticeRegistry, authorizationGuard, auditRecorder, clockSource,
+const consent = createConsentCapture({ consentStore, noticeRegistry, authorizationGuard: consentGuard, auditRecorder, clockSource,
   purposeRegister: registers.purposeRegister, subjectProfile });                     // takes guardian.guardianVerifier's result per call
 const requestRegister = createRequestRegister({ adapter: requestAdapter, clockSource, auditRecorder, alertSink,
   identityVerifier, contactSource, purposeRegister: registers.purposeRegister, purposeId: rightsPurposeId,
@@ -144,7 +145,7 @@ const objections = createObjections({ adapter: purposeAdapter, purposeRegister: 
 const purposeCheck = createPurposeCheck({ flowPurposeMap, purposeRegister: registers.purposeRegister,
   recipientRegister: registers.recipientRegister, consentStore, objectionRegister: objections, subjectProfile,
   authorizationGuard, auditRecorder, alertSink, clockSource, disclosureLog },
-  { securityPurposeId: "security-monitoring" });                                    // 04: before every use; disclose writes disclosureLog
+  { securityPurposeId: "security-monitoring" });                                    // 04: before every use, writes its one data.read; disclose writes disclosureLog
 const withdrawal = createWithdrawal({ consentStore, auditRecorder, authorizationGuard, clockSource, alertSink,
   purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister, processorNotifier,
   erasureQueue, requestRegister, notifier, adapter: withdrawalAdapter }, { confirmWithinHours: D1_HOURS });   // 03
@@ -173,7 +174,10 @@ phone?, address?, isDpo }`. Type `processorNotifier` and `disclosureLog` once wi
 `DisclosureLog` from `shared-bindings.d.mts` and pass the same objects to 03, 04, 17, 18, 19 and 30 (`disclosureLog`
 is 04's `createDisclosureLog`, written by `purposeCheck.disclose`). Consent for a child or guarded adult: run 32's
 `guardianVerifier.verify(ctx, { subjectId, method, proof? })` first and pass its result as `capture(session, body, {
-guardian })`; 02 refuses one made for another person (`guardian_mismatch`). A request opened by any
+guardian })`; 02 refuses one made for another person (`guardian_mismatch`). The parent needs no role in 07: 32's
+`guardianConsentGuard` grants `consent:write` on her own ward only. Give every 04 flow permission `event: null`:
+`purposeCheck.check` writes the one `data.read` per use, and a `findInScope` with that permission then adds none. Run
+10's `validateInput` (schema from `fieldAllowList.schemaKeys(name)`) before 05's `bind`. A request opened by any
 utility uses one of 31's default `INTAKE_CHANNELS` (18: `in-app`, 19: `self-service`, staff: `assisted`), and the desk
 routes verified requests with `onVerified` (`requests/README.md`, "Routing"). A sign-in goes through 12's
 `authThrottle.signin`, and its result goes to 14's `attempts.record` (`failureCategory` with `outcomeFor(category)`,
@@ -204,9 +208,11 @@ the HTTP request ID, and `rightsRequestId` names the 31 row an action serves.
   `purposeCheck.disclose`, replaces the stub and is what 19 shows and 18 tells; a use with no consent and one outside
   the purpose get the same 403 body; an objection stops the processor, hands the purpose's classes to 17 and refuses
   the next send; a 05 high-risk field is sealed, opened under its purpose with a `data.read` and exported in clear for
-  the person; a parent verified by 32 for one child is refused (`guardian_mismatch`) for another and accepted for the
-  first; a breach is opened, approved and sent through the notifier, the child's guardian included; and 28's guard
-  refuses a production endpoint.
+  the person; a parent with no 07 role consents for her child through 32's `guardianConsentGuard` and is refused for
+  another; one support read through 04's check and 07's `findInScope` writes exactly one `data.read`; 10's schema is
+  built from 05's API names and runs before 05's `bind`; a breach is opened, approved and sent through the notifier,
+  the child's guardian included, and a guardian affected herself gets both notices; and 28's guard refuses a
+  production endpoint.
 - `integration.check.mts` is the same wiring in strict TypeScript, with no cast. After changing any `.d.mts`, run:
 
 ```bash

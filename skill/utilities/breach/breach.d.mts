@@ -114,7 +114,7 @@ export interface Delivery {
   seq: number;
   /** Who received it: the person, or her parent or guardian. */
   recipientId: string;
-  /** Whose data it is. */
+  /** Whose data it is: the person the notice is about. Part of the key, with recipientId and channel. */
   subjectId: string;
   role: "subject" | "guardian";
   channel: string;
@@ -138,7 +138,7 @@ export interface BreachAdapter<Tx = unknown> {
   /** Replaces the stored set. */
   putAffected(tx: Tx, incidentId: string, subjectIds: string[]): Promise<void>;
   affected(tx: Tx, incidentId: string): Promise<string[]>;
-  /** Upsert on (incidentId, seq, recipientId, channel). */
+  /** Upsert on (incidentId, seq, recipientId, subjectId, channel): a guardian told about herself and her ward has two rows. */
   putDelivery(tx: Tx, row: Delivery): Promise<void>;
   deliveries(tx: Tx, incidentId: string): Promise<Delivery[]>;
 }
@@ -219,8 +219,12 @@ export interface BreachTemplate {
   approvedAt: string;
   slots: readonly string[];
 }
+/**
+ * Returns the stored template (the `BreachTemplate` shape), or null. Checked at run time (version, approval, all five
+ * slots), so an entry from `JSON.parse(text)` goes in as it is, with no type assertion.
+ */
 export interface BreachTemplates {
-  get(templateId: string, language: string): BreachTemplate | null | undefined | Promise<BreachTemplate | null | undefined>;
+  get(templateId: string, language: string): unknown;
 }
 /** 20's contact (conventions `contactSource.current()`). */
 export interface Contact { role: string; name: string; email: string; phone?: string; address?: string; isDpo: boolean }
@@ -320,7 +324,8 @@ export interface BreachNotices {
   approve(ctx: ActorContext, incidentId: string): Promise<Incident>;
   preview(ctx: ActorContext, incidentId: string, language: string): Promise<NoticeData>;
   send(ctx: ActorContext, incidentId: string): Promise<SendSummary>;
-  receipt(input: { incidentId: string; recipientId: string; channel: string; status: "delivered" | "failed"; ref?: string }): Promise<"delivered" | "failed">;
+  /** `subjectId` (whom the notice is about) is required when the recipient got more than one notice (409 `ambiguous_delivery`). */
+  receipt(input: { incidentId: string; recipientId: string; subjectId?: string; channel: string; status: "delivered" | "failed"; ref?: string }): Promise<"delivered" | "failed">;
   report(ctx: ActorContext, incidentId: string): Promise<BreachReport>;
   checkDeadlines(): Promise<{ incidentId: string; alert: string }[]>;
   checkReadiness(): Promise<Readiness>;

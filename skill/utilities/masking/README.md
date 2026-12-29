@@ -16,10 +16,10 @@ Run the tests: `node --test skill/utilities/masking/masking.test.mjs`
 
 | Part | Does | Control 28 |
 |---|---|---|
-| `checkMaskingPlan(plan, dataInventory)` | Every field of every `dataInventory` row (27) has a rule; `keep` is refused for them; unknown rules are refused | R04 |
-| `createMasker({ dataInventory }, { plan })` | Refuses to start on an incomplete plan. `maskRow` copies only planned columns and refuses a row with an unplanned column or store. Keyed HMAC with a 32-byte key made per run, never exposed, zeroed by `close()` | R04–R08 |
+| `checkMaskingPlan(plan, dataInventory)` | Every field of every `dataInventory` row (27) has a rule; `keep` on one needs the plan's `nonPersonal` reason; unknown rules are refused. Checked at run time: pass `JSON.parse(text)` as it is | R04 |
+| `createMasker({ dataInventory }, { plan })` | Refuses to start on an incomplete plan. `maskRow` copies only planned columns and refuses a row with an unplanned column or store, or a value kept as non-personal that the scanner flags. Keyed HMAC with a 32-byte key made per run, never exposed, zeroed by `close()`. The output loads back into the same schema: `id` keeps keys joinable and integers integers, `shift` keeps timestamps in their format | R04–R08 |
 | `scanText`, `scanRows`, `sampleRows` | The `piiScanner` checks: real email domains, Indian mobiles, Aadhaar-like numbers (Verhoeff-valid 12 digits), PAN; hits carry kind and position, never the value. A uniform D4 sample | R11, R12, T03 |
-| `createNonProdGuard(...).check(runtime)` | At start-up of a non-prod deployment: refuses when an endpoint names production, a key id is production's, or outbound mail/SMS is not a sink or allow-list. A live D3 exception returns `treatAsProduction: true` with an alert; an ended one refuses. `allowsRecipient(address)` for your notifier | R09, R10, R14, R15 |
+| `createNonProdGuard(...).check(runtime)` | At start-up of a non-prod deployment: refuses when an endpoint names production, a key id is production's, a key's `keyFingerprint` matches a production key's, or outbound mail/SMS is not a sink or allow-list. A live D3 exception returns `treatAsProduction: true` with an alert; an ended one refuses. `allowsRecipient(address)` for your notifier | R09, R10, R14, R15 |
 | `createRefreshLog(...).record(actor, entry, ctx)` | One complete record per refresh: deletion of the unmasked copy after masking, D4 sample clean, scan hits ticketed, approver holds `nonprod-refresh:approve` and is not the operator. Stored with a `data.create` audit record in one transaction | R03, R12, R13 |
 
 **Stays your job** (the tests list these as host-tested):
@@ -36,6 +36,10 @@ Run the tests: `node --test skill/utilities/masking/masking.test.mjs`
   `checkMaskingPlan` on the tool's column list in CI, and record each refresh here.
 - **Columns `dataInventory` misses.** The masker refuses columns the plan does not name, but a personal column
   wrongly planned as `keep` passes. Keep 27's inventory complete (its T01 schema walk) and scan the output (T03).
+- **Whether a kept column identifies a person.** 27's inventory has no "identifies a person" marker, so the kit cannot
+  decide it: a reviewer writes the `nonPersonal` reason in the plan, and the masker scans every kept value (any
+  real-looking email, mobile, Aadhaar or PAN number stops the run). A status that is itself sensitive (a health
+  condition, a caste) is personal data: mask it with `token` or `null`, never `keep`.
 
 ## Masking plan
 
@@ -44,9 +48,11 @@ Run the tests: `node --test skill/utilities/masking/masking.test.mjs`
   "version": "mask-3",
   "stores": {
     "postgres-main": {
-      "users.id": "keep", "users.full_name": "name", "users.email": "email", "users.phone": "phone",
+      "users.id": "id", "users.full_name": "name", "users.email": "email", "users.phone": "phone",
       "users.dob": "birthDate", "users.pincode": "pincode", "users.gov_id": "null", "users.customer_ref": "token",
-      "orders.contact_email": "email", "tickets.body": "text", "documents.storage_key": "file"
+      "users.plan": { "rule": "keep", "nonPersonal": "price plan name: gold, basic" }, "users.created_at": "shift",
+      "orders.id": "id", "orders.user_id": "id", "orders.contact_email": "email", "tickets.body": "text",
+      "documents.storage_key": "file"
     }
   }
 }
@@ -57,7 +63,9 @@ Field names are matched exactly as written in `dataInventory` `fields`. Write th
 
 | Rule | Output | Why |
 |---|---|---|
-| `keep` | Unchanged | Columns holding no personal data only |
+| `keep` | Unchanged | Columns holding no personal data only. A `dataInventory` field needs `{ "rule": "keep", "nonPersonal": "<reason>" }`, and each kept value is scanned (422 `kept_value_looks_personal`) |
+| `id` | An integer stays a positive safe integer; a digit string stays digits; other text becomes `id_<24 letters>` | Primary and foreign keys: keyed, the same input gives the same output in every table, so joins and `INTEGER PRIMARY KEY` columns survive (R06). Two inputs that land on one value stop the run (500 `id_collision`); run it again |
+| `shift` | The same timestamp moved back by one whole number of days (30 to 395, picked per run) | Dates and times: format, precision, time of day and zone kept (`2026-03-01`, `2026-03-01T09:30:00.123Z`, `2026-03-01 09:30:00`, epoch seconds or milliseconds), so intervals between rows and `CHECK` constraints hold; unreadable → null. Not for birth dates: use `birthDate` |
 | `name` | `User <8 letters>` | Keyed, stable within the run. Hash digits are written as letters (`0-9` → `g-p`) in `name`, `email` and `token`, so no masked value holds a digit run the scanner flags |
 | `email` | `u<16 letters>@example.test` (D5 `emailDomain`) | Lowercased and trimmed first, so joins hold (R06) |
 | `phone` | `99999` + 5 digits (D5 `phonePrefix`) | Valid 10-digit mobile format; last 10 digits keyed, so `+91`, `0` and spaces give one value. Values can collide: drop a unique index on phone in non-prod |
@@ -77,19 +85,25 @@ session (or `auditContext.forJob` for a scheduled refresh), never from the reque
 
 ```ts
 // server/src/dpdp/masking.ts
-import { createMemoryAdapter, createNonProdGuard, createRefreshLog, toHttp, type RefreshEntry } from "../../../dpdp-kit/skill/utilities/masking/masking.mjs";
-import { alertSink, auditContext, auditRecorder, authorizationGuard, clockSource } from "./bindings.js";
+import { createMemoryAdapter, createNonProdGuard, createRefreshLog, keyFingerprint, toHttp, type RefreshEntry } from "../../../dpdp-kit/skill/utilities/masking/masking.mjs";
+import { alertSink, auditContext, auditRecorder, authorizationGuard, clockSource, secretStore } from "./bindings.js";
 
 // 1. At start-up of every deployment, before the app listens.
 export const nonProdGuard = createNonProdGuard({ clockSource, alertSink }, {
   productionMarkers: ["db.prod.example.in", "api.razorpay.com", "prod-uploads", ".prod.internal"],
   productionKeyIds: ["kms-prod-1"],
+  // keyFingerprint(material) of each production key, computed once inside production and pasted here (safe to commit):
+  //   node -e 'import("./dpdp-kit/skill/utilities/masking/masking.mjs").then(m => console.log(m.keyFingerprint(process.env.KEY)))'
+  // It catches the production key loaded under another name, and tells apart secrets that share one name.
+  productionKeyFingerprints: ["kfp1:HKRrk7KkoLiQbnE0_p7bag"],
   exceptions: [],                                   // D3: [{ environment, owner, endsOn: "YYYY-MM-DD", reason }]
   allowedRecipients: { addresses: ["qa-lead@company.in"] },
 });
 export async function checkDeployment(environment: string, databaseUrl: string, paymentsUrl: string): Promise<boolean> {
+  const fieldKey = await secretStore.read("field-key-govid");          // the material this deployment loaded
   const result = await nonProdGuard.check({ environment, endpoints: { db: databaseUrl, payments: paymentsUrl },
-    keyIds: { fieldEncryption: "kms-qa-1" }, outbound: "sink" });     // throws 500 nonprod_unsafe: do not start
+    keyIds: { fieldEncryption: "kms-qa-1" }, keyFingerprints: { fieldEncryption: keyFingerprint(fieldKey) },
+    outbound: "sink" });                            // throws 500 nonprod_unsafe: do not start
   return result.treatAsProduction;                  // true: apply every production control to this environment
 }
 

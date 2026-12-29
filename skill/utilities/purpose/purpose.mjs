@@ -8,6 +8,8 @@
 export const CHILD_RESTRICTED_KINDS = Object.freeze(["tracking", "profiling", "advertising"]);
 /** Objecting needs the same permission as giving or withdrawing a consent (R16): never a stronger one. */
 export const OBJECT_PERMISSION = "consent:write";
+/** Listing the objection choices is a read: staff need this; the person may always list their own (R16). */
+export const CHOICES_PERMISSION = "consent:read";
 /** `processorNotifier.stop` takes a channel; an objection covers the whole purpose. */
 export const ANY_CHANNEL = "any";
 /** `use`: read, send inside, export, report. `disclose`: data leaves to a recipient, logged in disclosureLog (R12). */
@@ -15,15 +17,17 @@ export const FLOW_KINDS = Object.freeze(["use", "disclose"]);
 /** failureCategory values on `purpose.denied` (R21). Chosen in code, never from error text. */
 export const DENIAL_CATEGORIES = Object.freeze([
   "unclassified_flow", "reason_missing", "reason_not_permitted", "class_outside_purpose", "ground_undecided",
-  "ground_basis_missing", "not_a_disclosure", "recipient_not_allowed", "recipient_class", "no_permission",
-  "no_consent", "objected", "child_restricted", "check_error",
+  "ground_basis_missing", "not_a_disclosure", "recipient_not_allowed", "recipient_contract_undecided", "recipient_class",
+  "no_permission", "no_consent", "objected", "child_restricted", "check_error",
 ]);
 export const ALERTS = Object.freeze({
-  undecided: "purpose-check-undecided", unclassified: "purpose-flow-unclassified",
+  undecided: "purpose-check-undecided", unclassified: "purpose-flow-unclassified", provisional: "purpose-ground-provisional",
   processor: "objection-processor-unconfirmed", handover: "objection-handover-failed",
 });
 /** Erasure task refs that mean nothing was handed to 17. */
 export const ERASURE_SKIPPED = Object.freeze(["no-classes"]);
+/** A provisional-ground alert is raised at most once per purpose in this window (D2 "provisional"). */
+export const PROVISIONAL_ALERT_MS = 60 * 60 * 1000;
 export const TASK_UPDATE_FIELDS = Object.freeze(["status", "attempts", "lastAttemptAt", "lastError", "doneAt", "ref"]);
 
 const ID = /^[A-Za-z0-9._:-]{1,128}$/;                       // opaque ids, as 13 accepts them
@@ -33,6 +37,10 @@ const TBD = /^TBD — \S/;
 const ACTOR_TYPES = ["user", "staff", "service"];
 const isId = (v) => typeof v === "string" && ID.test(v) && Buffer.byteLength(v, "utf8") <= 128;
 const isTbd = (v) => typeof v === "string" && TBD.test(v);
+const groundDecided = (g) => g === "consent" || S7.test(g);
+const isRestricted = (p) => CHILD_RESTRICTED_KINDS.includes(p.kind) || isTbd(p.kind);
+/** A TBD ground may run provisionally only for an internal use: never a disclosure, a consent-shaped or child-restricted purpose. */
+const provisionalEligible = (p, outbound) => !outbound && !isRestricted(p) && !(p.channels?.length);
 const hasExemption = (p) => typeof p.exemption === "string" && p.exemption !== "none" && !isTbd(p.exemption);
 const traceOf = (o) => Object.fromEntries(["requestId", "sourceAddress"].filter((f) => o?.[f] != null).map((f) => [f, o[f]]));
 
@@ -222,10 +230,17 @@ export function createDisclosureLog({ adapter }) {
 
 /**
  * @param {object} deps  bindings from .dpdp-kit/project-bindings.md (shapes in purpose.d.mts)
- * @param {{ securityPurposeId: string, undecided?: "mixed"|"closed", unclassified?: "block"|"alert" }} options
+ * @param {{ securityPurposeId: string, undecided?: "mixed"|"closed", unclassified?: "block"|"alert",
+ *           undecidedGround?: "refuse"|"provisional" }} options
  *        securityPurposeId: the purpose of refusals that have none of their own (07's). undecided: D3, default
  *        "mixed" (closed for consent, disclosure and child-restricted uses; open with an alert for core service flows).
  *        unclassified: D4, default "block". A disclose flow is always blocked when unclassified.
+ *        undecidedGround: D2 while the ground is `TBD — owner`, default "refuse". "provisional" lets an internal `use`
+ *        run with `provisional: true` and an alert; disclosures, consent-shaped and child-restricted uses still refuse.
+ *
+ * One record per use: for an allowed on-behalf `use`, this check writes the one `data.read` (with `dataClasses`); the
+ * flow's 07 permission must therefore have `event: null`, and is refused at start-up when the guard's catalogue says
+ * otherwise. A `disclose` writes `data.disclose` instead.
  */
 export function createPurposeCheck(deps, options) {
   const { flowPurposeMap, purposeRegister, recipientRegister, consentStore, objectionRegister, subjectProfile,
@@ -233,10 +248,23 @@ export function createPurposeCheck(deps, options) {
   const missing = Object.entries({ flowPurposeMap, purposeRegister, recipientRegister, consentStore, objectionRegister,
     subjectProfile, authorizationGuard, auditRecorder, alertSink, clockSource, disclosureLog }).filter(([, v]) => !v).map(([k]) => k);
   if (missing.length) throw new Error(`createPurposeCheck needs ${missing.join(", ")}`);
-  const { securityPurposeId, undecided = "mixed", unclassified = "block" } = options ?? {};
+  const { securityPurposeId, undecided = "mixed", unclassified = "block", undecidedGround = "refuse" } = options ?? {};
   if (!isId(securityPurposeId) || !purposeRegister.get(securityPurposeId)) throw new Error("options.securityPurposeId must be a purpose in purposeRegister");
   if (!["mixed", "closed"].includes(undecided)) throw new Error("options.undecided (D3) must be mixed or closed");
   if (!["block", "alert"].includes(unclassified)) throw new Error("options.unclassified (D4) must be block or alert");
+  if (!["refuse", "provisional"].includes(undecidedGround)) throw new Error("options.undecidedGround (D2) must be refuse or provisional");
+  const flowPurposes = (f) => (f.reasons ? Object.entries(f.reasons) : [[f.purposeId, f.permission]]);
+  const catalogue = typeof authorizationGuard.catalogue?.permission === "function" ? authorizationGuard.catalogue : null;
+  if (catalogue) {                                                                                       // one record per use
+    const audited = [...new Set(flowPurposeMap.list().flatMap((f) => flowPurposes(f).map(([, perm]) => perm))
+      .filter((perm) => { const e = catalogue.permission(perm)?.event; return e !== undefined && e !== null; }))];
+    if (audited.length) throw new Error(`flow permissions must have event: null in 07's catalogue (04 writes the use record): ${audited.join(", ")}`);
+  }
+  /** Purposes whose ground is TBD and that run provisionally (D2): a host refuses to start in production when not empty. */
+  const provisional = undecidedGround !== "provisional" ? [] : [...new Set(flowPurposeMap.list().flatMap((f) => flowPurposes(f)
+    .map(([pid]) => purposeRegister.get(pid))
+    .filter((p) => p && !groundDecided(p.ground) && provisionalEligible(p, f.kind === "disclose")).map((p) => p.id)))];
+  const lastProvisionalAlert = new Map();
   const raise = async (name, details) => { try { await alertSink.raise(name, details); } catch { /* never hide the cause */ } };
 
   async function deny(actor, flowId, subjectId, purposeId, category) {                                   // R21
@@ -258,7 +286,7 @@ export function createPurposeCheck(deps, options) {
     if (!flow) {                                                                                         // R09, D4
       if (unclassified === "alert" && !outbound) {
         await raise(ALERTS.unclassified, { flowId: isId(flowId) ? flowId : null });
-        return { allowed: true, flowId, purposeId: null, dataClasses: [], degraded: false, unclassified: true };
+        return { allowed: true, flowId, purposeId: null, dataClasses: [], degraded: false, unclassified: true, provisional: false };
       }
       return no(null, "unclassified_flow");
     }
@@ -278,7 +306,9 @@ export function createPurposeCheck(deps, options) {
     if (!Array.isArray(classes) || classes.length === 0 || !classes.every((c) => typeof c === "string" && purpose.dataClasses.includes(c)))
       return no(purposeId, "class_outside_purpose");                                                     // R06
     const ground = purpose.ground;
-    if (ground !== "consent" && !S7.test(ground)) return no(purposeId, "ground_undecided");             // R02: never assume one
+    const groundProvisional = !groundDecided(ground);
+    if (groundProvisional && !(undecidedGround === "provisional" && provisionalEligible(purpose, outbound)))
+      return no(purposeId, "ground_undecided");                                                          // R02: never assume one
     if (/^s\.7\([b-i]\)$/.test(ground) && !(typeof purpose.groundBasis === "string" && purpose.groundBasis.trim())) return no(purposeId, "ground_basis_missing");   // R18
     let recipient = null;
     if (outbound) {                                                                                      // R11, R13
@@ -286,6 +316,7 @@ export function createPurposeCheck(deps, options) {
       recipient = isId(rid) ? recipientRegister.get(rid) : undefined;
       if (!recipient || !purpose.recipients.includes(rid) || !recipientRegister.allowed(rid, purposeId)
         || !(typeof recipient.contract?.ref === "string" && recipient.contract.ref.trim())) return no(purposeId, "recipient_not_allowed");
+      if (isTbd(recipient.contract.ref)) return no(purposeId, "recipient_contract_undecided");          // like a TBD ground, never provisional
       if (!classes.every((c) => recipient.dataClasses.includes(c))) return no(purposeId, "recipient_class");
     }
     if (ground === "s.7(d)" && (!outbound || recipient.role === "processor")) return no(purposeId, "not_a_disclosure");   // R18
@@ -297,7 +328,7 @@ export function createPurposeCheck(deps, options) {
       throw error;                                                                                       // 07's 401 / 403 / 404, unchanged
     }
 
-    const restricted = CHILD_RESTRICTED_KINDS.includes(purpose.kind) || isTbd(purpose.kind);
+    const restricted = isRestricted(purpose);
     let verdict;
     try {                                                                                                // R07, R08, R15
       if (ground === "consent" && !(await consentStore.hasConsent(subjectId, purposeId, flow.channel ?? undefined))) verdict = "no_consent";
@@ -312,13 +343,34 @@ export function createPurposeCheck(deps, options) {
       const closed = undecided === "closed" || !core;
       await raise(ALERTS.undecided, { flowId, purposeId, mode: closed ? "closed" : "open" });
       if (closed) { await deny(actor, flowId, subjectId, purposeId, "check_error"); throw unavailable(); }
-      return { allowed: true, flowId, purposeId, dataClasses: [...classes], degraded: true, unclassified: false };
+      return allow(actor, flow, subjectId, purposeId, classes, true, groundProvisional, outbound);
     }
     if (verdict) return no(purposeId, verdict);
-    return { allowed: true, flowId, purposeId, dataClasses: [...classes], degraded: false, unclassified: false };
+    return allow(actor, flow, subjectId, purposeId, classes, groundProvisional, groundProvisional, outbound);
+  }
+
+  /** The allowed answer. A provisional ground alerts (once per purpose per hour); an on-behalf use is recorded once. */
+  async function allow(actor, flow, subjectId, purposeId, classes, degraded, isProvisional, outbound) {
+    if (isProvisional) {
+      const now = clockSource.now().getTime();
+      if (!(now - (lastProvisionalAlert.get(purposeId) ?? -Infinity) < PROVISIONAL_ALERT_MS)) {
+        lastProvisionalAlert.set(purposeId, now);
+        await raise(ALERTS.provisional, { purposeId, flowId: flow.flowId });
+      }
+    }
+    if (!outbound && actor.actorId !== subjectId) {                                                      // one data.read per use
+      try {
+        await auditRecorder.write({
+          eventType: "data.read", outcome: "success", actorId: actor.actorId, actorType: actor.actorType, subjectId, purposeId,
+          resourceType: "flow", resourceId: flow.flowId, dataClasses: [...classes], ...traceOf(actor),
+        }, { onFailure: "closed" });
+      } catch { throw unavailable(); }                                                                   // no record, no use (13 D2)
+    }
+    return { allowed: true, flowId: flow.flowId, purposeId, dataClasses: [...classes], degraded, unclassified: false, provisional: isProvisional };
   }
 
   return {
+    provisional: Object.freeze(provisional),
     /**
      * Before every use of a person's data. `actor`: `auditContext.fromRequest(req)` (or `.forJob`). Resolves the
      * decision; refuses with 403 `purpose_denied` (and a `purpose.denied` record), the guard's own 403/404, or 503.
@@ -379,11 +431,14 @@ export function createObjections(deps) {
   const raise = async (name, details) => { try { await alertSink.raise(name, details); } catch { /* never hide the cause */ } };
   const objectable = () => purposeRegister.list().filter((p) => p.ground === "s.7(a)");
 
-  async function begin(session) {
+  function signedIn(session) {
     if (!session || !isId(session.subjectId) || !isId(session.actorId) || !ACTOR_TYPES.includes(session.actorType))
       throw new PurposeError(401, "unauthenticated", "sign in first");
-    const trace = traceOf(session);
-    await authorizationGuard.require({ id: session.actorId, type: session.actorType }, OBJECT_PERMISSION, session.subjectId, trace);   // R16
+    return traceOf(session);
+  }
+  async function begin(session, permission = OBJECT_PERMISSION) {
+    const trace = signedIn(session);
+    await authorizationGuard.require({ id: session.actorId, type: session.actorType }, permission, session.subjectId, trace);   // R16
     return trace;
   }
 
@@ -434,7 +489,8 @@ export function createObjections(deps) {
 
     /** The settings screen (R16): one entry per s.7(a) purpose, beside the consents, with its current state. */
     async choices(session) {
-      await begin(session);
+      if (session?.actorId === session?.subjectId) signedIn(session);                                     // the person's own list
+      else await begin(session, CHOICES_PERMISSION);                                                     // staff: a read permission
       const mine = new Set((await adapter.objectionsFor(session.subjectId)).map((o) => o.purposeId));
       return objectable().map((p) => ({ purposeId: p.id, label: p.label ?? p.description, objected: mine.has(p.id) }));
     },

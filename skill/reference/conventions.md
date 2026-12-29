@@ -196,11 +196,18 @@ Use these exact signatures so the same call reads the same everywhere:
   `.forSubject(subjectId)` (18, 19, 30). 04's `createDisclosureLog` is the one log; `purposeCheck.disclose` writes it.
 - `purposeCheck.check(actor, flowId, { subjectId, dataClasses?, reason? })` before every use and
   `.disclose(actor, flowId, { subjectId, recipientId, dataClasses?, reason?, lawfulRequest?, suppressed? })` before
-  every send; every purpose refusal is the same 403 `purpose_denied` body and a `purpose.denied` record (owner 04).
+  every send; every purpose refusal is the same 403 `purpose_denied` body and a `purpose.denied` record. An allowed
+  on-behalf use writes the one `data.read` (with `dataClasses`), so flow permissions have `event: null` in 07's
+  catalogue. `undecidedGround: "provisional"` runs internal uses under a TBD ground with `provisional: true`;
+  `purposeCheck.provisional` lists those purposes for the production start check (owner 04).
 - `objectionRegister.has(subjectId, purposeId)`; `objections.object(session, { purposeId }, { rightsRequestId? }?)`
-  needs `consent:write`, the same permission as giving a consent; a desk-routed objection passes its 31 row (owner 04).
-- `fieldAllowList.bind(name, body)` (400 on any unlisted field), `.shape(name, record)`, `.check(name, payload)` →
-  `{ ok, extra }`, `.classesOf(name)` (owner 05).
+  needs `consent:write`, the same permission as giving a consent; a desk-routed objection passes its 31 row.
+  `objections.choices(session)`: the person's own list, or staff with `consent:read` (owner 04).
+- `fieldAllowList.bind(name, body)` (400 on any unlisted field; reads API names, returns inventory names),
+  `.shape(name, record)` (returns API names), `.check(name, payload)` → `{ ok, extra }`, `.classesOf(name)`,
+  `.schemaKeys(name)` (the API names, for 10's `validateInput` schema) and `.checkSchema(name, schema)` →
+  `{ ok, missing, extra }`. A list entry is an inventory field or `{ field, as }`. Run 10's `validateInput` before
+  05's `bind` (owner 05).
 - `fieldCipher.seal({ store, subjectId }, record)` **before** the transaction that stores the row; `.open(ctx, { store,
   subjectId, purposeId, rightsRequestId?, resourceType?, resourceId? }, record, fields)` **after** the read, outside
   any transaction: it writes `data.read` with `dataClasses` and `onFailure: "closed"` before returning plaintext. A
@@ -211,6 +218,9 @@ Use these exact signatures so the same call reads the same everywhere:
   `guardian_mismatch`) unless `guardianSubjectId` is the person acting and `subjectId` is the consent subject (owner 32).
 - `ageVerifier.verify({ subjectId, method, proof? })` returns `{ adult, ref?, verifiedBy? }`; `subjectId` is the
   parent (32).
+- `guardianConsentGuard(authorizationGuard, { subjectProfile, adapter })` returns 07's guard with `consent:write` and
+  `consent:read` granted to a subject's recorded guardian for that ward only; pass it to 01's notice registry and 02's
+  capture. `guardian.submitOrder(ctx, body)`: the guardian herself, or staff with `guardian:submit` (owner 32).
 - `subjectProfile.get(subjectId)`.
 - `requestRegister.open(input, ctx?, { verified?, onVerified? }?)` returns a `requestId`; `input` is `{ type, subjectId,
   channel, idempotencyKey?, consentManagerId?, nomineeId? }`. `channel` is one of the D3 intake channels, by default
@@ -320,7 +330,7 @@ use 07's finer categories, which refine `forbidden`: `no_permission`, `out_of_sc
 `unknown_actor`, `check_error`. CSRF refusals use 10's `csrf_origin`, `csrf_origin_missing`, `csrf_token_missing`,
 `csrf_token_mismatch`, `csrf_no_session_token`. Purpose refusals (`purpose.denied`, outcome `denied`) use 04's
 `DENIAL_CATEGORIES`: `unclassified_flow`, `reason_missing`, `reason_not_permitted`, `class_outside_purpose`,
-`ground_undecided`, `ground_basis_missing`, `not_a_disclosure`, `recipient_not_allowed`, `recipient_class`,
+`ground_undecided`, `ground_basis_missing`, `not_a_disclosure`, `recipient_not_allowed`, `recipient_contract_undecided`, `recipient_class`,
 `no_permission`, `no_consent`, `objected`, `child_restricted`, `check_error`. A breach notice that could not be
 delivered on a channel (`breach.notice.sent`, outcome `failure`) is `delivery_failed` (30).
 
@@ -332,8 +342,8 @@ delivered on a channel (`breach.notice.sent`, outcome `failure`) is `delivery_fa
 - 14: `attempt-event-buffered`, `attempt-event-lost`, `attempt-identifier-unhashed`.
 
 **Alert names (batch 4).**
-- 04: `purpose-check-undecided`, `purpose-flow-unclassified`, `objection-processor-unconfirmed`,
-  `objection-handover-failed`.
+- 04: `purpose-check-undecided`, `purpose-flow-unclassified`, `purpose-ground-provisional`,
+  `objection-processor-unconfirmed`, `objection-handover-failed`.
 - 05: `field-cipher-no-high-risk`, `field-cipher-undecryptable`, `field-cipher-plaintext`.
 - 28: `nonprod-unsafe-start`, `nonprod-real-data-exception`.
 - 30: `breach-deadline-provisional`, `breach-notice-overdue`, `breach-delivery-failed`, `breach-delivery-unrecorded`,
@@ -349,9 +359,11 @@ staff ending another person's session).
 
 **Permissions hosts add to 07's catalogue (batch 4).** Each with `event: null`: `nonprod-refresh:record` and
 `nonprod-refresh:approve` (28; the approver is never the operator), `breach:manage`, `breach:approve` (the D1 role
-only) and `breach:report` (30), `guardian:review` (32, staff reviewing guardian orders). A parent consenting for a
-child needs a role that grants `consent:write` on a subject other than herself; 32's link check
-(`subjectProfile.guardianSubjectId`) is what limits it to her own dependants. 28's refresh record is a `data.create`
+only) and `breach:report` (30), `guardian:review` (32, staff reviewing guardian orders), `guardian:submit` (32, staff
+submitting an order for a guardian), `consent:read` (04, staff listing a person's objection choices; `self: true`),
+and every 04 flow permission (04 writes the use record). A parent or guardian needs no role: 32's
+`guardianConsentGuard` grants her `consent:write` and `consent:read` on her own ward only, from
+`subjectProfile.guardianSubjectId` (and an approved order for a guarded adult). 28's refresh record is a `data.create`
 with `resourceType: "nonprod-refresh"` (no event type of its own).
 
 Retired names (do not use): `noticeStore`, `purposeCatalog`, `captchaGuard`, `keyStore`, `recipientRegistry`,

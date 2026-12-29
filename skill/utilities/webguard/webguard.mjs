@@ -294,6 +294,14 @@ export async function checkSanitizer({ htmlSanitizer, alertSink }, { render } = 
 const NOSNIFF = Object.freeze({ "X-Content-Type-Options": "nosniff" });
 const NONCE = /^[A-Za-z0-9+/]{22,}={0,2}$/;
 const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
+const MEDIA_PARAM = /^[a-z0-9!#$&^_.+-]+=([a-z0-9!#$&^_.+-]+|"[^"\\\r\n]*")$/i;   // token=token or a quoted string, no CR/LF
+
+/** A well-formed type with optional parameters, re-joined as `base; a=b`; otherwise octet-stream (R13). */
+function downloadType(contentType) {
+  const [base, ...params] = String(contentType).split(";").map((p) => p.trim());
+  if (!MEDIA_TYPE.test(base) || params.some((p) => !MEDIA_PARAM.test(p))) return "application/octet-stream";
+  return [base, ...params].join("; ");
+}
 
 /** A fresh CSP nonce for one response (R15): 16 random bytes, base64. */
 export function newNonce() {
@@ -365,7 +373,7 @@ export function createSecurityHeaders({ alertSink, clockSource }, { reportUri, f
       return { "Content-Type": "application/json; charset=utf-8", ...NOSNIFF };
     },
     download(filename, contentType = "application/octet-stream") {
-      const type = MEDIA_TYPE.test(contentType) ? contentType : "application/octet-stream";
+      const type = downloadType(contentType);
       const name = String(filename ?? "download").normalize("NFC").slice(0, 150);
       const ascii = name.replace(/[^A-Za-z0-9._ -]/g, "_") || "download";
       const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);

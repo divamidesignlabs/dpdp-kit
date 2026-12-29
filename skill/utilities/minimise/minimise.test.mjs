@@ -15,6 +15,7 @@ import { loadRegisters } from "../registers/registers.mjs";
 import { createMemoryProvider, createSecretStore } from "../secrets/secrets.mjs";
 import { createRetentionSchedule, processingLogFromAudit, validateJob } from "../erasure/erasure.mjs";
 import { isSealedValue as exportIsSealed } from "../export/export.mjs";
+import { validateInput } from "../webguard/webguard.mjs";
 import {
   ALERTS, MinimiseError, createFieldCipher, inventoryGaps, isSealedValue, keyBytes, loadFieldLists, queueRemovedClass, toHttp,
 } from "./minimise.mjs";
@@ -31,7 +32,7 @@ const row = (cls, fields, purposeIds) => ({
 const purpose = (id, ground, dataClasses, recipients = []) => ({ id, description: id, ground, kind: "service", dataClasses, recipients, exemption: null, owner: "dpo" });
 const REGISTERS = {
   dataInventory: [
-    row("profile.name", ["displayName"], [PROFILE, KYC]), row("contact.phone", ["phone"], [PROFILE, KYC]),
+    row("profile.name", ["displayName", "users.display_name"], [PROFILE, KYC]), row("contact.phone", ["phone", "users.phone"], [PROFILE, KYC]),
     row("identity.govid", ["taxId"], [KYC]), row("profile.city", ["city"], [PROFILE]),
   ],
   purposeRegister: [
@@ -130,12 +131,48 @@ test("T07 a write with an extra field (role, status) is a 400 that returns nothi
   assert.throws(() => fieldAllowList.bind("profile.self", {}), refused(500, "wrong_list_kind"));
 });
 
+// Inventory fields named table.column (27 D2) with the API names the routes use.
+const API_SPECS = {
+  "profile.edit": { kind: "write", store: "main", purposeId: PROFILE, required: ["displayName"],
+    fields: [{ field: "users.display_name", as: "displayName" }, { field: "users.phone", as: "phone" }] },
+  "profile.card": { kind: "response", store: "main", purposeId: PROFILE, nonPersonal: [{ field: "users.id", as: "id" }],
+    fields: [{ field: "users.display_name", as: "displayName" }, { field: "users.phone", as: "phone" }], partial: { phone: { keepLast: 4 } } },
+};
+
+test("T07 a list entry may give an inventory field an API name: bind reads API names and returns inventory names", () => {
+  const { fieldAllowList } = setup({ specs: { ...SPECS, ...API_SPECS } });
+  assert.deepEqual(fieldAllowList.bind("profile.edit", { displayName: "Asha", phone: "9876543210" }),
+    { "users.display_name": "Asha", "users.phone": "9876543210" });
+  assert.throws(() => fieldAllowList.bind("profile.edit", { "users.display_name": "Asha" }), (e) => e.code === "unknown_fields" && e.fields[0] === "users.display_name");
+  assert.throws(() => fieldAllowList.bind("profile.edit", { phone: "1" }), (e) => e.code === "missing_fields" && e.fields[0] === "displayName");
+  assert.deepEqual(fieldAllowList.bind("profile.update", { displayName: "A" }), { displayName: "A" });   // bare names keep working
+  assert.throws(loadWith({ x: { kind: "write", store: "main", purposeId: PROFILE, fields: [{ field: "users.salary", as: "salary" }] } }), /users.salary is not in dataInventory/);
+  assert.throws(loadWith({ x: { kind: "write", store: "main", purposeId: PROFILE, fields: [{ field: "users.phone", as: "phone" }, "phone"] } }), /listed twice/);
+});
+
+test("T07 10's schema is built from 05's API names; checkSchema catches a listed field the schema lacks, and 10 runs before 05", () => {
+  const { fieldAllowList } = setup({ specs: { ...SPECS, ...API_SPECS } });
+  assert.deepEqual(fieldAllowList.schemaKeys("profile.edit"), ["displayName", "phone"]);
+  const schema = Object.fromEntries(fieldAllowList.schemaKeys("profile.edit").map((k) => [k, { type: "string", maxBytes: 80 }]));
+  assert.deepEqual(fieldAllowList.checkSchema("profile.edit", schema), { ok: true, missing: [], extra: [] });
+  const stale = { displayName: { type: "string", maxBytes: 80 }, nickname: { type: "string", maxBytes: 20 } };   // phone forgotten
+  assert.deepEqual(fieldAllowList.checkSchema("profile.edit", stale), { ok: false, missing: ["phone"], extra: ["nickname"] });
+  const body = { displayName: "Asha", phone: "9876543210" };
+  assert.deepEqual(fieldAllowList.bind("profile.edit", validateInput(body, schema)), { "users.display_name": "Asha", "users.phone": "9876543210" });
+});
+
 test("T08 a response is built from its list: a new column on the record changes nothing", () => {
   const { fieldAllowList } = setup();
   const before = fieldAllowList.shape("profile.self", { id: "u1", displayName: "Asha", phone: "9876543210" });
   const after = fieldAllowList.shape("profile.self", { id: "u1", displayName: "Asha", phone: "9876543210", taxId: "v1:xxxxxxxxxxxxxxxxxxxx", passwordHash: "h", city: "Pune" });
   assert.deepEqual(after, before);
   assert.deepEqual(Object.keys(after).sort(), ["displayName", "id", "phone"]);
+});
+
+test("T08 shape reads inventory names and returns API names; partial is keyed by the API name", () => {
+  const { fieldAllowList } = setup({ specs: { ...SPECS, ...API_SPECS } });
+  assert.deepEqual(fieldAllowList.shape("profile.card", { "users.id": "u1", "users.display_name": "Asha", "users.phone": "9876543210", "users.password_hash": "x" }),
+    { displayName: "Asha", phone: "3210", id: "u1" });
 });
 
 test("T09 an outbound payload needs a list agreed with a registered recipient and carries exactly its fields", () => {
@@ -307,4 +344,7 @@ test("T19 the CI field-list check fails when a response gains an extra field", (
   assert.deepEqual(fieldAllowList.check("profile.self", { id: "u1", displayName: "A", phone: "3210" }), { ok: true, extra: [] });
   assert.deepEqual(fieldAllowList.check("profile.self", { id: "u1", displayName: "A", email: "a@x.in" }), { ok: false, extra: ["email"] });
   assert.equal(fieldAllowList.check("profile.self", null).ok, false);
+  const named = setup({ specs: { ...SPECS, ...API_SPECS } }).fieldAllowList;                   // API names, not inventory names
+  assert.deepEqual(named.check("profile.card", { id: "u1", displayName: "A", phone: "3210" }), { ok: true, extra: [] });
+  assert.deepEqual(named.check("profile.card", { "users.display_name": "A" }), { ok: false, extra: ["users.display_name"] });
 });

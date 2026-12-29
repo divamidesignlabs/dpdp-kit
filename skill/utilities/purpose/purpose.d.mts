@@ -11,16 +11,20 @@ export type FlowKind = "use" | "disclose";
 export type ChildRestrictedKind = "tracking" | "profiling" | "advertising";
 export type DenialCategory =
   | "unclassified_flow" | "reason_missing" | "reason_not_permitted" | "class_outside_purpose" | "ground_undecided"
-  | "ground_basis_missing" | "not_a_disclosure" | "recipient_not_allowed" | "recipient_class" | "no_permission"
-  | "no_consent" | "objected" | "child_restricted" | "check_error";
+  | "ground_basis_missing" | "not_a_disclosure" | "recipient_not_allowed" | "recipient_contract_undecided" | "recipient_class"
+  | "no_permission" | "no_consent" | "objected" | "child_restricted" | "check_error";
 
 export declare const CHILD_RESTRICTED_KINDS: readonly ChildRestrictedKind[];
 export declare const OBJECT_PERMISSION: "consent:write";
+/** Staff listing a person's objection choices need this; the person may always list her own. */
+export declare const CHOICES_PERMISSION: "consent:read";
+/** A provisional-ground alert is raised at most once per purpose in this many milliseconds (one hour). */
+export declare const PROVISIONAL_ALERT_MS: number;
 export declare const ANY_CHANNEL: "any";
 export declare const FLOW_KINDS: readonly FlowKind[];
 export declare const DENIAL_CATEGORIES: readonly DenialCategory[];
 export declare const ALERTS: Readonly<{
-  undecided: "purpose-check-undecided"; unclassified: "purpose-flow-unclassified";
+  undecided: "purpose-check-undecided"; unclassified: "purpose-flow-unclassified"; provisional: "purpose-ground-provisional";
   processor: "objection-processor-unconfirmed"; handover: "objection-handover-failed";
 }>;
 export declare const ERASURE_SKIPPED: readonly ["no-classes"];
@@ -77,9 +81,11 @@ export interface GuardContext { requestId?: string; sourceAddress?: string | nul
 /** `createAuthorizationGuard(...)` (07) fits as it is. Throws, with a status, when refused. */
 export interface PurposeGuard {
   require(actor: { id: string; type: ActorType }, permission: string, subjectId: string, ctx?: GuardContext): Promise<unknown>;
+  /** 07's catalogue. When present, every flow permission must have `event: null` (04 writes the one use record). */
+  readonly catalogue?: { permission(id: string): { readonly event: string | null } | null | undefined };
 }
 export interface PurposeAuditEvent {
-  eventType: "purpose.denied" | "data.disclose" | "objection.received";
+  eventType: "purpose.denied" | "data.read" | "data.disclose" | "objection.received";
   outcome: "success" | "denied";
   actorId: string;
   actorType: ActorType;
@@ -145,7 +151,8 @@ export interface FlowPurposeMap {
   get(flowId: string): Flow | undefined;
   list(): readonly Flow[];
 }
-export declare function loadFlowPurposeMap(def: FlowMapDefinition, deps: { purposeRegister: Pick<PurposeRegister, "get"> }): FlowPurposeMap;
+/** `def` is checked at run time (a wrong map throws 500 `flow_map_invalid`): pass `JSON.parse(text)` as it is. */
+export declare function loadFlowPurposeMap(def: unknown, deps: { purposeRegister: Pick<PurposeRegister, "get"> }): FlowPurposeMap;
 export declare function checkFlowCoverage(
   flowMap: FlowPurposeMap,
   uses: readonly { name: string; flowId?: string | null }[],
@@ -236,6 +243,12 @@ export interface PurposeCheckOptions {
   undecided?: "mixed" | "closed";
   /** D4. Default "block". An unclassified disclosure is always blocked. */
   unclassified?: "block" | "alert";
+  /**
+   * D2 while a purpose's ground is `TBD — owner`. Default "refuse". "provisional": an internal `use` runs with
+   * `provisional: true` and `purpose-ground-provisional` (once per purpose per hour); disclosures, consent-shaped
+   * (channels) and child-restricted purposes are still refused. Refuse to start production when `provisional` is not empty.
+   */
+  undecidedGround?: "refuse" | "provisional";
 }
 export interface UseInput {
   subjectId: string;
@@ -257,15 +270,19 @@ export interface Decision {
   /** null only for an unclassified flow let through with an alert (D4 "allow and alert"). */
   purposeId: string | null;
   dataClasses: string[];
-  /** D3: allowed while a lookup failed, with an alert. */
+  /** D3: allowed while a lookup failed, or (D2 "provisional") under a ground still TBD, with an alert. */
   degraded: boolean;
   unclassified: boolean;
+  /** D2 "provisional": the purpose's ground is still TBD. */
+  provisional: boolean;
 }
 export interface DisclosureDecision extends Decision {
   purposeId: string;
   disclosure: Readonly<Required<DisclosureRow>>;
 }
 export interface PurposeCheck {
+  /** Purposes whose ground is TBD and that run provisionally (`undecidedGround: "provisional"`); empty by default. */
+  readonly provisional: readonly string[];
   check(actor: PurposeActor, flowId: string, input: UseInput): Promise<Decision>;
   disclose(actor: PurposeActor, flowId: string, input: DiscloseInput): Promise<DisclosureDecision>;
 }

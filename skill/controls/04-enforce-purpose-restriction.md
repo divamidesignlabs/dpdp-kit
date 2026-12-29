@@ -77,7 +77,7 @@ E examine, I interview (NIST SP 800-53A).
 | ID | Requirement | Level | Basis | Verified by |
 |---|---|---|---|---|
 | R01 | Each purpose is in `purposeRegister` with id, plain description, `ground` (consent or an s.7 clause), `kind`, data classes, allowed recipients, `exemption` (a Fourth Schedule item if claimed, see 32) and owner | MUST | L1 | T01 |
-| R02 | The ground is the one recorded under D2; code never assumes a ground, and a purpose whose ground is still TBD is refused | MUST | L1 | T02 |
+| R02 | The ground is the one recorded under D2; code never assumes a ground, and a purpose whose ground is still TBD is refused. While D2 is pending, a team may opt to run internal uses provisionally (marked `provisional`, alerted, and the app refuses to start in production); a disclosure, a consent-based or child-restricted use is never provisional | MUST | L1 | T02 |
 | R03 | The same purpose id is used in the notice (01), consent items (02) and `flowPurposeMap` | MUST | L2 | T03 |
 | R04 | A new use of existing data is added to the register and reviewed before release | MUST | L2 | T04 |
 
@@ -91,7 +91,7 @@ E examine, I interview (NIST SP 800-53A).
 | R08 | An s.7(a) purpose requires no objection on record | MUST | L3 | T08 |
 | R09 | An unclassified flow follows D4 | MUST | S1 | T05 |
 | R10 | If the register, consent or objection data cannot be read, the flow follows D3 and raises an alert | MUST | P1 | T09 |
-| R11 | Data goes only to recipients allowed by the purpose and listed in `recipientRegister`, with a contract reference (see 27) | MUST | L4 | T10 |
+| R11 | Data goes only to recipients allowed by the purpose and listed in `recipientRegister`, with a contract reference (see 27); a reference still `TBD — owner` is refused like a TBD ground | MUST | L4 | T10 |
 | R12 | Each disclosure to a recipient writes `disclosureLog.record(row)` at sharing time, with `lawfulRequest` and `suppressed` set (18 and 19 read it) | MUST | L8 | T10 |
 | R13 | Personal data is not sent to an analytics or AI service unless D5 registered it | MUST | L1 | T11 |
 | R14 | Staff reports, exports and reveals are tied to a purpose permitted for the role, as decided in D6 (see 07) | MUST | L1, S2 | T12 |
@@ -103,7 +103,7 @@ E examine, I interview (NIST SP 800-53A).
 |---|---|---|---|---|
 | R16 | The person can object to each s.7(a) purpose; doing so is as easy as withdrawing a consent | MUST | L3, P1 | T14 |
 | R17 | Each objection is audited as `objection.received`; the purpose then stops at next use and processors are told through `processorNotifier`, as in 03 | MUST | L3 | T15 |
-| R18 | Uses under s.7(b)–(i) name the clause and the law, order or duty that supports them; s.7(d) is used only for a disclosure to the State | MUST | L3 | T16 |
+| R18 | Uses under s.7(b)–(i) name the clause and the law, order or duty that supports them; s.7(d) is used only for a disclosure to the State. 27's register loader already refuses a missing law; the check at use repeats it as defence in depth, for a host that builds the register without that loader | MUST | L3 | T16 |
 
 ### 5.4 End of purpose and logging
 
@@ -221,7 +221,7 @@ Cases marked "unit" are implemented in `../utilities/purpose/purpose.test.mjs`.
 | ID | Covers | Procedure | Expected result | Method |
 |---|---|---|---|---|
 | T01 | R01 | Read every register entry; compare each ground with the signed D2 record | Description, ground, kind, data classes, recipients, exemption (or none) and owner present; grounds match | E; T unit (27's `loadRegisters`) |
-| T02 | R02 | Check a flow whose purpose ground is `TBD — owner` | Refused; `purpose.denied` with `ground_undecided` | T, unit |
+| T02 | R02 | Check a flow whose purpose ground is `TBD — owner`; repeat in provisional mode for an internal use, a disclosure and a child-restricted use | Refused with `ground_undecided`; in provisional mode the internal use runs marked `provisional` with an alert and is listed for the production start check, the other two are still refused | T, unit |
 | T03 | R03 | Grep notice, consent items and `flowPurposeMap` for purpose ids; load a map naming an unknown purpose, a class outside its purpose, or a consent purpose without its channel | One set of identical strings; the load fails | T unit, E |
 | T04 | R04, R05 | On a test branch add a route or job with no flow entry, then run the CI coverage check | The check lists it and CI fails; the register change needs review | T unit, CI |
 | T05 | R05, R09 | Call a flow missing from `flowPurposeMap` under D4 block, then under "allow and alert", and as a disclosure | Refused and logged under the security purpose; then runs with an alert; a disclosure is still refused | T, unit |
@@ -229,7 +229,7 @@ Cases marked "unit" are implemented in `../utilities/purpose/purpose.test.mjs`.
 | T07 | R07 | Run a consent-based flow for a person with no grant, then with a grant | Refused; then runs | T, unit |
 | T08 | R08 | Run an s.7(a) flow, record an objection, run it again | Runs; then refused with `objected` | T, unit |
 | T09 | R10 | Make the consent store fail, then the objection store; repeat with D3 closed | Consent flow 503 with alert; core service flow runs degraded with alert; with D3 closed both 503 | T, unit |
-| T10 | R11, R12 | Send to a recipient the purpose does not allow, to one not registered for a class sent, then to an allowed one; make the audit write fail; read 19's access summary | Refused twice; then one `disclosureLog` row with `lawfulRequest` and `suppressed` booleans and `data.disclose` in the same transaction; no row when the audit fails; 19 shows it and never a suppressed row | T, unit |
+| T10 | R11, R12 | Send to a recipient the purpose does not allow, to one not registered for a class sent, to one whose contract reference is TBD, then to an allowed one; make the audit write fail; read 19's access summary | Refused three times; then one `disclosureLog` row with `lawfulRequest` and `suppressed` booleans and `data.disclose` in the same transaction; no row when the audit fails; 19 shows it and never a suppressed row | T, unit |
 | T11 | R13 | Call an AI or analytics endpoint that is not in `recipientRegister` | Refused; no disclosure row | T, unit |
 | T12 | R06, R14 | Request a report or export with a reason the role does not permit, with no reason, with a reason outside the flow, and as a staff member with no role | 403 each time; `purpose.denied` with the category | T, unit |
 | T13 | R15 | For a child profile run tracking, profiling or advertising purposes with and without an exemption; repeat with the child flag unknown | Refused without exemption; runs with it; unknown flag refused | T, unit |
@@ -254,7 +254,8 @@ Cases marked "unit" are implemented in `../utilities/purpose/purpose.test.mjs`.
 
 ## 11. Known limitations and decisions for counsel
 
-1. **D2 grounds** are a legal judgement; the kit refuses a TBD ground rather than guess.
+1. **D2 grounds** are a legal judgement; the kit refuses a TBD ground rather than guess, unless the team opts into the
+   provisional mode for internal uses (R02), which is alerted and blocked in production.
 2. **s.7(d) "disclosure to the State"**: code checks only that the use is a disclosure to a non-processor recipient;
    whether that recipient is the State is examined (T16).
 3. **End-of-purpose rule for non-Third Schedule entities** is `TBD — owner` (R20); the law does not name a period.

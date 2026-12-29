@@ -14,7 +14,7 @@ import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "
 import { loadRegisters } from "../registers/registers.mjs";
 import {
   APPROVE_PERMISSION, DEFAULT_SYNTHETIC, MASK_RULES, MaskingError, RECORD_PERMISSION, checkMaskingPlan, createMasker,
-  createMemoryAdapter, createNonProdGuard, createRefreshLog, sampleRows, scanRows, scanText, toHttp, verhoeffValid,
+  createMemoryAdapter, createNonProdGuard, createRefreshLog, keyFingerprint, sampleRows, scanRows, scanText, toHttp, verhoeffValid,
 } from "./masking.mjs";
 
 const SEC = "security-monitoring";
@@ -132,7 +132,7 @@ test("T04 every dataInventory field needs a masking rule; keep is refused for pe
   assert.deepEqual(problems, [
     `${STORE}.users.phone: unknown rule "md5"`,
     `${STORE}.orders.contact_email: personal field (contact.email) has no masking rule`,
-    `${STORE}.users.gov_id: personal field (identity.govid) cannot be kept`,
+    `${STORE}.users.gov_id: personal field (identity.govid) cannot be kept without nonPersonal and a reason`,
   ]);
   assert.ok(checkMaskingPlan({ stores: PLAN().stores }, registers.dataInventory).problems.some((p) => p.startsWith("plan.version")));
   throwsWith(() => createMasker(registers, { plan }), 500, "masking_plan_incomplete");
@@ -142,6 +142,88 @@ test("T04 every dataInventory field needs a masking rule; keep is refused for pe
   assert.ok(!JSON.stringify(toHttp(err)).includes("Asha"), "no value in the error");
   throwsWith(() => masker.maskRow("mongo-logs", { a: 1 }), 422, "unplanned_store");
   assert.deepEqual(masker.counts(), {}, "nothing counted for refused rows");
+});
+
+// A host whose inventory lists every column, ids, statuses and timestamps included (27 T01), as the demo app's does.
+const FULL = "app-db";
+const fullRegisters = () => {
+  const r = (cls, fields) => ({ ...row(cls, fields), store: { name: FULL, country: "IN", region: "ap-south-1", encrypted: true } });
+  const classes = { "account.id": ["users.id", "orders.user_id"], "contact.email": ["users.email"], "account.state": ["users.status"],
+    "account.times": ["users.created_at", "orders.placed_at"], "order.ref": ["orders.id"] };
+  return loadRegisters({ dataInventory: Object.entries(classes).map(([c, f]) => r(c, f)), recipientRegister: [], purposeRegister: [{ id: "account",
+    description: "Run the account", ground: "s.7(a)", kind: "service", dataClasses: Object.keys(classes), recipients: [], exemption: null, owner: "po" }] });
+};
+const FULL_PLAN = () => ({ version: "mask-4", stores: { [FULL]: {
+  "users.id": "id", "users.email": "email", "users.status": { rule: "keep", nonPersonal: "account state enum: active or closed" },
+  "users.created_at": "shift", "orders.id": "id", "orders.user_id": "id", "orders.placed_at": "shift", "orders.total": "keep" } } });
+const SCHEMA = `
+  CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE CHECK (email LIKE '%@%'),
+    status TEXT NOT NULL CHECK (status IN ('active', 'closed')), created_at TEXT NOT NULL CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z'));
+  CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), placed_at TEXT NOT NULL CHECK (placed_at GLOB '[0-9]*-[0-9]*-[0-9]*'),
+    total INTEGER NOT NULL CHECK (total >= 0));`;
+const sqlite = await import("node:sqlite").catch(() => null);
+
+test("T04 keep on an inventory field needs the plan's nonPersonal reason, and a kept value that looks personal stops the run", () => {
+  const registers = fullRegisters();
+  assert.deepEqual(checkMaskingPlan(FULL_PLAN(), registers.dataInventory), { ok: true, problems: [] });
+  const bare = FULL_PLAN();
+  bare.stores[FULL]["users.status"] = "keep";
+  bare.stores[FULL]["orders.placed_at"] = { rule: "shift", nonPersonal: "x" };
+  assert.deepEqual(checkMaskingPlan(bare, registers.dataInventory).problems, [
+    `${FULL}.orders.placed_at: unknown rule (only { rule: "keep", nonPersonal: "<reason>" } is an object)`,
+    `${FULL}.users.status: personal field (account.state) cannot be kept without nonPersonal and a reason`,
+  ]);
+  assert.equal(checkMaskingPlan({ version: "v", stores: { [FULL]: { ...FULL_PLAN().stores[FULL], "users.status": { rule: "keep", nonPersonal: " " } } } },
+    registers.dataInventory).ok, false);
+  const m = createMasker(registers, { plan: FULL_PLAN() });
+  assert.equal(m.maskRow(FULL, { status: "active" }, { table: "users" }).status, "active");
+  const err = (() => { try { m.maskRow(FULL, { status: "asha@gmail.com" }, { table: "users" }); } catch (e) { return e; } })();
+  assert.deepEqual([err.status, err.code, err.problems], [422, "kept_value_looks_personal", [`${FULL}.users.status`]]);
+  assert.ok(!JSON.stringify(toHttp(err)).includes("asha"));
+});
+
+test("T06 id keeps integer keys integers and joins across tables; shift moves every timestamp by the same run offset", () => {
+  const m = createMasker(fullRegisters(), { plan: FULL_PLAN() });
+  const u = m.maskRow(FULL, { id: 7, email: "a@b.in", status: "active", created_at: "2026-03-01T09:30:00.123Z" }, { table: "users" });
+  const o = m.maskRow(FULL, { id: 70, user_id: 7, placed_at: "2026-03-03 18:00:00", total: 499 }, { table: "orders" });
+  assert.ok(Number.isSafeInteger(u.id) && u.id !== 7 && u.id > 0);
+  assert.equal(o.user_id, u.id, "the foreign key still matches");
+  assert.notEqual(o.id, u.id);
+  assert.match(u.created_at, /^\d{4}-\d{2}-\d{2}T09:30:00\.123Z$/);
+  assert.match(o.placed_at, /^\d{4}-\d{2}-\d{2} 18:00:00$/);
+  const days = (Date.parse("2026-03-01T09:30:00.123Z") - Date.parse(u.created_at)) / 86_400_000;
+  assert.ok(Number.isInteger(days) && days >= 30 && days <= 395, String(days));
+  assert.equal(Date.parse(`${o.placed_at.replace(" ", "T")}Z`) - Date.parse(u.created_at),
+    Date.parse("2026-03-03T18:00:00Z") - Date.parse("2026-03-01T09:30:00.123Z"), "intervals between rows kept");
+  assert.equal(m.maskRow(FULL, { user_id: "7" }, { table: "orders" }).user_id, String(u.id), "a digit string stays digits and joins");
+  assert.equal(m.maskRow(FULL, { placed_at: "1 March" }, { table: "orders" }).placed_at, null, "unreadable: dropped, never kept");
+  const other = createMasker(fullRegisters(), { plan: FULL_PLAN() }).maskRow(FULL, { id: 7 }, { table: "users" });
+  assert.notEqual(other.id, u.id, "keyed per run");
+});
+
+test("T06 masked rows load back into the original SQLite schema with its constraints, and joins still match", { skip: !sqlite && "node:sqlite not available" }, () => {
+  const src = new sqlite.DatabaseSync(":memory:");
+  src.exec(`PRAGMA foreign_keys = ON; ${SCHEMA}`);
+  const users = [[1, "asha@gmail.com", "active", "2026-01-10T10:00:00Z"], [2, "ravi@yahoo.co.in", "closed", "2026-02-11T11:00:00Z"]];
+  const orders = [[10, 1, "2026-01-12", 100], [11, 1, "2026-01-15", 250], [12, 2, "2026-02-20", 75]];
+  for (const u of users) src.prepare("INSERT INTO users VALUES (?, ?, ?, ?)").run(...u);
+  for (const o of orders) src.prepare("INSERT INTO orders VALUES (?, ?, ?, ?)").run(...o);
+  const m = createMasker(fullRegisters(), { plan: FULL_PLAN() });
+  const dst = new sqlite.DatabaseSync(":memory:");
+  dst.exec(`PRAGMA foreign_keys = ON; ${SCHEMA}`);
+  for (const table of ["users", "orders"]) {
+    for (const r of src.prepare(`SELECT * FROM ${table}`).all()) {
+      const masked = m.maskRow(FULL, { ...r }, { table });
+      const cols = Object.keys(masked);
+      dst.prepare(`INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...cols.map((c) => masked[c]));
+    }
+  }
+  m.close();
+  const join = (db) => db.prepare("SELECT u.status, count(*) AS n, sum(o.total) AS total FROM orders o JOIN users u ON u.id = o.user_id GROUP BY u.status ORDER BY u.status").all()
+    .map((r) => ({ ...r }));
+  assert.deepEqual(join(dst), join(src));
+  assert.equal(dst.prepare("SELECT count(*) AS n FROM users WHERE email LIKE '%@example.test'").get().n, 2);
+  assert.equal(scanRows(dst.prepare("SELECT * FROM users").all().map((r) => ({ ...r }))).length, 0);
 });
 
 test("T05 masking is a keyed HMAC with a per-run key: stable within a run, different across runs, no plain hash or base64, key destroyed", () => {
@@ -210,6 +292,21 @@ test("T08 free text and uploaded files are replaced by placeholders, whatever th
 });
 
 // ---- Start-up guard ---------------------------------------------------------------------------------------------
+
+test("T09 a production key loaded under a non-prod name is caught by its fingerprint; a same-named non-prod key passes", async () => {
+  const { clockSource, alertSink } = setup();
+  const prodMaterial = "ab".repeat(32);
+  const g = createNonProdGuard({ clockSource, alertSink }, { ...guardOptions, productionKeyFingerprints: [keyFingerprint(prodMaterial)] });
+  const err = await g.check({ environment: "qa", outbound: "sink", keyIds: { fieldEncryption: "field-key" },
+    keyFingerprints: { fieldEncryption: keyFingerprint(Buffer.from(prodMaterial, "hex")) } }).catch((e) => e);
+  assert.deepEqual([err.code, err.problems], ["nonprod_unsafe", ["keyFingerprints.fieldEncryption: production key material"]]);
+  const ok = await g.check({ environment: "qa", outbound: "sink", keyIds: { fieldEncryption: "field-key" },
+    keyFingerprints: { fieldEncryption: keyFingerprint("cd".repeat(32)) } });
+  assert.equal(ok.treatAsProduction, false);
+  assert.match(keyFingerprint(prodMaterial), /^kfp1:[A-Za-z0-9_-]{22}$/);
+  assert.ok(!keyFingerprint(prodMaterial).includes(prodMaterial.slice(0, 8)));
+  assert.throws(() => createNonProdGuard({ clockSource, alertSink }, { ...guardOptions, productionKeyFingerprints: [prodMaterial] }), /never key material/);
+});
 
 test("T09 a non-production deployment holding a production key id refuses to start", async () => {
   const { clockSource, alertSink, alerts } = setup();

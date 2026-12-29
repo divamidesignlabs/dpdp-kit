@@ -2,14 +2,15 @@
 // Run: node --test skill/utilities/guardian/guardian.test.mjs
 // Host-tested: T01 (rendered sign-up screen and copy review), T11 (examine subjectProfile on accounts and dependants;
 // the unit part is below), T12 and T15 (04's purpose check), T13's network capture (the unit part is allowsTrackers),
-// T16 (D4 answer) and T17 (s.9(2) product review records).
+// T16 (D4 answer) and T17 (s.9(2) product review records). T18's "no mode" case is a kit unit test only: in a
+// TypeScript host the `mode` option is required by the types, so it cannot be left out.
 // Every test runs on the real audit recorder (13) with its DEFAULT options; the guard (07), registers (27) and
 // consent store and capture (02) are the real utilities where this control meets them.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  GuardianError, PARENT_METHODS, adultOn, childDataRecipients, createGuardian, createMemoryOrderAdapter, isChildOn, toHttp,
+  GuardianError, PARENT_METHODS, adultOn, childDataRecipients, createGuardian, createMemoryOrderAdapter, guardianConsentGuard, isChildOn, toHttp,
 } from "./guardian.mjs";
 import { createAuditRecorder, createMemoryAdapter as createAuditAdapter } from "../audit/audit.mjs";
 import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "../access/access.mjs";
@@ -43,8 +44,10 @@ const REGISTERS = {
 };
 const CATALOGUE = {
   version: "2026-12-29",
-  permissions: { "consent:write": { self: true, event: null }, "guardian:review": { event: null } },
-  roles: { parent: { permissions: ["consent:write"] }, "guardian-reviewer": { permissions: ["guardian:review"] } },
+  permissions: { "consent:write": { self: true, event: null }, "consent:read": { self: true, event: null },
+    "guardian:review": { event: null }, "guardian:submit": { event: null } },
+  roles: { parent: { permissions: ["consent:write"] }, "guardian-reviewer": { permissions: ["guardian:review"] },
+    "guardian-desk": { permissions: ["guardian:submit"] } },
 };
 const PROFILES = {
   "child-1": { isChild: true, guardianSubjectId: "parent-1" },
@@ -52,6 +55,9 @@ const PROFILES = {
   "ward-1": { guardedAdult: true, guardianSubjectId: "guard-1" },
   "parent-1": { isChild: false }, "guard-1": { isChild: false }, "adult-1": { isChild: false }, "teen-1": { isChild: true },
   "orphan-1": { isChild: true, guardianSubjectId: "teen-1" },
+  // No parent role in 07 for these two: guardianConsentGuard alone lets them act for their own ward.
+  "child-3": { isChild: true, guardianSubjectId: "parent-2" }, "parent-2": { isChild: false },
+  "ward-2": { guardedAdult: true, guardianSubjectId: "guard-2" }, "guard-2": { isChild: false },
 };
 const rejectsWith = (p, status, code) => assert.rejects(p, (e) => e.status === status && (!code || e.code === code));
 const within = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("no answer within 2 s: deadlock?")), 2000).unref())]);
@@ -66,8 +72,9 @@ function setup({ mode = "children", profiles = PROFILES, ageChecks = {}, options
   const auditRecorder = createAuditRecorder({ adapter: auditAdapter, clockSource, alertSink });          // 13 defaults
   const registers = loadRegisters(REGISTERS);
   const roleStore = createMemoryRoleStore({
-    actors: { "parent-1": "user", "guard-1": "user", "teen-1": "user", "child-1": "user", "rev-1": "staff", "staff-2": "staff" },
-    assignments: [["parent-1", "parent"], ["guard-1", "parent"], ["rev-1", "guardian-reviewer"]],
+    actors: { "parent-1": "user", "guard-1": "user", "teen-1": "user", "child-1": "user", "rev-1": "staff", "staff-2": "staff",
+      "parent-2": "user", "guard-2": "user", "desk-1": "staff" },
+    assignments: [["parent-1", "parent"], ["guard-1", "parent"], ["rev-1", "guardian-reviewer"], ["desk-1", "guardian-desk"]],
   });
   const authorizationGuard = createAuthorizationGuard({ catalogue: loadCatalogue(CATALOGUE), roleStore, auditRecorder, alertSink,
     clockSource, securityPurposeId: "security-monitoring", purposeRegister: registers.purposeRegister });
@@ -178,7 +185,7 @@ test("T06 a guardian of a person with disability needs an order from a court, de
   await rejectsWith(d.g.submitOrder(ctxOf("guard-1"), { subjectId: "ward-1", appointedBy: "family", orderRef: "x", issuer: "y" }), 400, "bad_input");
   await rejectsWith(d.g.submitOrder(ctxOf("guard-1"), { subjectId: "ward-1", appointedBy: "court", orderRef: "x".repeat(129), issuer: "y" }), 400, "bad_input");
   const { body } = await d.g.submitOrder(ctxOf("guard-1"), { subjectId: "ward-1", appointedBy: "court", orderRef: "GO-2026-14",
-    issuer: "District Court, Pune", status: "approved", reviewedBy: "guard-1", guardianId: "rev-1" });   // client values ignored
+    issuer: "District Court, Pune", status: "approved", reviewedBy: "guard-1" });                         // client values ignored
   assert.deepEqual([d.adapter._rows()[0].status, d.adapter._rows()[0].reviewedBy, d.adapter._rows()[0].guardianId], ["pending", null, "guard-1"]);
   await rejectsWith(v(), 403, "order_not_approved");                                                      // pending is not enough
   await rejectsWith(d.g.reviewOrder(ctxOf("staff-2", "staff"), body.orderId, { decision: "approved" }), 403);   // no guardian:review
@@ -188,6 +195,41 @@ test("T06 a guardian of a person with disability needs an order from a court, de
   await rejectsWith(d.g.reviewOrder(ctxOf("rev-1", "staff"), body.orderId, { decision: "approved" }), 409, "already_reviewed");
   assert.deepEqual({ ...(await v()) }, { guardianSubjectId: "guard-1", verificationMethod: "guardian_order", verificationRef: body.orderId,
     verifiedBy: "rev-1", subjectId: "ward-1" });
+});
+
+test("T06 an order is submitted by the guardian it names, or by staff holding guardian:submit; anyone else is refused", async () => {
+  const d = setup();
+  const order = { subjectId: "ward-1", appointedBy: "court", orderRef: "GO-7", issuer: "Court" };
+  await rejectsWith(d.g.submitOrder(ctxOf("parent-1"), { ...order, guardianId: "guard-1" }), 403);         // not her, no guardian:submit
+  await rejectsWith(d.g.submitOrder(ctxOf("staff-2", "staff"), { ...order, guardianId: "guard-1" }), 403);
+  assert.equal(d.adapter._rows().length, 0);
+  await d.g.submitOrder(ctxOf("desk-1", "staff"), { ...order, guardianId: "guard-1" });                   // staff-assisted
+  await d.g.submitOrder(ctxOf("guard-1"), { ...order, guardianId: "guard-1" });                           // self, named
+  assert.deepEqual(d.adapter._rows().map((r) => r.guardianId), ["guard-1", "guard-1"]);
+  assert.deepEqual(d.records("data.create").map((r) => [r.actorId, r.subjectId]), [["desk-1", "ward-1"], ["guard-1", "ward-1"]]);
+});
+
+test("T05 guardianConsentGuard: consent:write and consent:read only for the person's own ward; everything else goes to 07", async () => {
+  const d = setup({ ageChecks: { "parent-2:held_details": { adult: true, ref: "kyc-2" } } });
+  const guard = guardianConsentGuard(d.authorizationGuard, { subjectProfile: d.all.subjectProfile, adapter: d.adapter });
+  assert.equal((await guard.require({ id: "parent-2", type: "user" }, "consent:write", "child-3")).guardian, true);
+  assert.equal(await guard.allows("parent-2", "consent:read", "child-3"), true);
+  await rejectsWith(guard.require({ id: "parent-2", type: "user" }, "consent:write", "child-1"), 404);   // ward A's parent, ward B
+  assert.equal(await guard.allows("parent-2", "consent:write", "child-1"), false);
+  await rejectsWith(guard.require({ id: "parent-2", type: "user" }, "guardian:review", "child-3"), 403);  // not a consent permission
+  assert.equal((await guard.require({ id: "rev-1", type: "staff" }, "guardian:review", "ward-1")).allowed, true);   // the real guard
+  assert.equal(await guard.allows("child-1", "consent:write", "child-1"), true);                         // self: the real guard
+  await rejectsWith(guard.require("guard-2", "consent:write", "ward-2"), 404);                            // guarded adult: no order yet
+  const { body } = await d.g.submitOrder(ctxOf("guard-2"), { subjectId: "ward-2", appointedBy: "court", orderRef: "GO-9", issuer: "Court" });
+  await d.g.reviewOrder(ctxOf("rev-1", "staff"), body.orderId, { decision: "approved" });
+  assert.equal((await guard.require("guard-2", "consent:write", "ward-2")).allowed, true);
+  // 02's real capture with the wrapped guard: the parent consents for her child, and is refused for another.
+  const consent = createConsentCapture({ consentStore: d.consentStore, authorizationGuard: guard, auditRecorder: d.all.auditRecorder,
+    clockSource: d.all.clockSource, subjectProfile: d.all.subjectProfile, purposeRegister: d.registers.purposeRegister,
+    noticeRegistry: { current: async (language) => ({ version: "1", hash: "n1", language }) } });
+  const verified = await d.g.guardianVerifier.verify(ctxOf("parent-2"), { subjectId: "child-3", method: "held_details" });
+  assert.deepEqual(await consent.capture(consentSession("child-3", "parent-2"), learning, { guardian: verified }), { status: 201, body: { saved: 1 } });
+  await rejectsWith(consent.capture(consentSession("child-1", "parent-2"), learning, { guardian: verified }), 404);
 });
 
 test("T06 a guardian cannot review her own order, and a rejected order stays refused", async () => {
