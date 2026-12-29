@@ -85,8 +85,8 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `noticeRegistry` | Versioned, hash-pinned privacy notices and their languages, and the record that a person was shown one (`markShown`; what counts as shown: 01 R23) (owner 01) |
 | `consentStore` | Runtime, append-only, tamper-evident consent records. Fields: subjectId, purposeId, channel, `state` (granted / denied / withdrawn / expired), noticeVersion, noticeHash, language, source (direct / consentManager), consentManagerId, `proxy` (true when staff or a representative captured it, with the actor in `actorId` and `actorType`), at, prevHash and rowHash (keyed chain), and for 32 `guardianSubjectId`, `verificationMethod`, `verificationRef`, `verifiedBy`. Full specification: 02 §6. Owner 02 |
 | `recipientRegister` | Register: processors and other fiduciaries that receive data: what, why, country, contract with security clauses. Owner 27 |
-| `disclosureLog` | Runtime: one row per actual disclosure of a person's data to a recipient (subjectId, recipientId, purposeId, data classes, at, `lawfulRequest` flag for s.11(2), `suppressed` flag for r.23(2)). Written by the purpose check at sharing time (04); read by 18 (which recipients to tell of a correction) and 19. One row shape for both: `DisclosureRow` in `utilities/shared-bindings.d.mts`, with `dataClasses` |
-| `subjectProfile` | Runtime: per-person attributes the controls need: `preferredLanguage` (01), `isChild`, `guardedAdult`, `guardianSubjectId` (32) |
+| `disclosureLog` | Runtime: one row per actual disclosure of a person's data to a recipient (subjectId, recipientId, purposeId, data classes, at, `lawfulRequest` flag for s.11(2), `suppressed` flag for r.23(2)). Written by the purpose check at sharing time (04's `createDisclosureLog`, fed by `purposeCheck.disclose`); read by 18 (which recipients to tell of a correction), 19 and 30 (a suppressed row holds a breach notice). One row shape for both: `DisclosureRow` in `utilities/shared-bindings.d.mts`, with `dataClasses` |
+| `subjectProfile` | Runtime: per-person attributes the controls need: `preferredLanguage` (01); `isChild` (a boolean on every profile: 04 and 32 refuse an unknown value, 30 tells the guardian on file too), `adultOn` (the 18th birthday, never the date of birth), `guardedAdult`, `guardianSubjectId` (32); `registeredChannels` (the channels the person registered, primary first; 30) |
 | `retentionSchedule` | Register: retention per data class (owner 17) and per log type (owner 15): legal minimum, ceiling, owner |
 | `erasureQueue` | Hand-over to 17: an erasure job per subject, data class and trigger. 17 applies holds and the r.8(3) minimum, and closes the 31 row a job carries |
 | `legalHoldRegister` | Runtime: holds per subject and ONE data class that block erasure, with reason and end date (owner 17) |
@@ -99,7 +99,22 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `correctionFieldRules` | Register: per correctable field, its route (direct or review), validation, reviewers, evidence and key ID; covers every `dataInventory` field (owner 18) |
 | `correctionStore` | Runtime: corrected values in every inventory copy, pending reviews, append-only encrypted history, propagation results (owner 18) |
 | `notifier` | Sends email, SMS or in-app messages through a registered channel, in `subjectProfile.preferredLanguage` |
-| `guardianVerifier` | Checks a parent (r.10) or lawful guardian (r.11) before consent is recorded (owner 32; 02 uses it) |
+| `guardianVerifier` | Checks a parent (r.10) or lawful guardian (r.11) before consent is recorded (owner 32; 02 uses it). Its result is `GuardianVerification` in `utilities/shared-bindings.d.mts` |
+| `ageVerifier` | Host check that a parent is an identifiable adult (r.10(1)): held details, provided details or a virtual token such as DigiLocker; never stores the proof (used by 32) |
+| `flowPurposeMap` | Register: each route, job or send (a flow) with its ONE purpose, the 07 permission that runs it and the data classes it uses; staff reports name a purpose per reason (owner 04) |
+| `objectionRegister` | Runtime: objections to s.7(a) uses, per person and purpose; `has(subjectId, purposeId)` (owner 04; 27's `groundFor` reads it) |
+| `purposeCheck` | The one server-side purpose check before every use or disclosure; writes `disclosureLog` (owner 04) |
+| `fieldAllowList` | Register: the field list of every write, response per caller, outbound payload and stored snapshot, checked against `dataInventory` (owner 05) |
+| `fieldCipher` | Field-level encryption of the D3 high-risk classes in the kit's sealed `v1:` format, keys from `secretStore`; opens only for a purpose, audited (owner 05) |
+| `nonProdEnvironments` | The non-production environments, how each is filled (synthetic or masked) and any D3 exception (owner 28) |
+| `maskingTool` | The masking job that runs inside production (SQL, PostgreSQL Anonymizer, a tool, or 28's masker) (owner 28) |
+| `seedDataSource` | Factories that produce synthetic seed data with the D5 values (owner 28) |
+| `refreshProcedure` | The documented refresh: snapshot, mask, delete the unmasked copy, move, re-encrypt, scan, record (owner 28) |
+| `piiScanner` | Scans fixtures, seeds and non-prod copies for real-looking personal data; hits carry kind and position, never the value (owner 28) |
+| `storeScanners` | One query per store in `dataInventory` that finds the people with data in given classes and a time window (owner 30) |
+| `breachTemplates` | Register: the approved, versioned breach notice templates per language (owner 30) |
+| `auditLogReader` | Reads 13's records to narrow a breach's affected set; only narrows, never adds (owner 30) |
+| `incidentRegister` | Runtime: 30's part of an incident (scope, affected-set query, approvals, deliveries); 36 owns the rest (owner 30) |
 | `processorNotifier` | Tells processors to stop processing, restrict, erase or correct, and returns their confirmation (03, 17, 18). One object, typed once as `ProcessorNotifier` in `utilities/shared-bindings.d.mts`; each utility uses only its methods. `correct` goes to every recipient of the class, other fiduciaries too |
 | `authorizationGuard` | Server-side permission and scope check (owner 07) |
 | `permissionCatalogue` | Register: versioned permission catalogue and role matrix (owner 07) |
@@ -177,7 +192,25 @@ Use these exact signatures so the same call reads the same everywhere:
 - `purposeRegister.get(purposeId)`, `.list(filter?)`, `.classesOnlyFor(subjectId, purposeId)`. The last returns the
   data classes used by no other purpose this person still has a ground for; the app supplies
   `groundFor(subjectId, purposeId)` when loading the registers (see 27).
-- `disclosureLog.record(row)`, `.forSubject(subjectId)`.
+- `disclosureLog.record(row, { onRecorded? }?)` (04's writer; `onRecorded(tx, saved)` runs inside its transaction),
+  `.forSubject(subjectId)` (18, 19, 30). 04's `createDisclosureLog` is the one log; `purposeCheck.disclose` writes it.
+- `purposeCheck.check(actor, flowId, { subjectId, dataClasses?, reason? })` before every use and
+  `.disclose(actor, flowId, { subjectId, recipientId, dataClasses?, reason?, lawfulRequest?, suppressed? })` before
+  every send; every purpose refusal is the same 403 `purpose_denied` body and a `purpose.denied` record (owner 04).
+- `objectionRegister.has(subjectId, purposeId)`; `objections.object(session, { purposeId }, { rightsRequestId? }?)`
+  needs `consent:write`, the same permission as giving a consent; a desk-routed objection passes its 31 row (owner 04).
+- `fieldAllowList.bind(name, body)` (400 on any unlisted field), `.shape(name, record)`, `.check(name, payload)` →
+  `{ ok, extra }`, `.classesOf(name)` (owner 05).
+- `fieldCipher.seal({ store, subjectId }, record)` **before** the transaction that stores the row; `.open(ctx, { store,
+  subjectId, purposeId, rightsRequestId?, resourceType?, resourceId? }, record, fields)` **after** the read, outside
+  any transaction: it writes `data.read` with `dataClasses` and `onFailure: "closed"` before returning plaintext. A
+  purpose in its `rightsPurposeIds` (the rights desk: 18, 19) opens any high-risk class with a `rightsRequestId`
+  (owner 05).
+- `guardianVerifier.verify(ctx, { subjectId, method, proof? })` returns `{ guardianSubjectId, verificationMethod,
+  verificationRef, verifiedBy, subjectId }`; `ctx.actorId` is the parent or guardian. 02's capture refuses it (403
+  `guardian_mismatch`) unless `guardianSubjectId` is the person acting and `subjectId` is the consent subject (owner 32).
+- `ageVerifier.verify({ subjectId, method, proof? })` returns `{ adult, ref?, verifiedBy? }`; `subjectId` is the
+  parent (32).
 - `subjectProfile.get(subjectId)`.
 - `requestRegister.open(input, ctx?, { verified?, onVerified? }?)` returns a `requestId`; `input` is `{ type, subjectId,
   channel, idempotencyKey?, consentManagerId?, nomineeId? }`. `channel` is one of the D3 intake channels, by default
@@ -223,7 +256,8 @@ Use these exact signatures so the same call reads the same everywhere:
   may name `policy: { signedIn, signedOut }`, `eventType` and `resourceType`; `eventTypeFor(method)` is the default
   refusal event. An optional `policyStore` (`load()`, `save(name, policy)`) keeps `configure` changes for every
   instance (owner 12).
-- `notifier.send(subjectId, templateId, data, { channels? })`.
+- `notifier.send(subjectId, templateId, data, { channels? })`. It may return `{ status?, ok?, ref? }`: a throw, `ok:
+  false` or `status: "failed"` is a failed send (30 records it and tries the next channel).
 - `contactSource.current()` returns `{ role, name, email, phone?, address?, isDpo }`; `email` is required, and every
   copy (notice, acknowledgement, reply, export) takes only these fields (owner 20). **Migrating from batch 1:** a host
   that bound a `{ name, email }` contact for 01 or 02 adds `role` and `isDpo` (and `phone`/`address` if published);
@@ -284,7 +318,11 @@ code, never from error text (`FAILURE_CATEGORIES` in `utilities/attempts/`): `ba
 `outcome: failure` (`outcomeFor` in `utilities/attempts/`; 12 and 31 use the same). Authorisation refusals
 use 07's finer categories, which refine `forbidden`: `no_permission`, `out_of_scope`, `unknown_permission`,
 `unknown_actor`, `check_error`. CSRF refusals use 10's `csrf_origin`, `csrf_origin_missing`, `csrf_token_missing`,
-`csrf_token_mismatch`, `csrf_no_session_token`.
+`csrf_token_mismatch`, `csrf_no_session_token`. Purpose refusals (`purpose.denied`, outcome `denied`) use 04's
+`DENIAL_CATEGORIES`: `unclassified_flow`, `reason_missing`, `reason_not_permitted`, `class_outside_purpose`,
+`ground_undecided`, `ground_basis_missing`, `not_a_disclosure`, `recipient_not_allowed`, `recipient_class`,
+`no_permission`, `no_consent`, `objected`, `child_restricted`, `check_error`. A breach notice that could not be
+delivered on a channel (`breach.notice.sent`, outcome `failure`) is `delivery_failed` (30).
 
 **Alert names (batch 3).** Raised through `alertSink.raise(name, details)`; thresholds and routing: see 16.
 - 09: `session-store-unavailable`, `session-timeout-provisional`.
@@ -293,12 +331,28 @@ use 07's finer categories, which refine `forbidden`: `no_permission`, `out_of_sc
   `rate-limit-audit-failed`, `account-notice-failed`, `captcha-not-bound`, `rate-limit-policy-store-failed`.
 - 14: `attempt-event-buffered`, `attempt-event-lost`, `attempt-identifier-unhashed`.
 
+**Alert names (batch 4).**
+- 04: `purpose-check-undecided`, `purpose-flow-unclassified`, `objection-processor-unconfirmed`,
+  `objection-handover-failed`.
+- 05: `field-cipher-no-high-risk`, `field-cipher-undecryptable`, `field-cipher-plaintext`.
+- 28: `nonprod-unsafe-start`, `nonprod-real-data-exception`.
+- 30: `breach-deadline-provisional`, `breach-notice-overdue`, `breach-delivery-failed`, `breach-delivery-unrecorded`,
+  `breach-guardian-missing`, `breach-notice-held`, `breach-narrowing-failed`, `breach-scope-unresolved`.
+- 32: `child-profile-in-adults-only-mode`.
+
 **Notifier templates (batch 3).** `account-locked` (data `{ lockedUntil }`) and `account-unlocked` (12), sent to the
 account holder on a registered channel; each carries the recovery path.
 
 **Permissions hosts add to 07's catalogue (batch 3).** Each with `event: null`, because the utility writes its own
 record: `account:unlock` (12, staff unlock), `rate-limit:configure` (12, limit changes), `session:terminate` (09,
 staff ending another person's session).
+
+**Permissions hosts add to 07's catalogue (batch 4).** Each with `event: null`: `nonprod-refresh:record` and
+`nonprod-refresh:approve` (28; the approver is never the operator), `breach:manage`, `breach:approve` (the D1 role
+only) and `breach:report` (30), `guardian:review` (32, staff reviewing guardian orders). A parent consenting for a
+child needs a role that grants `consent:write` on a subject other than herself; 32's link check
+(`subjectProfile.guardianSubjectId`) is what limits it to her own dependants. 28's refresh record is a `data.create`
+with `resourceType: "nonprod-refresh"` (no event type of its own).
 
 Retired names (do not use): `noticeStore`, `purposeCatalog`, `captchaGuard`, `keyStore`, `recipientRegistry`,
 `sharedWithSources`, `thirdPartyRecipients`, `personalDataSources`, `dataInventoryRegistry`, `piiFieldList`,

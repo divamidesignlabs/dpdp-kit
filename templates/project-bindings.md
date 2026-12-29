@@ -38,6 +38,21 @@ Verified against: <branch>, <date>
 | `correctionStore` | |
 | `notifier` | |
 | `guardianVerifier` | |
+| `ageVerifier` | |
+| `flowPurposeMap` | |
+| `objectionRegister` | |
+| `purposeCheck` | |
+| `fieldAllowList` | |
+| `fieldCipher` | |
+| `nonProdEnvironments` | |
+| `maskingTool` | |
+| `seedDataSource` | |
+| `refreshProcedure` | |
+| `piiScanner` | |
+| `storeScanners` | |
+| `breachTemplates` | |
+| `auditLogReader` | |
+| `incidentRegister` | |
 | `processorNotifier` | |
 | `authorizationGuard` | |
 | `permissionCatalogue` | |
@@ -147,13 +162,8 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `purposeRegister`, `consentStore`, `subjectProfile`, `disclosureLog`, `recipientRegister`, `processorNotifier`, `authorizationGuard`, `erasureQueue`, `auditRecorder`, `alertSink`, `clockSource`
+Shared: `purposeRegister`, `flowPurposeMap`, `purposeCheck`, `consentStore`, `objectionRegister`, `subjectProfile`, `disclosureLog`, `recipientRegister`, `processorNotifier`, `authorizationGuard`, `erasureQueue`, `auditRecorder`, `alertSink`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `flowPurposeMap` | |
-| `purposeCheck` | |
-| `objectionRegister` | |
 
 Decisions:
 - D1 Grain of a purpose: 
@@ -172,17 +182,13 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `dataInventory`, `purposeRegister`, `retentionSchedule`, `secretStore`, `redactionFilter`, `erasureQueue`, `auditRecorder`
+Shared: `dataInventory`, `purposeRegister`, `recipientRegister`, `retentionSchedule`, `fieldAllowList`, `fieldCipher`, `secretStore`, `redactionFilter`, `erasureQueue`, `auditRecorder`, `alertSink`
 
-| Binding | Use in this repo |
-|---|---|
-| `fieldAllowList` | |
-| `fieldCipher` | |
 
 Decisions:
-- D1 Who signs off "necessary": 
-- D2 Doubtful fields: 
-- D3 High-risk fields: 
+- D1 Who signs off "necessary"?: 
+- D2 Doubtful fields (for example date of birth, gender, salary, government ID): 
+- D3 Which fields are high-risk?: 
 - D4 Field encryption method: 
 - D5 Stored request snapshots and raw partner responses: 
 - D6 Unknown input fields: 
@@ -715,27 +721,19 @@ Gaps:
 
 ## 28 Mask PII Outside Production
 
-Applies when: Always.
-
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `dataInventory`, `secretStore`
+Shared: `nonProdEnvironments`, `dataInventory`, `maskingTool`, `seedDataSource`, `refreshProcedure`, `piiScanner`, `secretStore`, `authorizationGuard`, `auditRecorder`, `alertSink`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `nonProdEnvironments` | |
-| `maskingTool` | |
-| `seedDataSource` | |
-| `refreshProcedure` | |
-| `piiScanner` | |
 
 Decisions:
-- D1 Synthetic or masked copy: 
-- D2 Who approves a masked refresh: 
-- D3 Real data in a non-prod environment: 
+- D1 Synthetic or masked copy?: 
+- D2 Who approves a masked refresh?: 
+- D3 Can a non-prod environment hold real data?: 
 - D4 Sample size for checks: 
+- D5 Which values mark data as synthetic?: 
 
 Gaps:
 
@@ -766,22 +764,18 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `dataInventory`, `subjectProfile`, `disclosureLog`, `notifier`, `contactSource`, `auditRecorder`, `clockSource`
+Shared: `dataInventory`, `storeScanners`, `auditLogReader`, `subjectProfile`, `disclosureLog`, `incidentRegister`, `breachTemplates`, `notifier`, `contactSource`, `requestRegister`, `authorizationGuard`, `auditRecorder`, `alertSink`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `auditLogReader` | |
-| `incidentRegister` | |
-| `breachTemplates` | |
 
 Decisions:
-- D1 Who approves sending: 
-- D2 Channels: 
-- D3 Uncertain scope: 
-- D4 Languages: 
-- D5 Child and guarded-person records: 
-- D6 Follow-up notices: 
-- D7 Dry-run frequency: 
+- D1 Who approves sending?: 
+- D2 Which channels?: 
+- D3 Uncertain scope?: 
+- D4 Languages?: 
+- D5 Child and guarded-person records?: 
+- D6 Follow-up notices?: 
+- D7 Dry-run frequency?: 
+- D8 Target time from awareness to the first notice?: 
 
 Gaps:
 
@@ -809,23 +803,24 @@ Gaps:
 
 ## 32 Protect Children's Data
 
-Applies when: The product can collect data about anyone under 18 (including dependants an adult adds) or about a person with disability who has a lawful guardian. Otherwise N/A, with the reason recorded.
+Applies when: The product can collect data about anyone under 18 (including dependants an adult adds) or about a person with disability who has a lawful guardian
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `guardianVerifier`, `subjectProfile`, `consentStore`, `purposeRegister`, `dataInventory`, `recipientRegister`, `auditRecorder`
+Shared: `guardianVerifier`, `ageVerifier`, `subjectProfile`, `consentStore`, `purposeRegister`, `dataInventory`, `recipientRegister`, `authorizationGuard`, `auditRecorder`, `alertSink`, `clockSource`
 
 
 Decisions:
-- D1 How age is established: 
+- D1 How is age established?: 
 - D2 Parent verification method: 
 - D3 Guardian proof: 
-- D4 Fourth Schedule exemption: 
-- D5 Child declares and no parent consents: 
+- D4 Fourth Schedule exemption (s.9(1) and s.9(3) do not apply, within the condition): 
+- D5 A child declares and no parent consents: 
 - D6 Turning 18: 
-- D7 Dependants added by a parent: 
+- D7 Dependants added by a parent (an employee or account holder adds a child): 
+- D8 Who is the product for?: 
 
 Gaps:
 
@@ -914,12 +909,11 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `recipientRegister`, `clockSource`, `alertSink`, `findingTracker`
+Shared: `incidentRegister`, `recipientRegister`, `clockSource`, `alertSink`, `findingTracker`
 
 | Binding | Use in this repo |
 |---|---|
 | `incidentRunbook` | |
-| `incidentRegister` | |
 | `certInContact` | |
 | `forensicPartner` | |
 | `drillRecord` | |

@@ -153,7 +153,7 @@ handling the request.
 | `correction` | 18 | Queue it for the desk: staff call `corrections.submit(session, body, { rightsRequestId: row.requestId })` with the fields the person named |
 | `erasure` | 17 | `erasureQueue.request({ subjectId: row.subjectId, classIds, trigger: "request", requestId: row.requestId })`; `classIds` from `purposeRegister.classesOnlyFor(subjectId, purposeId)` per consent or s.7(a) purpose (s.12(3)). 17 closes the row |
 | `withdrawal` | 03 | `withdrawal.withdrawAll(personSession, { rightsRequestId: row.requestId })`, or `withdraw` for the named item |
-| `objection` | 04 | The purpose check of 04; then close the row here |
+| `objection` | 04 | `objections.object(personSession, { purposeId }, { rightsRequestId: row.requestId })` for the s.7(a) purpose the person named (the id goes on `objection.received`); then the desk closes the row: `requestRegister.close(row.requestId, "fulfilled", {}, ctx)` |
 | `grievance`, `nomination`, `nominee_action` | The desk | Handled and closed here |
 
 ```js

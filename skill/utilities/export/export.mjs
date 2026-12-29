@@ -143,7 +143,7 @@ const inScope = (scope) => (p) => scope === "all" || p.ground === "consent" || p
 export async function buildAccessSummary(deps, subjectId, options = {}) {
   const { dataInventory, purposeRegister, recipientRegister, disclosureLog, contactSource, storeReaders } = deps;
   const { scope = "all", dateOnlyFields = {}, excludeFields = {}, ciphertextCheck = looksLikeCiphertext,
-    exportId = randomUUID(), generatedAt = new Date().toISOString() } = options;
+    exportId = randomUUID(), generatedAt = new Date().toISOString(), readerContext } = options;
   if (!SCOPES.includes(scope)) throw new Error(`scope must be one of ${SCOPES.join(", ")} (D1)`);
   if (typeof subjectId !== "string" || !subjectId) throw new ExportError(401, "unauthenticated", "sign in first");
   const keep = inScope(scope);
@@ -167,7 +167,7 @@ export async function buildAccessSummary(deps, subjectId, options = {}) {
     const fields = Object.keys(fieldClasses);
     if (!fields.length) continue;
     if (!Object.hasOwn(storeReaders, store)) throw fail("reader_missing", `no reader for store ${store}: its data would be left out`);
-    const read = (await storeReaders[store](subjectId, fields)) ?? [];
+    const read = (await storeReaders[store](subjectId, fields, readerContext)) ?? [];                  // 05: who reads, for which row
     const records = read.map((rec) => {
       const status = rec?.status ?? "active";
       if (!RECORD_STATUSES.includes(status)) throw fail("bad_status", `${store}: unknown record status`);
@@ -389,7 +389,8 @@ export function createAccessExport(deps, options = {}) {
     let tokenHash = null;
     try {
       summary = await buildAccessSummary(deps, subjectId, { scope, dateOnlyFields, excludeFields, ciphertextCheck, exportId,
-        generatedAt: clockSource.now().toISOString() });
+        generatedAt: clockSource.now().toISOString(),
+        readerContext: Object.freeze({ ...actorCtx, purposeId, rightsRequestId: linked }) });   // a reader opens 05's sealed fields with it
       const file = await render(summary);
       const filename = `personal-data-${exportId}.${file.extension}`;                                   // no personal data
       let link = null;

@@ -10,6 +10,7 @@ import { createAuditRecorder, createMemoryAdapter as createAuditAdapter } from "
 import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "../access/access.mjs";
 import { loadRegisters } from "../registers/registers.mjs";
 import { createMemoryAdapter as createRequestAdapter, createRequestRegister } from "../requests/requests.mjs";
+import { createFieldCipher, isSealedValue } from "../minimise/minimise.mjs";
 import {
   ALERTS, TEMPLATES, UNREADABLE, createCorrections, createMemoryCorrectionStore, keyBytes, loadFieldRules, toHttp,
 } from "./corrections.mjs";
@@ -303,6 +304,33 @@ test("T12 secretStore is read before the store transaction opens, never inside i
   await within(a.submit(self(), change("email", "asha@new.example")));                               // review: sealed values
   assert.equal((await within(a.review(reviewer("r1"), "rr-1", { decision: "approve" }))).body.outcome, "fulfilled");
   assert.deepEqual([a.correctionStore.value("main", "u1", "displayName"), a.correctionStore.value("main", "u1", "email")], ["Asha Kumar", "asha@new.example"]);
+});
+
+test("T12 a value for a 05 high-risk field is sealed before the transaction (one shared connection) and stored sealed in every copy", async () => {
+  const within = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("no answer within 2 s: deadlock?")), 2000).unref())]);
+  const a = app({ sharedConnection: true });
+  const cipherKeys = { read: async (name) => { await a.deps.secretStore.read(KEY_ID); return name === "field-key-name" ? "cd".repeat(32) : undefined; } };
+  const fieldCipher = createFieldCipher({ dataInventory: loadRegisters(REGISTERS).dataInventory, secretStore: cipherKeys,
+    auditRecorder: a.deps.auditRecorder, alertSink: a.deps.alertSink }, { highRiskClasses: { "profile.name": "field-key-name", "contact.email": "field-key-name" }, rightsPurposeIds: [RIGHTS] });
+  const c = createCorrections({ ...a.deps, fieldCipher }, { purposeId: RIGHTS, evidenceClassId: "identity.dob" });
+  await within(c.submit(self(), change("displayName", "Asha Kumar")));                                // direct
+  for (const name of ["main", "search-index"]) {
+    const v = a.correctionStore.value(name, "u1", "displayName");
+    assert.ok(isSealedValue(v), `${name} holds a sealed value`);
+    const opened = await fieldCipher.open({ actorId: "u1", actorType: "user" }, { store: name, subjectId: "u1", purposeId: "learner-support" },
+      { displayName: v }, ["displayName"]);
+    assert.equal(opened.displayName, "Asha Kumar");
+  }
+  assert.equal(a.correctionStore.value("main", "u1", "city"), null);
+  await within(c.submit(self(), change("city", "Pune")));                                             // not high-risk: stored as is
+  assert.equal(a.correctionStore.value("main", "u1", "city"), "Pune");
+  await within(c.submit(self(), change("email", "asha@new.example")));                               // reviewed
+  const { reference } = (await within(c.review(reviewer("r1"), "rr-1", { decision: "approve" }))).body;
+  assert.equal(reference, "rr-1");
+  const email = a.correctionStore.value("main", "u1", "email");
+  assert.ok(isSealedValue(email));
+  assert.equal((await fieldCipher.open({ actorId: "u1", actorType: "user" }, { store: "main", subjectId: "u1", purposeId: "learner-support" },
+    { email }, ["email"])).email, "asha@new.example");
 });
 
 test("T12 a failure leaves the value and the history unchanged: history write fails, audit write fails", async () => {

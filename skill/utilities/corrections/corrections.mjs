@@ -231,7 +231,7 @@ export function createCorrections(deps, options = {}) {
   const {
     correctionFieldRules: rules, correctionStore: store, authorizationGuard: guard, auditRecorder, requestRegister, notifier,
     contactSource, clockSource, secretStore, alertSink, rateLimiter, recipientRegister, disclosureLog, processorNotifier,
-    identityVerifier, erasureQueue,
+    identityVerifier, erasureQueue, fieldCipher,
   } = deps ?? {};
   const { purposeId, allowAssisted = true, historyValues = "encrypted", propagateTo = "all", evidenceClassId,
     channel: defaultChannel = "in-app", resourceType = "correction" } = options;
@@ -251,6 +251,8 @@ export function createCorrections(deps, options = {}) {
   if (allowAssisted && typeof requestRegister.verify !== "function")
     throw new Error("D7 needs requestRegister.verify: 31 checks the person at the assisted strength");
   if (ruleList.some((r) => r.evidence) && (!erasureQueue || !evidenceClassId)) throw new Error("D5 evidence needs erasureQueue and options.evidenceClassId");
+  if (fieldCipher && (typeof fieldCipher.seal !== "function" || typeof fieldCipher.isHighRisk !== "function"))
+    throw new Error("fieldCipher must be 05's createFieldCipher(...) (seal, isHighRisk)");
 
   const now = () => clockSource.now().toISOString();
   const traceOf = (s) => Object.fromEntries(["requestId", "sourceAddress"].filter((f) => s[f] != null).map((f) => [f, s[f]]));
@@ -282,20 +284,38 @@ export function createCorrections(deps, options = {}) {
   const historyKeys = (fields) => (historyValues === "encrypted" ? keys(fields.map((f) => rules.get(f).keyId)) : null);
 
   /**
+   * 05: a new value for a high-risk field is sealed with `fieldCipher` BEFORE the transaction opens (it reads
+   * secretStore: rule 9). Returns `store \0 field` -> the sealed value that `writeValue` stores in that copy.
+   */
+  const copyKey = (name, field) => `${name}\u0000${field}`;
+  const sealHighRisk = async (subjectId, items) => {
+    const out = new Map();
+    if (!fieldCipher) return out;
+    for (const it of items)
+      for (const name of rules.get(it.field).stores)
+        if (fieldCipher.isHighRisk(name, it.field))
+          out.set(copyKey(name, it.field), (await fieldCipher.seal({ store: name, subjectId }, { [it.field]: it.value }))[it.field]);
+    return out;
+  };
+
+  /**
    * Value, every inventory copy, history and the data.update event in the caller's transaction (R11, R12, R13). A field
    * the app cannot edit (D2, `editable: false`) is corrected at the source by its owner: it gets a history entry, and
    * no write and no data.update field here. Returns the fields corrected at the source. `k`: the history keys,
    * already read (`historyKeys`), so nothing but the store and the recorder runs inside the transaction.
    */
-  async function writeChanges(tx, { subjectId, requestId, items, requesterId, requesterType, reviewerIds, reason, actorId, actorType, trace, k }) {
+  async function writeChanges(tx, { subjectId, requestId, items, requesterId, requesterType, reviewerIds, reason, actorId, actorType, trace, k, sealed }) {
     const at = now();
     if (historyValues === "encrypted" && items.some((i) => !k?.has(rules.get(i.field).keyId))) throw new Error("history keys must be read before the transaction");
     const atSource = [];
     for (const it of items) {
       const rule = rules.get(it.field);
       const old = await store.readValue(tx, subjectId, it.field);
-      if (rule.editable) for (const name of rule.stores) await store.writeValue(tx, { store: name, subjectId, field: it.field, value: it.value });
-      else atSource.push(it.field);
+      if (rule.editable) for (const name of rule.stores) {
+        const sealedValue = sealed?.get(copyKey(name, it.field));
+        if (fieldCipher?.isHighRisk(name, it.field) && sealedValue === undefined) throw new Error("05 high-risk values must be sealed before the transaction");
+        await store.writeValue(tx, { store: name, subjectId, field: it.field, value: sealedValue === undefined ? it.value : sealedValue });
+      } else atSource.push(it.field);
       const aad = aadOf(subjectId, it.field, requestId, at);
       await store.appendHistory(tx, {
         requestId, subjectId, field: it.field, kind: isEmpty(old) ? "complete" : it.kind,
@@ -401,7 +421,8 @@ export function createCorrections(deps, options = {}) {
 
     if (direct.length) {
       const k = await historyKeys(direct.map((c) => c.field));
-      await store.transaction((tx) => writeChanges(tx, { ...who, items: direct, reviewerIds: [], k }));
+      const sealed = await sealHighRisk(subjectId, direct);                                              // 05, before BEGIN
+      await store.transaction((tx) => writeChanges(tx, { ...who, items: direct, reviewerIds: [], k, sealed }));
     }
     if (review.length) {
       const k = await keys(review.map((c) => rules.get(c.field).keyId));
@@ -442,6 +463,10 @@ export function createCorrections(deps, options = {}) {
     if (!seen) throw refuse(404, "not_found", "no such correction request");
     const sealedKeys = choice.approve ? await keys(seen.changes.map((c) => c.keyId)) : new Map();   // a decline opens nothing
     const histKeys = choice.approve ? await historyKeys(seen.changes.map((c) => c.field)) : null;
+    const sealed = choice.approve && fieldCipher                                                         // 05, before BEGIN
+      ? await sealHighRisk(seen.subjectId, seen.changes.map((c) => ({ field: c.field,
+        value: open(sealedKeys.get(c.keyId), c.value, aadOf(seen.subjectId, c.field, requestId)) })))
+      : null;
     const result = await store.transaction(async (tx) => {
       const p = await store.getPending(requestId, tx);
       if (!p) throw refuse(404, "not_found", "no such correction request");
@@ -464,7 +489,7 @@ export function createCorrections(deps, options = {}) {
       if (toApply.length) {
         if (toApply.some((c) => !sealedKeys.has(c.keyId))) throw new Error("the pending row changed its keys");
         const items = toApply.map((c) => ({ field: c.field, kind: c.kind, value: open(sealedKeys.get(c.keyId), c.value, aadOf(p.subjectId, c.field, requestId)) }));
-        atSource = await writeChanges(tx, { k: histKeys, subjectId: p.subjectId, requestId, items, requesterId: p.requesterId, requesterType: p.requesterType,
+        atSource = await writeChanges(tx, { k: histKeys, sealed, subjectId: p.subjectId, requestId, items, requesterId: p.requesterId, requesterType: p.requesterType,
           reviewerIds: approvers, reason: p.reason, actorId: reviewerId, actorType, trace });
       }
       const status = !toApply.length ? "declined" : toApply.length < fields.length ? "partly_applied" : "applied";

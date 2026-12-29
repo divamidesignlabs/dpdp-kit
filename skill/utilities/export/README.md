@@ -126,7 +126,7 @@ never the value.
 
 ## Store readers
 
-One function per `dataInventory` store: `(subjectId, fields) => [{ data, status? }]`. It selects **only** `fields`, for
+One function per `dataInventory` store: `(subjectId, fields, ctx) => [{ data, status? }]`. It selects **only** `fields`, for
 this person only, through the normal data layer so encrypted fields come back decrypted (R11). D2: return what this
 person supplied, including about dependants; never what others supplied about them.
 
@@ -138,6 +138,23 @@ export const storeReaders = {
     const { rows } = await pool.query(`SELECT ${fields.map(ident).join(", ")}, deleted_at FROM users WHERE id = $1`, [subjectId]);
     return rows.map(({ deleted_at, ...data }) => ({ data: decryptFields(data), status: deleted_at ? "soft_deleted" : "active" }));
   },
+};
+```
+
+**05's sealed high-risk fields** (the `fieldCipher`, `../minimise/README.md`) are the person's own data: open them in
+the reader, or 19 withholds them as reviewer-only like 18's history. The third argument is the reader context
+`{ actorId, actorType, requestId?, sourceAddress?, purposeId, rightsRequestId }` (`ReaderContext`): the actor, 19's
+rights purpose and the 31 row. List that purpose in 05's `rightsPurposeIds`; each open writes its own `data.read`
+naming the row. 18's sealed history sits in other fields and is still withheld.
+
+```js
+storeReaders["postgres-main"] = async (subjectId, fields, ctx) => {
+  const { rows } = await pool.query(`SELECT ${fields.map(ident).join(", ")} FROM users WHERE id = $1`, [subjectId]);
+  const sealed = fieldCipher.highRiskFields("postgres-main").filter((f) => fields.includes(f));
+  return Promise.all(rows.map(async (row) => ({ data: sealed.length && ctx?.rightsRequestId
+    ? await fieldCipher.open(ctx, { store: "postgres-main", subjectId, purposeId: ctx.purposeId,
+        rightsRequestId: ctx.rightsRequestId, resourceType: "access-request" }, row, sealed)
+    : row })));                                               // no 31 row (D6 back-fill): left sealed, so withheld
 };
 ```
 

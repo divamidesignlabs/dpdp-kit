@@ -44,7 +44,7 @@ texts and their legal approval; the notifier and the provider webhook; the plain
 | `dataInventory` | `loadRegisters(...).dataInventory` (27) | `classes()`, `byClass(id)` |
 | `storeScanners` | `{ [storeName]: { subjectsWith({ classIds, from, to }) → { subjectIds, query } } }` | One per store that holds the classes. `query` is the statement text with placeholders, saved on the incident; the parameters are saved beside it. A store with no scanner stops `resolveAffected` (409 and `breach-scope-unresolved`): the kit never guesses that a store is clean |
 | `auditLogReader` | `reach({ incidentId, classIds, stores, from, to, subjectIds }) → { provenNotReached?, confirmedReached?, basis }` | Optional. Built on 13's records (`resolveManifest` for an export's `exportManifestId`). Ids outside the scanned set are ignored; no `basis`, or a throw, keeps everyone in (D3) |
-| `subjectProfile` | `get(subjectId) → { preferredLanguage, isChild, guardedAdult, guardianSubjectId, registeredChannels }` | `registeredChannels`: the channels the person registered, primary first (for example `["email", "sms"]`) |
+| `subjectProfile` | `get(subjectId) → { preferredLanguage, isChild, guardedAdult, guardianSubjectId, registeredChannels }` | `isChild`: a boolean on every profile (32). `registeredChannels`: the channels the person registered, primary first (for example `["email", "sms"]`) |
 | `disclosureLog` | `DisclosureLog` (`shared-bindings.d.mts`) | A row with `suppressed: true` whose `recipientId` is in the incident's `scope.recipientIds` holds that person's notice |
 | `breachTemplates` | `get(templateId, language) → { templateId, language, version, approvedBy, approvedAt, slots }` | Written and approved before any incident (R11) |
 | `notifier` | `send(subjectId, templateId, data, { channels: [channel] })` | One channel per call; the notifier finds the address. A throw, `{ ok: false }` or `{ status: "failed" }` is a failure; `{ status: "delivered", ref }` is recorded as delivered |
@@ -73,7 +73,8 @@ longer on a written request, record that in the runbook (36).
 
 **On doubt it includes, or refuses.** A failing `auditLogReader` keeps everyone in (D3 default; `confirmed-only`
 refuses with 503 instead). A store with no scanner refuses. A child with no guardian on file is still notified and
-`breach-guardian-missing` is raised. A notice that went out but whose record failed returns 503 and
+`breach-guardian-missing` is raised. A profile whose `isChild` is not a boolean is never read as an adult (as in 04
+and 32): the guardian on file is told too, and with none on file it counts in `breach-guardian-missing`. A notice that went out but whose record failed returns 503 and
 `breach-delivery-unrecorded`, and the queued row is resent on the next run: a person may get the notice twice, never
 not at all.
 

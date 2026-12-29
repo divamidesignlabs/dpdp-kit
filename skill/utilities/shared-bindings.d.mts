@@ -1,5 +1,5 @@
 // Shared binding shapes (../reference/conventions.md, "Standard calls"), declared once. Types only: no utility imports
-// anything at run time. 03, 12, 17, 18, 19 and 31 re-export these from their own .d.mts, so a host writes one
+// anything at run time. 02, 03, 12, 17, 18, 19, 31 and 32 re-export these from their own .d.mts, so a host writes one
 // `processorNotifier`, one `disclosureLog` and one `rateLimiter` and passes the same object to each. Copying a utility into a project?
 // Copy this file beside its folder too (the .d.mts files import it as `../shared-bindings.mjs`).
 
@@ -47,8 +47,32 @@ export interface DisclosureRow {
   /** r.23(2): a government direction not to tell the person. Never shown, never counted. */
   suppressed?: boolean;
 }
+/**
+ * The one `disclosureLog` binding: 04's `createDisclosureLog(...)`, fed by `purposeCheck.disclose`. 18 and 19 call only
+ * `forSubject`; `record` is 04's writer (optional here, so a reader-only stub fits 18 and 19).
+ */
 export interface DisclosureLog {
   forSubject(subjectId: string): Promise<readonly DisclosureRow[]> | readonly DisclosureRow[];
+  record?(row: DisclosureRow, options?: { onRecorded?(tx: never, saved: Readonly<Required<DisclosureRow>>): unknown }):
+    Promise<Readonly<Required<DisclosureRow>>>;
+}
+
+// ---- guardianVerifier (owner 32; 02 uses it) ------------------------------------------------------------------------
+
+/** The four guardian fields 02 stores on a consent record (02 §6). */
+export interface GuardianFields {
+  guardianSubjectId: string;
+  verificationMethod: string;
+  verificationRef: string;
+  verifiedBy: string;
+}
+/**
+ * What `guardianVerifier.verify(ctx, { subjectId, method, proof? })` returns (32), and what 02's capture takes as
+ * `ctx.guardian`. `subjectId` is the child or guarded adult the check was made for: 02 refuses it (403
+ * `guardian_mismatch`) unless it is the session's `subjectId` and `guardianSubjectId` is the person acting.
+ */
+export interface GuardianVerification extends GuardianFields {
+  subjectId: string;
 }
 
 // ---- rateLimiter (owner 12) ----------------------------------------------------------------------------------------

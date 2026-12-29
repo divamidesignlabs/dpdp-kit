@@ -8,6 +8,8 @@ utility shows **how**, with tests that prove each verification case.
 | 01 Show Privacy Notice | [`notice/`](notice/README.md) | `noticeRegistry`: hash-pinned versions per language from the registers, `markShown` (what counts as shown, R23) feeding consent capture, re-notice, coverage check, table SQL |
 | 02 Capture Consent | [`consent/`](consent/README.md) | Tamper-evident consent records (keyed hash chain), server-side capture, table SQL |
 | 03 Consent Withdrawal | [`withdrawal/`](withdrawal/README.md) | One-call withdrawal with the same permission as giving, processor stops with stored confirmations, erasure hand-over (storing 17's `jobIds`) once processors confirmed, signed withdraw links, task table SQL |
+| 04 Enforce Purpose Restriction | [`purpose/`](purpose/README.md) | `flowPurposeMap` (one purpose and permission per flow, CI coverage check), `purposeCheck.check` / `.disclose` (same 403 body for every purpose refusal, consent or no objection, child limit, D3 lookup failures), the `disclosureLog` 18, 19 and 30 read, s.7(a) objections with processor stops and erasure hand-over, table SQL |
+| 05 Remove Unnecessary Fields | [`minimise/`](minimise/README.md) | `fieldAllowList` (allow-listed writes, responses, payloads and snapshots checked against the registers; 400 on an extra field), `fieldCipher` (D3 high-risk classes sealed in the kit's `v1:` format, opened only for a purpose with an audited `data.read`), inventory gap check, removed-class hand-over to 17 |
 | 07 Role-Based Access | [`access/`](access/README.md) | Deny-by-default guard, scope helpers (same 404 for out of scope), role assignment with a second approver; a removed role ends the person's sessions, naming the admin |
 | 09 Auto Logout | [`session/`](session/README.md) | `sessionStore` and `sessionGuard`: idle and absolute timeouts per tier checked server-side, validated `timeoutConfig`, hashed 256-bit IDs and `__Host-` cookie, logout and clearing headers, `terminateAllFor` (and "log out everywhere else"), sessions list, refresh check for 11, 10's CSRF token on the session row, the sign-in record hook (`onCreated`), table SQL |
 | 10 SQLi, XSS and CSRF | [`webguard/`](webguard/README.md) | `csrfGuard` (origin and synchroniser token stored by 09, origin alone before a session, logged exemptions, refusals audited), `securityHeaders` (strict CSP with nonce, `nosniff`, safe downloads), CORS allow list, the `sql` tag and `sortClause`, `validateInput` and body limits, `safeUrl`, `safeCell`, sanitiser start-up check; framework jobs listed |
@@ -19,7 +21,10 @@ utility shows **how**, with tests that prove each verification case.
 | 19 Downloadable Data | [`export/`](export/README.md) | Access summary (data, processing, sharing without suppressed or lawful-request rows), formula-safe CSV/sheets, step-up, one 31 row per download, single-use links |
 | 26 Store Secrets Securely | [`secrets/`](secrets/README.md) | Secret loading with inventory checks, byte-length minimums, TTL cache and refetch on auth failure, start-up check, rotation alert, redaction |
 | 27 Document Data Flows | [`registers/`](registers/README.md) | Strict validation of `dataInventory`, `purposeRegister` and `recipientRegister` (cross-references, transfers outside India, processor contracts) and frozen read-only lookups |
+| 28 Mask PII Outside Production | [`masking/`](masking/README.md) | Masking plan check and keyed row masker, `piiScanner` checks and D4 sample, the non-prod start-up guard (no production endpoints, keys or live mail), refresh records approved by someone other than the operator, table SQL |
+| 30 Notify Users of a Breach | [`breach/`](breach/README.md) | Affected set from `storeScanners` (narrowed only by `auditLogReader`), approved notices in every language through `notifier`, guardians for children, r.23(2) holds, D8 provisional 72 h, per-person delivery report, table SQL |
 | 31 Rights and Grievance Desk | [`requests/`](requests/README.md) | `requestRegister`: one row per request, reference number, D4 identity check through `identityVerifier`, deadlines and escalation, reason and basis on refusals, nominee checks, table SQL |
+| 32 Children and Guardians | [`guardian/`](guardian/README.md) | Age step (D8 children or adults only, no default), `guardianVerifier` for parents (r.10, through `ageVerifier`) and appointed guardians (r.11, reviewed orders), the tracker gate, consent back-fill check, table SQL |
 
 ## How Claude uses a utility
 
@@ -43,7 +48,7 @@ Do not edit a utility inside a host project's `dpdp-kit/` submodule. Fix it in t
    Add another file only when a reviewer cannot follow the code without it. Kit-level checks that bind several
    utilities together live in this folder (`integration.test.mjs`, `integration.check.mts`), with
    `shared-bindings.d.mts`: types only, the binding shapes several utilities share (`ProcessorNotifier`,
-   `DisclosureRow`, `RateLimiter`, `EventType`), which their `.d.mts` files import and re-export. No `.mjs` imports anything at run time. Copying
+   `DisclosureRow`, `RateLimiter`, `EventType`, `GuardianVerification`), which their `.d.mts` files import and re-export. No `.mjs` imports anything at run time. Copying
    a utility that uses it into a project? Copy `shared-bindings.d.mts` beside its folder.
 2. **Plain JavaScript, no dependencies.** Node 18 or later and the standard library only. `.mjs` makes it an ES module
    in any project. After changing the code or its types, run the type check in the utility's README (a `tsc
@@ -67,9 +72,10 @@ Do not edit a utility inside a host project's `dpdp-kit/` submodule. Fix it in t
    takes 12's `identifierHash` instead of hashing. Why: on a single shared connection (better-sqlite3, one queue for
    every statement) a binding that touches the database waits for the open transaction, which waits for the binding:
    a deadlock. Each in-memory adapter serialises its transactions like that one connection, and each utility whose
-   transaction sits next to other bindings (01, 02, 03, 07, 09, 18, 31) has a test whose binding opens a transaction on
-   the same adapter, so a regression fails instead of hanging. (12's counter store calls only itself inside one; 13,
-   17, 19, 26 and 27 open none.) 13's `write(tx, ...)` may raise an alert from inside the caller's transaction, so `alertSink`
+   transaction sits next to other bindings (01, 02, 03, 04, 07, 09, 18, 28, 30, 31, 32) has a test whose binding opens a
+   transaction on the same adapter, so a regression fails instead of hanging. (12's counter store calls only itself
+   inside one; 05, 13, 17, 19, 26 and 27 open none.) 05's `fieldCipher` reads `secretStore` and writes the audit trail,
+   so `seal` runs before the transaction and `open` after the read. 13's `write(tx, ...)` may raise an alert from inside the caller's transaction, so `alertSink`
    must never wait on the app's database connection (send it to a log, a queue or another connection).
 
 ## Use the utilities together
@@ -86,6 +92,8 @@ the first one ships with a hasher of its own, and the counters and records stop 
 every counter resets when the key changes).
 
 ```js
+const nonProdGuard = createNonProdGuard({ clockSource, alertSink }, { productionMarkers, productionKeyIds });   // 28
+await nonProdGuard.check(runtime);                   // non-prod deployments only, before anything connects: 500 on a production endpoint
 const registers = loadRegisters(registerFiles);                                      // 27
 const auditRecorder = createAuditRecorder({ adapter, clockSource, alertSink });      // 13: D2 mixed, purposeId required
 const secretStore = createSecretStore({ provider, inventory: secretInventory, alertSink, clockSource });   // 26
@@ -109,28 +117,48 @@ const csrfGuard = createCsrfGuard({ auditRecorder, eventLogger }, { allowedOrigi
   // the token lives on 09's session row: sessionStore.setCsrfToken(sessionId, csrfGuard.issue({ ...view })), check returns it
 const securityHeaders = createSecurityHeaders({ alertSink, clockSource }, { reportUri: "/csp-reports" });             // 10
 const retentionSchedule = createRetentionSchedule(retentionScheduleFile);           // 17: one source of periods
+const fieldAllowList = loadFieldLists(fieldListFile, { ...registers, retentionSchedule });                 // 05
+const fieldCipher = createFieldCipher({ dataInventory: registers.dataInventory, secretStore, auditRecorder, alertSink },
+  { highRiskClasses, rightsPurposeIds: [rightsPurposeId] });                         // 05: seal before BEGIN, open after the read
+await fieldCipher.checkKeys();
+const flowPurposeMap = loadFlowPurposeMap(flowMapFile, { purposeRegister: registers.purposeRegister });   // 04
+const disclosureLog = createDisclosureLog({ adapter: purposeAdapter });             // 04: the one log, for 18, 19 and 30
 const noticeRegistry = createNoticeRegistry({ adapter: noticeAdapter, purposeRegister: registers.purposeRegister,
   recipientRegister: registers.recipientRegister, retentionSchedule, contactSource, authorizationGuard,
   auditRecorder, alertSink, clockSource, notifier }, { noticePurposeId, links });   // 01: states 17's periods
 const consentStore = createConsentStore({ adapter: consentAdapter, secretStore, alertSink, clockSource });   // 02
+const guardian = createGuardian({ subjectProfile, ageVerifier, adapter: guardianAdapter, authorizationGuard, auditRecorder,
+  clockSource, alertSink, purposeRegister: registers.purposeRegister, consentStore },
+  { mode: "children", purposeId: guardianPurposeId });                               // 32: D8 "children" or "adults-only"
 const consent = createConsentCapture({ consentStore, noticeRegistry, authorizationGuard, auditRecorder, clockSource,
-  purposeRegister: registers.purposeRegister });
+  purposeRegister: registers.purposeRegister, subjectProfile });                     // takes guardian.guardianVerifier's result per call
 const requestRegister = createRequestRegister({ adapter: requestAdapter, clockSource, auditRecorder, alertSink,
   identityVerifier, contactSource, purposeRegister: registers.purposeRegister, purposeId: rightsPurposeId,
   serviceActorId: "rights-desk", deadlines: { grievance: D1_DAYS } });              // 31
 const erasureQueue = createErasureQueue({ adapter: erasureAdapter, ...registers, legalHoldRegister, retentionSchedule,
   processingLog, storeErasers, processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource,
   erasurePurposeId });                                                               // 17
+const objections = createObjections({ adapter: purposeAdapter, purposeRegister: registers.purposeRegister,
+  recipientRegister: registers.recipientRegister, authorizationGuard, auditRecorder, processorNotifier, erasureQueue,
+  alertSink, clockSource });                                                         // 04: s.7(a) objections, the objectionRegister
+const purposeCheck = createPurposeCheck({ flowPurposeMap, purposeRegister: registers.purposeRegister,
+  recipientRegister: registers.recipientRegister, consentStore, objectionRegister: objections, subjectProfile,
+  authorizationGuard, auditRecorder, alertSink, clockSource, disclosureLog },
+  { securityPurposeId: "security-monitoring" });                                    // 04: before every use; disclose writes disclosureLog
 const withdrawal = createWithdrawal({ consentStore, auditRecorder, authorizationGuard, clockSource, alertSink,
   purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister, processorNotifier,
   erasureQueue, requestRegister, notifier, adapter: withdrawalAdapter }, { confirmWithinHours: D1_HOURS });   // 03
 const corrections = createCorrections({ correctionFieldRules, correctionStore, authorizationGuard, auditRecorder,
   requestRegister, notifier, contactSource, clockSource, secretStore, alertSink, rateLimiter, processorNotifier,
-  identityVerifier, erasureQueue, disclosureLog, recipientRegister: registers.recipientRegister },
-  { purposeId: rightsPurposeId });                                                  // 18
+  identityVerifier, erasureQueue, disclosureLog, fieldCipher, recipientRegister: registers.recipientRegister },
+  { purposeId: rightsPurposeId });                                                  // 18: 04's log; 05 seals corrected high-risk values
 const exportBuilder = createAccessExport({ identityVerifier, authorizationGuard, rateLimiter, requestRegister,
   auditRecorder, clockSource, alertSink, ...registers, disclosureLog, contactSource, storeReaders },
-  { purposeId: rightsPurposeId });                                                  // 19
+  { purposeId: rightsPurposeId });                                                  // 19: readers open 05's fields with their 3rd argument
+const breach = createBreachNotices({ adapter: breachAdapter, dataInventory: registers.dataInventory, storeScanners,
+  subjectProfile, disclosureLog, breachTemplates, notifier, contactSource, auditRecorder, alertSink, clockSource,
+  authorizationGuard, requestRegister, purposeRegister: registers.purposeRegister },
+  { purposeId: breachPurposeId, languages, allowedOrigins, templateIds, deadlines: { noticeHours: "TBD — DPO" } });   // 30
 ```
 
 Pass `auditContext.fromRequest(req)`'s `requestId` and `sourceAddress` into each call (`ctx` for the guard and
@@ -142,7 +170,10 @@ The host bindings these share have one shape each (`reference/conventions.md`, "
 `shared-bindings.d.mts`: pass 12's object to 18, 19 and 31); `processorNotifier.stop / restrict / erase /
 correct(recipientId, { ..., noticeId })` → `{ confirmed, ref? }`; `contactSource.current()` → `{ role, name, email,
 phone?, address?, isDpo }`. Type `processorNotifier` and `disclosureLog` once with `ProcessorNotifier` and
-`DisclosureLog` from `shared-bindings.d.mts` and pass the same objects to 03, 17, 18 and 19. A request opened by any
+`DisclosureLog` from `shared-bindings.d.mts` and pass the same objects to 03, 04, 17, 18, 19 and 30 (`disclosureLog`
+is 04's `createDisclosureLog`, written by `purposeCheck.disclose`). Consent for a child or guarded adult: run 32's
+`guardianVerifier.verify(ctx, { subjectId, method, proof? })` first and pass its result as `capture(session, body, {
+guardian })`; 02 refuses one made for another person (`guardian_mismatch`). A request opened by any
 utility uses one of 31's default `INTAKE_CHANNELS` (18: `in-app`, 19: `self-service`, staff: `assisted`), and the desk
 routes verified requests with `onVerified` (`requests/README.md`, "Routing"). A sign-in goes through 12's
 `authThrottle.signin`, and its result goes to 14's `attempts.record` (`failureCategory` with `outcomeFor(category)`,
@@ -153,7 +184,7 @@ without it; 09 writes no `auth.signin` of its own. A signed-out identity check f
 (no `check`) and a failure recorded by 14 as the `identity-check` flow (`requests/README.md`, "Identity checks"). 31's `requestRegister` is called with `ctx` on every call; an audit record's `requestId` is
 the HTTP request ID, and `rightsRequestId` names the 31 row an action serves.
 
-- `integration.test.mjs` wires all fifteen this way with in-memory adapters and proves the contracts fit: every event
+- `integration.test.mjs` wires all twenty this way with in-memory adapters and proves the contracts fit: every event
   carries a `purposeId`, role changes carry old and new roles, an on-behalf read is refused when the audit store is
   down, and lists are audited by the caller with `rowCount`. For batch 2: the real notice registry's `markShown`
   feeds consent capture; a withdrawal through the desk goes to the real erasure queue, whose `runErasure` closes the
@@ -169,7 +200,13 @@ the HTTP request ID, and `rightsRequestId` names the 31 row an action serves.
   down); refused sign-ins still run `verify()`; staff end another person's session through the real guard on one
   shared connection without a deadlock; the CSRF token is stored on 09's session and checked by 10, with sign-in
   passing on the origin alone; a signed-out 31 identity check is limited by 12 and its failure recorded by 14; a route's
-  refusal is recorded under its own event type.
+  refusal is recorded under its own event type. For batch 4: 04's real `disclosureLog`, written by
+  `purposeCheck.disclose`, replaces the stub and is what 19 shows and 18 tells; a use with no consent and one outside
+  the purpose get the same 403 body; an objection stops the processor, hands the purpose's classes to 17 and refuses
+  the next send; a 05 high-risk field is sealed, opened under its purpose with a `data.read` and exported in clear for
+  the person; a parent verified by 32 for one child is refused (`guardian_mismatch`) for another and accepted for the
+  first; a breach is opened, approved and sent through the notifier, the child's guardian included; and 28's guard
+  refuses a production endpoint.
 - `integration.check.mts` is the same wiring in strict TypeScript, with no cast. After changing any `.d.mts`, run:
 
 ```bash

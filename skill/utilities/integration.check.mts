@@ -1,4 +1,4 @@
-// Type check for the kit-level wiring: the fifteen utilities with their default options, bound to each other with no
+// Type check for the kit-level wiring: the twenty utilities with their default options, bound to each other with no
 // adapter, wrapper or cast. Not run; only compiled. See README.md, "Use the utilities together".
 // tsc --strict --noEmit --target es2022 --module nodenext --moduleResolution nodenext skill/utilities/integration.check.mts
 
@@ -20,7 +20,13 @@ import { createAuthThrottle, createClientAddressResolver, createMemoryStore, cre
   type PolicyStore } from "./ratelimit/ratelimit.mjs";
 import { createAttemptRecorder, createIdentifierHasher, outcomeFor } from "./attempts/attempts.mjs";
 import { createCsrfGuard, createSecurityHeaders } from "./webguard/webguard.mjs";
-import type { DisclosureLog, ProcessorNotifier, RateLimiter } from "./shared-bindings.mjs";
+import { createDisclosureLog, createMemoryAdapter as purposeMemory, createObjections, createPurposeCheck, loadFlowPurposeMap,
+  toHttp as purposeToHttp } from "./purpose/purpose.mjs";
+import { createFieldCipher, loadFieldLists } from "./minimise/minimise.mjs";
+import { createMemoryAdapter as refreshMemory, createNonProdGuard, createRefreshLog } from "./masking/masking.mjs";
+import { createBreachNotices, createMemoryAdapter as breachMemory, type StoreScanners } from "./breach/breach.mjs";
+import { createGuardian, createMemoryOrderAdapter } from "./guardian/guardian.mjs";
+import type { DisclosureLog, GuardianVerification, ProcessorNotifier, RateLimiter } from "./shared-bindings.mjs";
 
 declare const registerFiles: { dataInventory: unknown; purposeRegister: unknown; recipientRegister: unknown };
 declare const permissionsJson: Parameters<typeof loadCatalogue>[0];
@@ -95,11 +101,15 @@ const processorNotifier: ProcessorNotifier = {
   erase: async (_r, _n) => ({ confirmed: true, ref: "e-1" }),
   correct: async (_r, _n) => ({ confirmed: false }),
 };
-// One disclosureLog of the shared type (46): 18 and 19 each take it as it is.
-const disclosureLog: DisclosureLog = {
-  forSubject: async (subjectId) => [{ subjectId, recipientId: "mailer", purposeId: "course-offers", dataClasses: ["contact.email"], at: "2026-12-01T00:00:00Z" }],
-};
-const notifier = { send: async (_s: string, _t: string, _d: Record<string, unknown>) => {} };
+// One disclosureLog (46): 04's real one, fed by purposeCheck.disclose; 18, 19 and 30 each take it as it is.
+const purposeAdapter = purposeMemory();
+const disclosureLog = createDisclosureLog({ adapter: purposeAdapter });
+const sharedLog: DisclosureLog = disclosureLog;                              // it is the shared type
+void sharedLog;
+const readerOnlyLog: DisclosureLog = { forSubject: async () => [] };          // a reader-only stub still fits 18 and 19
+void readerOnlyLog;
+// conventions.md: notifier.send may return { status?, ok?, ref? }.
+const notifier = { send: async (_s: string, _t: string, _d: object, _o?: { channels?: string[] }) => ({ status: "sent", ref: "m-1" }) };
 
 const retentionSchedule = createRetentionSchedule([{ classId: "marketing.prefs", retainDays: null, owner: "DPO" }]);   // 17 and 01 share it
 const noticeRegistry = createNoticeRegistry({
@@ -167,6 +177,70 @@ void requestRegister.close("RQ-1", "refused", { reasonCode: "ground_not_covered"
 void createAccessExport({ identityVerifier, authorizationGuard, rateLimiter: ownLimiter, requestRegister, auditRecorder, clockSource, alertSink,
   dataInventory: registers.dataInventory, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
   disclosureLog, contactSource, storeReaders: {} }, { purposeId: "privacy-duties" });
+
+// ---- Batch 4: 04, 05, 28, 30 and 32 with their default options ----------------------------------------------------
+
+const subjectProfile = { get: async (_id: string) => ({ isChild: false, guardedAdult: false, guardianSubjectId: null as string | null,
+  preferredLanguage: "en", registeredChannels: ["email"] }) };
+declare const flowMapFile: Parameters<typeof loadFlowPurposeMap>[0];
+declare const fieldListFile: Parameters<typeof loadFieldLists>[0];
+const nonProdGuard = createNonProdGuard({ clockSource, alertSink }, { productionMarkers: ["db.prod.example.in"], productionKeyIds: ["kms-prod-1"] });
+void nonProdGuard.check({ environment: "qa", endpoints: { db: "postgres://db.qa.example.in/app" }, keyIds: {}, outbound: "sink" })
+  .then((r) => r.treatAsProduction);
+const refreshLog = createRefreshLog({ adapter: refreshMemory(), auditRecorder, authorizationGuard, alertSink, clockSource },
+  { purposeId: "security-monitoring" });
+void refreshLog;
+const fieldAllowList = loadFieldLists(fieldListFile, { ...registers, retentionSchedule });
+void fieldAllowList.shape("profile.self", { displayName: "A" });
+const fieldCipher = createFieldCipher({ dataInventory: registers.dataInventory, secretStore, auditRecorder, alertSink },
+  { highRiskClasses: { "identity.govid": "field-key-govid" }, rightsPurposeIds: ["privacy-duties"] });
+const flowPurposeMap = loadFlowPurposeMap(flowMapFile, { purposeRegister: registers.purposeRegister });
+const objections = createObjections({ adapter: purposeAdapter, purposeRegister: registers.purposeRegister,
+  recipientRegister: registers.recipientRegister, authorizationGuard, auditRecorder, processorNotifier, erasureQueue, alertSink, clockSource });
+const purposeCheck = createPurposeCheck({ flowPurposeMap, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
+  consentStore, objectionRegister: objections, subjectProfile, authorizationGuard, auditRecorder, alertSink, clockSource, disclosureLog },
+{ securityPurposeId: "security-monitoring" });
+void purposeCheck.disclose(auditContext.forJob("svc-mail"), "support-mail-send", { subjectId: "u1", recipientId: "mailer" })
+  .then((r) => r.dataClasses)
+  .catch((e: unknown) => purposeToHttp(e).status);
+void objections.object({ subjectId: "u1", actorId: "u1", actorType: "user" }, { purposeId: "learner-support" }, { rightsRequestId: "RQ-1" });
+
+const guardian = createGuardian({ subjectProfile, adapter: createMemoryOrderAdapter(), authorizationGuard, auditRecorder, clockSource, alertSink,
+  purposeRegister: registers.purposeRegister, consentStore,
+  ageVerifier: { verify: async (_i: { subjectId: string }) => ({ adult: true, ref: "kyc-1" }) } }, { mode: "children", purposeId: "privacy-duties" });
+const consentForChildren = createConsentCapture({ consentStore, authorizationGuard, auditRecorder, clockSource,
+  purposeRegister: registers.purposeRegister, noticeRegistry, subjectProfile });
+void (async () => {
+  const verified: GuardianVerification = await guardian.guardianVerifier.verify(ctx, { subjectId: "c1", method: "held_details" });
+  await consentForChildren.capture({ subjectId: verified.subjectId, actorId: ctx.actorId, actorType: "user", language: "en",
+    requestId: ctx.requestId, sourceAddress: ctx.sourceAddress }, {}, { guardian: verified });
+})();
+
+void createCorrections({
+  correctionFieldRules: loadFieldRules(fieldRules, registers.dataInventory), correctionStore: createMemoryCorrectionStore(), authorizationGuard,
+  auditRecorder, requestRegister, notifier, contactSource, clockSource, secretStore, alertSink, rateLimiter,
+  recipientRegister: registers.recipientRegister, processorNotifier, identityVerifier, erasureQueue, disclosureLog, fieldCipher,
+}, { purposeId: "privacy-duties" });
+void createAccessExport({
+  identityVerifier, authorizationGuard, rateLimiter, requestRegister, auditRecorder, clockSource, alertSink,
+  dataInventory: registers.dataInventory, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
+  disclosureLog, contactSource, storeReaders: { "postgres-main": async (subjectId, fields, readerCtx) => {
+    const row: Record<string, unknown> = { govid: "v1:..." };
+    const sealed = fieldCipher.highRiskFields("postgres-main").filter((f) => fields.includes(f));
+    return [{ data: sealed.length && readerCtx?.rightsRequestId
+      ? await fieldCipher.open(readerCtx, { store: "postgres-main", subjectId, purposeId: readerCtx.purposeId,
+        rightsRequestId: readerCtx.rightsRequestId }, row, sealed)
+      : row }];
+  } },
+}, { purposeId: "privacy-duties" });
+
+const storeScanners: StoreScanners = { "postgres-main": { subjectsWith: async () => ({ subjectIds: ["u1"], query: "SELECT 1" }) } };
+const breach = createBreachNotices({ adapter: breachMemory(), dataInventory: registers.dataInventory, storeScanners, subjectProfile,
+  disclosureLog, breachTemplates: { get: async () => null }, notifier, contactSource, auditRecorder, alertSink, clockSource,
+  authorizationGuard, requestRegister, purposeRegister: registers.purposeRegister },
+{ purposeId: "privacy-duties", languages: ["en"], allowedOrigins: ["https://app.example.in"], templateIds: ["export-leak"],
+  deadlines: { noticeHours: "TBD — DPO" } });
+void breach.send(ctx, "INC-1");
 
 // ---- Batch 3: 09, 10, 12 and 14 with their default options --------------------------------------------------------
 
@@ -254,6 +328,9 @@ const correctionDeps = { correctionFieldRules: loadFieldRules(fieldRules, regist
 createCorrections({ ...correctionDeps, processorNotifier: { correct: async (_r: string, _s: string, _c: object) => {} } }, { purposeId: "p" });
 // @ts-expect-error a rateLimiter answering { refused } instead of { allowed, retryAfterSeconds? }
 createCorrections({ ...correctionDeps, processorNotifier, rateLimiter: { consume: async () => ({ refused: false }) } }, { purposeId: "p" });
+// @ts-expect-error a guardian result that does not say whom it was verified for (02 R18)
+void consentForChildren.capture({ subjectId: "c2", actorId: "p1", actorType: "user", language: "en" }, {}, { guardian: { guardianSubjectId: "p1",
+  verificationMethod: "held_details", verificationRef: "kyc-1", verifiedBy: "guardianVerifier" } });
 // @ts-expect-error 14's retired recordLock: lock records are 12's
 void attempts.recordLock;
 // @ts-expect-error 14's retired rateLimiter dependency (12 owns counting)

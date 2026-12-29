@@ -64,8 +64,24 @@ export interface RecipientRegisterLike { readonly version?: string | null; get(r
 
 /** What a store reader returns per record: the row's values and, if restricted, its status (R10). */
 export interface StoreRecord { data: Record<string, unknown>; status?: RecordStatus }
+/**
+ * What `createAccessExport` passes a reader as its third argument: the actor (session plus `auditContext` trace), the
+ * rights purpose (`options.purposeId`) and the 31 row the export serves (null only in a D6 backfill). A reader opens
+ * 05's sealed high-risk fields with it: `fieldCipher.open(context, { store, subjectId, purposeId: context.purposeId,
+ * rightsRequestId: context.rightsRequestId }, row, fields)`. Absent when `buildAccessSummary` is called directly
+ * without `readerContext`.
+ */
+export interface ReaderContext {
+  readonly actorId: string;
+  readonly actorType: ActorType;
+  readonly requestId?: string;
+  readonly sourceAddress?: string | null;
+  readonly purposeId: string;
+  readonly rightsRequestId: string | null;
+}
 /** One per store in dataInventory: reads only `fields` for this person, decrypted through the data layer (R11). */
-export type StoreReader = (subjectId: string, fields: readonly string[]) => Promise<readonly StoreRecord[]> | readonly StoreRecord[];
+export type StoreReader = (subjectId: string, fields: readonly string[], context?: ReaderContext) =>
+  Promise<readonly StoreRecord[]> | readonly StoreRecord[];
 /**
  * A StoreReader for a store with many tables; its inventory fields are `table.column`. `tables`: the person's id
  * column per table, `null` for a table not keyed by person. Names are checked identifiers; quote them in your SQL.
@@ -100,6 +116,8 @@ export interface SummaryOptions {
   ciphertextCheck?: ((value: unknown) => boolean) | false;
   exportId?: string;
   generatedAt?: string;
+  /** Passed to every store reader as its third argument (`createAccessExport` sets it). */
+  readerContext?: ReaderContext;
 }
 
 export type ExportValue = string | number | boolean | null;

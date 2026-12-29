@@ -296,6 +296,14 @@ export interface CorrectionDeps<Tx = unknown> {
   identityVerifier?: IdentityVerifier;
   /** Needed for D5 evidence: `trigger: "purpose_end"`, no requestId (the request is already closed). */
   erasureQueue?: { request(job: { subjectId: string; classIds: string[]; trigger: ErasureTrigger; requestId?: string }): Promise<unknown> | unknown };
+  /**
+   * 05's `createFieldCipher(...)`, when 05 is built: a new value for a field in a D3 high-risk class is sealed (05's
+   * `v1:` format) before the correction transaction opens, and that sealed value is what `writeValue` stores.
+   */
+  fieldCipher?: {
+    isHighRisk(store: string, field: string): boolean;
+    seal<T extends Record<string, unknown>>(ref: { store: string; subjectId: string }, record: T): Promise<Record<keyof T, unknown>>;
+  };
 }
 
 export interface CorrectionOptions {

@@ -34,7 +34,7 @@ Record the mode as D8 in `.dpdp-kit/project-bindings.md`.
 **Import path:** relative from *your* file. From `server/src/dpdp/` it is
 `../../../dpdp-kit/skill/utilities/guardian/guardian.mjs`. Importing makes the running app depend on the `dpdp-kit`
 submodule being present wherever it is built; otherwise copy `guardian.mjs` and `guardian.d.mts` (and
-`../consent/consent.d.mts`, whose `GuardianVerification` type it uses) into the project and record that.
+`../shared-bindings.d.mts`, whose `GuardianVerification` type it uses) into the project and record that.
 
 ```ts
 // server/src/dpdp/guardian.ts
@@ -75,8 +75,9 @@ app.post("/api/dependants/:subjectId/consents", async (req, res) => {
 });
 ```
 
-Pass `verified.subjectId`, not a second copy from the request, as the consent subject: 02's capture checks that the
-verified guardian is the person acting, but not which person was verified.
+Pass `verified.subjectId`, not a second copy from the request, as the consent subject. 02's capture refuses (403
+`guardian_mismatch`) a result whose `guardianSubjectId` is not the person acting or whose `subjectId` is not the
+consent subject, so a check made for one child cannot be reused for another.
 
 | Binding | Called as |
 |---|---|

@@ -92,10 +92,11 @@ For large repos, assess in groups (01–05, 06–12, 13–18, 19–24, 25–32, 
 
 `utilities/` holds working code for controls whose rules are easy to get subtly wrong, with tests named by T-ID.
 Index and rules: `utilities/README.md`. Current utilities: `notice/` (01), `consent/` (02), `withdrawal/` (03),
-`access/` (07), `session/` (09), `webguard/` (10), `ratelimit/` (12), `audit/` (13), `attempts/` (14), `erasure/`
-(17), `corrections/` (18), `export/` (19), `secrets/` (26), `registers/` (27) and `requests/` (31). Utilities call
-each other only through bindings and work together with their default options (`utilities/integration.test.mjs`
-wires all fifteen and must pass). A utility is a reference for
+`purpose/` (04), `minimise/` (05), `access/` (07), `session/` (09), `webguard/` (10), `ratelimit/` (12), `audit/`
+(13), `attempts/` (14), `erasure/` (17), `corrections/` (18), `export/` (19), `secrets/` (26), `registers/` (27),
+`masking/` (28), `breach/` (30), `requests/` (31) and `guardian/` (32). Utilities call each other only through
+bindings and work together with their default options (`utilities/integration.test.mjs` wires all twenty and must
+pass). A utility is a reference for
 the control, not a replacement for it: the control file stays the source of the duties.
 
 ## Master checklist
@@ -119,8 +120,8 @@ load it by default; read only the section you need when the user asks a legal or
 | 01 | `01-show-privacy-notice.md` | privacy notice, sign-up and other collection screens, notice versions, languages (v2; utility `utilities/notice/`) | Feature |
 | 02 | `02-capture-consent.md` | consent screens or checkboxes, consent for notifications or marketing, consent records, Consent Managers (v2; utility `utilities/consent/`) | Feature |
 | 03 | `03-consent-withdrawal.md` | withdraw or revoke consent, stopping processing and processors after withdrawal (v2; utility `utilities/withdrawal/`) | Feature |
-| 04 | `04-enforce-purpose-restriction.md` | using data for a new purpose; notifications, reminders, SMS/email/push sends; marketing, analytics, sharing; legitimate-use grounds | Feature |
-| 05 | `05-remove-unnecessary-fields.md` | new form fields (sign-up, profile, booking), DTOs, API responses, exports, outbound payloads, field-level encryption | Feature |
+| 04 | `04-enforce-purpose-restriction.md` | using data for a new purpose; notifications, reminders, SMS/email/push sends; marketing, analytics, sharing; legitimate-use grounds (v2; utility `utilities/purpose/`) | Feature |
+| 05 | `05-remove-unnecessary-fields.md` | new form fields (sign-up, profile, booking), DTOs, API responses, exports, outbound payloads, field-level encryption (v2; utility `utilities/minimise/`) | Feature |
 | 06 | `06-integrate-sso-mfa.md` | sign-up and login, passwords, SSO/IdP, OTP, second factor, step-up, account recovery, account linking | Feature |
 | 07 | `07-implement-role-based-access.md` | roles, permissions, guards, list/search scoping, staff access to records (v2; utility `utilities/access/`) | Feature |
 | 08 | `08-unique-ids-only.md` | user/actor identifiers, shared or service accounts, IDs in URLs, logs and tokens | Feature |
@@ -143,11 +144,11 @@ load it by default; read only the section you need when the user asks a legal or
 | 25 | `25-enforce-tls.md` | CDN/load-balancer TLS, HSTS, DB TLS, outbound HTTPS and SMTP clients | Infra |
 | 26 | `26-store-secrets-securely.md` | API keys, passwords, env files, CI credentials, signing keys, secret stores (v2; utility `utilities/secrets/`) | Infra |
 | 27 | `27-document-data-flows.md` | new store, integration, SDK, SMS/email/push vendor, processor or recipient; transfers outside India (v2; utility `utilities/registers/`) | Process |
-| 28 | `28-mask-pii-non-prod.md` | seeding or refreshing dev/QA/UAT data, prod copies, test fixtures | Process |
+| 28 | `28-mask-pii-non-prod.md` | seeding or refreshing dev/QA/UAT data, prod copies, test fixtures (v2; utility `utilities/masking/`) | Process |
 | 29 | `29-add-captcha.md` | CAPTCHA on login, OTP, sign-up, public forms | Feature |
-| 30 | `30-notify-breach.md` | breach notices to affected users, incident affected-set queries | Feature |
+| 30 | `30-notify-breach.md` | breach notices to affected users, incident affected-set queries (v2; utility `utilities/breach/`) | Feature |
 | 31 | `31-rights-grievance-desk.md` | rights request intake, grievances, nomination, deadlines, acknowledgements (v2; utility `utilities/requests/`) | Feature |
-| 32 | `32-children-and-guardians.md` | users under 18, dependants, age checks, parental consent, guardian of a person with disability, ads or tracking for minors | Feature |
+| 32 | `32-children-and-guardians.md` | users under 18, dependants, age checks, parental consent, guardian of a person with disability, ads or tracking for minors (v2; utility `utilities/guardian/`) | Feature |
 | 33 | `33-accountability-and-privacy-review.md` | fiduciary and processor roles, sub-processor approval, privacy review of new features, security policy, audit evidence pack | Process |
 | 34 | `34-exemptions-and-regulator-tracking.md` | s.17 exemptions, new MeitY or Board notifications, SDF status, Board orders and undertakings, IT Act s.43A / SPDI until May 2027 | Process |
 | 35 | `35-significant-data-fiduciary.md` | the client is notified as an SDF: DPO in India, independent audit, yearly DPIA, algorithm review, localisation | Process |

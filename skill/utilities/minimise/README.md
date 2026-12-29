@@ -102,10 +102,12 @@ never from the request. Lists are shallow: a JSON column is one field, so list i
 ### With the other utilities
 
 - **19 (export):** a store reader that returns a sealed value has it withheld as reviewer-only, so readers open the
-  high-risk fields first: `fieldCipher.open(jobCtx, { store, subjectId, purposeId: "rights-requests", rightsRequestId },
-  row, fieldCipher.highRiskFields(store).filter((f) => f in row))`. Each export then has its `data.read` records.
-- **18 (corrections):** a corrected high-risk value is written by your `correctionStore`; seal it with
-  `fieldCipher.seal` before the correction transaction opens (rule 9), as here.
+  high-risk fields first with the reader context 19 passes as their third argument: `fieldCipher.open(ctx, { store,
+  subjectId, purposeId: ctx.purposeId, rightsRequestId: ctx.rightsRequestId }, row, fieldCipher.highRiskFields(store)
+  .filter((f) => f in row))` (`../export/README.md`, "Store readers"). Each export then has its `data.read` records.
+- **18 (corrections):** pass this `fieldCipher` to `createCorrections`: a corrected high-risk value is sealed with
+  `fieldCipher.seal` before the correction transaction opens (rule 9), and `correctionStore.writeValue` stores the
+  sealed value (`../corrections/README.md`).
 - **17 (erasure):** `queueRemovedClass` uses the conventions call; 17 applies holds and the r.8(3) minimum. A snapshot
   row stores `fieldAllowList.classesOf(name)` so 17's eraser for that store finds it per class.
 - **13 (audit):** `open` writes with the default recorder (purposeId required, `dataClasses` set), so 17's

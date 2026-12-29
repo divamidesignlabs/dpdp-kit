@@ -103,7 +103,7 @@ E examine, I interview (NIST SP 800-53A).
 
 | ID | Requirement | Level | Basis | Verified by |
 |---|---|---|---|---|
-| R18 | Consent for a child or a guarded adult is not recorded until `guardianVerifier` passes (see 32) | MUST | L8 | T17 |
+| R18 | Consent for a child or a guarded adult is not recorded until `guardianVerifier` passes (see 32) for this person, with the person acting as the verified guardian | MUST | L8 | T17 |
 | R19 | Proxy or assisted capture follows D6 and records both the actor and the person | MUST | P1 | T18 |
 | R20 | Consent Manager messages are accepted only from registered managers and stored with that source | MUST | L6 | T19 |
 | R21 | Every capture channel writes the same required fields as the main screen | MUST | L5 | T20 |
@@ -238,7 +238,7 @@ Cases marked "unit" are implemented in `../utilities/consent/consent.test.mjs`.
 | T14 | R15 | `hasConsent` with no record, and after `denied`, `withdrawn`, `expired`; and for another channel than the one granted | false each time | T, unit |
 | T15 | R16 | Request or change another person's records with your own session | 404 (see 07) | T, unit and end to end |
 | T16 | R17 | Compare the configured retention for consent records with D3 | Match | E |
-| T17 | R18 | Submit consent for a child before guardian verification, then with a verified guardian | Refused; then stored with all four guardian fields and `proxy: true` | T, unit |
+| T17 | R18 | Submit consent for a child before guardian verification; with a guardian verified for another child; as someone other than the verified guardian; then with a guardian verified for this child | Refused (403) three times; then stored with all four guardian fields and `proxy: true` | T, unit |
 | T18 | R19 | Record a choice as staff for a person; then as another user; then as staff with assisted capture turned off | Stored with actor, person and `proxy: true`; then refused twice | T, unit |
 | T19 | R20 | Send a message from an unregistered Consent Manager, then from a registered one | Refused; then stored with `source: consentManager` and the manager's id | T, end to end |
 | T20 | R21 | For **each** capture channel, save one decision and check the stored record against the §6 required list | Every channel's record has every required field | T, one case per channel (unit for screen, staff and guardian) |

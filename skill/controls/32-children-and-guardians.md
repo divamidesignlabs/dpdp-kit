@@ -14,7 +14,7 @@
 | Not applicable when | Never wholly for a product whose users may include an adult with a lawful guardian. A product for adults only declares D8 `adults-only`: the parent flows are then N/A, but the age step (R01, R02, R16), the r.11 guardian rule (R05) and the SDK gate (R12) still apply. Record the reason in `.dpdp-kit/project-bindings.md` |
 | Owner (control) | DPO or the authorised privacy contact |
 | Owner (implementation) | Engineering lead of the product |
-| Bindings | `guardianVerifier`, `subjectProfile`, `consentStore`, `purposeRegister`, `dataInventory`, `recipientRegister`, `authorizationGuard`, `auditRecorder`, `alertSink`, `clockSource` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`) |
+| Bindings | `guardianVerifier`, `ageVerifier`, `subjectProfile`, `consentStore`, `purposeRegister`, `dataInventory`, `recipientRegister`, `authorizationGuard`, `auditRecorder`, `alertSink`, `clockSource` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`) |
 | Reference utility | `../utilities/guardian/` (`guardian.mjs`, types in `guardian.d.mts`, tests in `guardian.test.mjs` named by T-ID) |
 | Related controls | 01 Privacy notice, 02 Capture consent, 04 Purpose restriction, 05 Minimisation, 07 Role-Based Access, 13 CRUD Logs, 17 Erasure, 27 Data-flow map, 30 Breach notice |
 
@@ -107,7 +107,7 @@ E examine, I interview (NIST SP 800-53A).
 
 | Field | Required | Set by | Notes |
 |---|---|---|---|
-| `isChild` | Yes, a boolean on every profile | Server, from the age step or a parent adding a dependant | 04 and the SDK gate refuse an unknown value |
+| `isChild` | Yes, a boolean on every profile | Server, from the age step or a parent adding a dependant | 04 and the SDK gate refuse an unknown value; 30 tells the guardian on file too |
 | `adultOn` | For a child who gave a date of birth | Server, from `declareAge` | The 18th birthday, for the D6 job; the date of birth itself is not kept |
 | `guardedAdult` | For a person with disability under guardianship | Server, after an approved D3 order | |
 | `guardianSubjectId` | For a child or guarded adult | Server, from the parent's own declaration (D2, D7) or an approved order | Never from a body field naming someone else |

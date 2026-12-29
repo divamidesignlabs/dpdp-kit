@@ -492,7 +492,9 @@ export function createBreachNotices(deps, options = {}) {
       }
       const profile = (await subjectProfile.get(subjectId)) ?? {};
       const recipients = [{ to: subjectId, subjectId, role: "subject", profile }];
-      if (guardians === "also-guardian" && (profile.isChild === true || profile.guardedAdult === true)) {   // R07, D5
+      // R07, D5. An unknown isChild (not a boolean) is never read as "adult", as in 04 and 32: the guardian on file
+      // is told too, and with none on file the gap is alerted.
+      if (guardians === "also-guardian" && (profile.isChild !== false || profile.guardedAdult === true)) {
         if (isId(profile.guardianSubjectId))
           recipients.push({ to: profile.guardianSubjectId, subjectId, role: "guardian", profile: (await subjectProfile.get(profile.guardianSubjectId)) ?? {} });
         else guardianMissing += 1;

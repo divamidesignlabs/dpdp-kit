@@ -11,6 +11,7 @@ import { createAuditRecorder, createMemoryAdapter as createAuditAdapter } from "
 import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "../access/access.mjs";
 import { loadRegisters } from "../registers/registers.mjs";
 import { createMemoryAdapter as createRequestAdapter, createRequestRegister } from "../requests/requests.mjs";
+import { createFieldCipher } from "../minimise/minimise.mjs";
 import {
   ExportError, WITHHELD, buildAccessSummary, createAccessExport, createMemoryFileStore, createMemoryLinkStore, exportableFields,
   isSealedValue, multiTableReader, neutraliseCell, toCsv, toHttp, toSheets,
@@ -430,6 +431,38 @@ test("T06 a value in the kit's sealed v1: format (18's history) is withheld and 
   assert.deepEqual(doc.personalData.find((p) => p.store === "notes-db").records[0].values, { noteText: { ...WITHHELD } });
   assert.deepEqual(doc.manifest.withheld, ["notes-db.noteText"]);
   assert.ok(!JSON.stringify(doc).includes(sealed));
+});
+
+test("T06 05's sealed high-risk fields are opened by the reader under the rights purpose (audited) and exported in clear; 18's sealed history stays withheld", async () => {
+  const history = "v1:Q0lQSEVSVEVYVF9GUk9NXzE4X3NlYWxfZnVuY3Rpb24";               // 18's correction history: reviewer-only
+  let fieldCipher;
+  let stored;
+  const readerContexts = [];
+  const s = setup({ realRegister: true, readers: {
+    "notes-db": async () => [{ data: { noteText: history } }],
+    "hr-db": async (subjectId, fields, ctx) => {
+      readerContexts.push(ctx);
+      if (subjectId !== "u1" || !ctx?.rightsRequestId) return [{ data: stored }];   // no 31 row: left sealed, so withheld
+      return [{ data: await fieldCipher.open(ctx, { store: "hr-db", subjectId, purposeId: ctx.purposeId,
+        rightsRequestId: ctx.rightsRequestId, resourceType: "access-request" }, stored, ["employeeCode"]) }];
+    },
+  } });
+  fieldCipher = createFieldCipher({ dataInventory: s.deps.dataInventory, secretStore: { read: async () => "ab".repeat(32) },
+    auditRecorder: s.deps.auditRecorder, alertSink: s.deps.alertSink },
+    { highRiskClasses: { "employment.record": "field-key-hr" }, rightsPurposeIds: [RIGHTS] });
+  stored = await fieldCipher.seal({ store: "hr-db", subjectId: "u1" }, { employeeCode: "E-17" });
+  assert.ok(isSealedValue(stored.employeeCode));
+  const doc = json(await s.exporter.exportMine(me()));
+  assert.deepEqual(doc.personalData.find((p) => p.store === "hr-db").records[0].values, { employeeCode: "E-17" });
+  assert.deepEqual(doc.personalData.find((p) => p.store === "notes-db").records[0].values, { noteText: { ...WITHHELD } });
+  assert.deepEqual(doc.manifest.withheld, ["notes-db.noteText"]);
+  const [ctx] = readerContexts;
+  const rowId = s.records("data.export").at(-1).rightsRequestId;
+  assert.ok(rowId);
+  assert.deepEqual([ctx.actorId, ctx.actorType, ctx.purposeId, ctx.rightsRequestId, ctx.requestId], ["u1", "user", RIGHTS, rowId, "req-1"]);
+  const read = s.records("data.read").at(-1);
+  assert.deepEqual([read.actorId, read.subjectId, read.purposeId, read.rightsRequestId, read.dataClasses],
+    ["u1", "u1", RIGHTS, rowId, ["employment.record"]]);
 });
 
 test("T06 sealed values inside a JSON column (18's pending changes) are withheld too", async () => {

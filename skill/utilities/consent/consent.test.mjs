@@ -217,7 +217,7 @@ test("T15 another person's records: the authorization guard's refusal is passed 
 test("T17 consent for a child is refused until a verified guardian is supplied", async () => {
   const d = setup({ profiles: { "subj-1": { isChild: true } } });
   await rejectsWith(d.capture(session(), { choices: [offers()] }), 403, "guardian_unverified");
-  const guardian = { guardianSubjectId: "g-9", verificationMethod: "token", verificationRef: "v-77", verifiedBy: "guardianVerifier" };
+  const guardian = { guardianSubjectId: "g-9", verificationMethod: "token", verificationRef: "v-77", verifiedBy: "guardianVerifier", subjectId: "subj-1" };
   await d.capture(session({ actorId: "g-9" }), { choices: [offers()] }, { guardian });
   const [row] = await stored(d);
   assert.deepEqual(
@@ -228,14 +228,27 @@ test("T17 consent for a child is refused until a verified guardian is supplied",
 
 test("T17 a guardian result cannot overwrite server fields, and must belong to the person acting", async () => {
   const d = setup({ profiles: { "subj-1": { isChild: true } } });
-  const verified = { guardianSubjectId: "g-9", verificationMethod: "token", verificationRef: "v-77", verifiedBy: "guardianVerifier" };
-  const extra = { ...verified, actorId: "someone", actorType: "service", proxy: false, subjectId: "other", at: "2020-01-01T00:00:00Z", state: "granted" };
+  const verified = { guardianSubjectId: "g-9", verificationMethod: "token", verificationRef: "v-77", verifiedBy: "guardianVerifier", subjectId: "subj-1" };
+  const extra = { ...verified, actorId: "someone", actorType: "service", proxy: false, at: "2020-01-01T00:00:00Z", state: "granted" };
   await d.capture(session({ actorId: "g-9" }), { choices: [offers("denied")] }, { guardian: extra });
   const [row] = await stored(d);
   assert.deepEqual([row.actorId, row.actorType, row.proxy, row.subjectId, row.at, row.state],
     ["g-9", "user", true, "subj-1", "2026-12-24T10:00:00.000Z", "denied"]);
   await rejectsWith(d.capture(session({ actorId: "intruder" }), { choices: [offers()] }, { guardian: verified }), 403, "guardian_mismatch");
   await rejectsWith(d.capture(session({ actorId: "g-9" }), { choices: [offers()] }, { guardian: { guardianSubjectId: "g-9" } }), 403, "guardian_unverified");
+});
+
+test("T17 a guardian verified for one child cannot consent for another child", async () => {
+  const d = setup({ profiles: { "child-a": { isChild: true }, "child-b": { isChild: true } } });
+  const forA = { guardianSubjectId: "g-9", verificationMethod: "token", verificationRef: "v-77", verifiedBy: "guardianVerifier", subjectId: "child-a" };
+  await rejectsWith(d.capture(session({ subjectId: "child-b", actorId: "g-9" }), { choices: [offers()] }, { guardian: forA }), 403, "guardian_mismatch");
+  const { subjectId: _drop, ...noSubject } = forA;
+  await rejectsWith(d.capture(session({ subjectId: "child-a", actorId: "g-9" }), { choices: [offers()] }, { guardian: noSubject }), 403, "guardian_mismatch");
+  assert.equal((await stored(d, "child-b")).length, 0);
+  await d.capture(session({ subjectId: "child-a", actorId: "g-9" }), { choices: [offers()] }, { guardian: forA });
+  const [row] = await stored(d, "child-a");
+  assert.equal(row.guardianSubjectId, "g-9");
+  assert.equal("subjectId" in row && row.subjectId, "child-a");
 });
 
 test("T18 staff capture stores actor, person and proxy marker; other proxies are refused", async () => {
@@ -250,7 +263,7 @@ test("T18 staff capture stores actor, person and proxy marker; other proxies are
 
 test("T20 every capture path (screen, staff, guardian) writes every required field", async () => {
   const d = setup({ profiles: { "child-1": { isChild: true } } });
-  const guardian = { guardianSubjectId: "g-1", verificationMethod: "m", verificationRef: "r", verifiedBy: "v" };
+  const guardian = { guardianSubjectId: "g-1", verificationMethod: "m", verificationRef: "r", verifiedBy: "v", subjectId: "child-1" };
   const paths = {
     a: () => d.capture(session({ subjectId: "a", actorId: "a" }), { choices: [offers()] }),
     b: () => d.capture(session({ subjectId: "b", actorId: "staff-1", actorType: "staff" }), { choices: [offers()] }),

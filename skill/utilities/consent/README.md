@@ -17,7 +17,8 @@ Run the tests: `node --test skill/utilities/consent/consent.test.mjs`
 **Import path:** relative from *your* file to `dpdp-kit/skill/utilities/consent/consent.mjs`. From a file in
 `server/src/dpdp/` that is `../../../dpdp-kit/skill/utilities/consent/consent.mjs`. Importing makes the running app
 depend on the `dpdp-kit` submodule being present wherever it is built and deployed. If the deploy does not check out
-submodules, copy the three code files into the project instead, and record that in `.dpdp-kit/project-bindings.md`.
+submodules, copy the three code files into the project instead (with `../shared-bindings.d.mts` beside the folder, for
+`GuardianVerification`), and record that in `.dpdp-kit/project-bindings.md`.
 
 ```js
 // server/src/dpdp/consent.js (or .ts)
@@ -54,6 +55,14 @@ app.post("/api/consents", async (req, res) => {
 | `authorizationGuard` | `require(actorId, "consent:write", subjectId, { requestId, sourceAddress })`: throws, with a `status`, when refused. The access utility's guard (07) fits as it is |
 | `auditRecorder` | `write(tx, event)`: inside the same transaction as the consent rows. The 13 recorder with its defaults fits as it is (`AuditWriter`) |
 | `subjectProfile` (optional) | `get(subjectId)` returns `{ isChild?, guardedAdult? }`: turns on the guardian check |
+
+**Guardian consent (R18, see 32).** For a child or guarded adult, run `guardianVerifier.verify(ctx, { subjectId, method,
+proof? })` (32's `createGuardian(...).guardianVerifier`) first and pass its result as `capture(session, body, { guardian
+})`; never build it from the request. Capture stores only the four guardian fields, and refuses with 403
+`guardian_mismatch` unless the result's `guardianSubjectId` is the session's `actorId` **and** its `subjectId` is the
+session's `subjectId`: a parent verified for one child cannot reuse that result for another. The shape is
+`GuardianVerification` in `shared-bindings.d.mts`. The parent needs a role that grants `consent:write` on another
+person's record; 32's link check is what limits it to their own dependants.
 
 The session passed to `capture` holds `subjectId`, `actorId`, `actorType`, `language`, and the `shownNoticeVersion`
 and `shownNoticeHash` the server recorded when it showed the notice. Add `requestId` and `sourceAddress` from

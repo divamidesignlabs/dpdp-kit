@@ -260,14 +260,15 @@ const itemKey = (purposeId, channel) => `${purposeId}:${channel}`;
 
 /**
  * Copy only the four guardian fields from a guardianVerifier result, so nothing else in it can replace a server-set
- * field. The verified guardian must be the person acting in this session.
+ * field. The verified guardian must be the person acting in this session, and the check must have been made for the
+ * person whose consent this is (`verified.subjectId`): a parent verified for one child cannot reuse it for another.
  */
-export function pickGuardian(verified, actorId) {
+export function pickGuardian(verified, actorId, subjectId) {
   const out = Object.fromEntries(GUARDIAN_FIELDS.map((f) => [f, verified?.[f]]));
   if (GUARDIAN_FIELDS.some((f) => typeof out[f] !== "string" || out[f] === ""))
     throw new ConsentError(403, "guardian_unverified", "guardian verification is incomplete");
-  if (out.guardianSubjectId !== actorId)
-    throw new ConsentError(403, "guardian_mismatch", "the verified guardian must be the person giving consent");
+  if (out.guardianSubjectId !== actorId || typeof subjectId !== "string" || verified.subjectId !== subjectId)
+    throw new ConsentError(403, "guardian_mismatch", "the verified guardian must be the person giving consent, verified for this person");
   return out;
 }
 
@@ -313,7 +314,7 @@ export function createConsentCapture(deps, { allowAssisted = true } = {}) {
     const trace = Object.fromEntries(["requestId", "sourceAddress"].filter((f) => session[f] != null).map((f) => [f, session[f]]));
     await authorizationGuard.require(session.actorId, "consent:write", session.subjectId, trace);       // R16
 
-    const guardian = ctx.guardian ? pickGuardian(ctx.guardian, session.actorId) : null;                // R18
+    const guardian = ctx.guardian ? pickGuardian(ctx.guardian, session.actorId, session.subjectId) : null;           // R18
     const proxy = session.actorId !== session.subjectId;                                                // R19
     if (proxy && !(allowAssisted && session.actorType === "staff") && !guardian)
       throw new ConsentError(403, "proxy_not_allowed", "only the person, recorded staff or a verified guardian may choose");

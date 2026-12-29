@@ -79,9 +79,10 @@ function setup({ options = {}, data, profiles = {}, disclosures = [], reader, te
         query: `SELECT DISTINCT subject_id FROM ${store} WHERE class = ANY($1) AND updated_at BETWEEN $2 AND $3` };
     },
   }]));
-  const profileMap = { u1: { preferredLanguage: "en", registeredChannels: ["email", "sms"] }, u2: { preferredLanguage: "hi", registeredChannels: ["sms"] },
-    u4: { preferredLanguage: "ta", registeredChannels: [] }, c1: { preferredLanguage: "en", isChild: true, guardianSubjectId: "g1", registeredChannels: ["email"] },
-    g1: { preferredLanguage: "hi", registeredChannels: ["email"] }, ...profiles };
+  const profileMap = { u1: { preferredLanguage: "en", isChild: false, registeredChannels: ["email", "sms"] },
+    u2: { preferredLanguage: "hi", isChild: false, registeredChannels: ["sms"] }, u4: { preferredLanguage: "ta", isChild: false, registeredChannels: [] },
+    c1: { preferredLanguage: "en", isChild: true, guardianSubjectId: "g1", registeredChannels: ["email"] },
+    g1: { preferredLanguage: "hi", isChild: false, registeredChannels: ["email"] }, ...profiles };
   const subjectProfile = { get: async (id) => profileMap[id] ?? null };
   const disclosureLog = { forSubject: async (id) => disclosures.filter((d) => d.subjectId === id) };
   const tpl = templates ?? { en: template("en"), hi: template("hi") };
@@ -177,6 +178,11 @@ test("T02 a child's notice also reaches the guardianSubjectId account, in the gu
   await b.breach.send(b.ctx("im1"), await b.ready());
   assert.ok(b.sent.some((s) => s.to === "c1"));
   assert.equal(b.alerts.filter((x) => x.name === "breach-guardian-missing")[0].count, 1);
+  // an unknown child flag is never read as "adult" (as 04 and 32): the guardian on file is told; none on file alerts
+  const u = setup({ profiles: { c1: { preferredLanguage: "en", guardianSubjectId: "g1", registeredChannels: [] }, u2: { registeredChannels: [] } } });
+  await u.breach.send(u.ctx("im1"), await u.ready());
+  assert.ok(u.sent.some((s) => s.to === "g1" && s.data.forGuardian === true));
+  assert.equal(u.alerts.filter((x) => x.name === "breach-guardian-missing")[0].count, 1);   // u2: flag unknown, no guardian
   // D5 account-holder only
   const c = setup({ options: { guardians: "account-holder" } });
   await c.breach.send(c.ctx("im1"), await c.ready());

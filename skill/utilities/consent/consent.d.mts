@@ -2,6 +2,9 @@
 // Keep in step with consent.mjs. consent.test.mjs does not check this file: run the command in README.md,
 // section "TypeScript", after changing either file.
 
+import type { GuardianFields, GuardianVerification } from "../shared-bindings.mjs";
+export type { GuardianFields, GuardianVerification };
+
 export type ConsentState = "granted" | "denied" | "withdrawn" | "expired";
 export type CaptureState = "granted" | "denied";
 export type ConsentSource = "direct" | "consentManager";
@@ -13,17 +16,11 @@ export declare const SOURCES: readonly ConsentSource[];
 export declare const ANY_CHANNEL: "any";
 export declare const ACTOR_TYPES: readonly ActorType[];
 export declare const REQUIRED_FIELDS: readonly (keyof ConsentRecord)[];
-export declare const GUARDIAN_FIELDS: readonly (keyof GuardianVerification)[];
+export declare const GUARDIAN_FIELDS: readonly (keyof GuardianFields)[];
 export declare const HASHED_FIELDS: readonly (keyof ConsentRecord)[];
 export declare const CLIENT_FIELDS: readonly ("purposeId" | "channel" | "state")[];
 export declare const GENESIS: "genesis";
 
-export interface GuardianVerification {
-  guardianSubjectId: string;
-  verificationMethod: string;
-  verificationRef: string;
-  verifiedBy: string;
-}
 
 export interface ConsentRecord {
   subjectId: string;
@@ -81,7 +78,8 @@ export declare function verifyChain(
 ): ChainResult;
 export declare function validateRecord(record: ConsentRecord): void;
 export declare function parseChoices(body: unknown): { purposeId: string; channel: string; state: CaptureState }[];
-export declare function pickGuardian(verified: unknown, actorId: string): GuardianVerification;
+/** 403 `guardian_unverified` (a field missing) or `guardian_mismatch` (another guardian, or verified for another person). */
+export declare function pickGuardian(verified: unknown, actorId: string, subjectId: string): GuardianFields;
 
 /** Storage adapter. `Tx` is whatever your driver uses for a transaction (a client, a connection, or nothing). */
 export interface ConsentAdapter<Tx = unknown> {

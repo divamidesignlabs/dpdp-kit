@@ -2,7 +2,7 @@
 // Keep in step with guardian.mjs. guardian.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
-import type { GuardianVerification } from "../consent/consent.mjs";
+import type { GuardianVerification } from "../shared-bindings.mjs";
 export type { GuardianVerification };
 
 export type Mode = "children" | "adults-only";

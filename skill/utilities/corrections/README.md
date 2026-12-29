@@ -41,7 +41,7 @@ check out submodules, copy the code files into the project and record that in `.
 // server/src/dpdp/corrections.js (or .ts)
 import { createCorrections, loadFieldRules, toHttp } from "../../../dpdp-kit/skill/utilities/corrections/corrections.mjs";
 import { auditRecorder, auditContext, authorizationGuard, registers, requestRegister, notifier, contactSource, clockSource,
-         secretStore, alertSink, rateLimiter, processorNotifier, identityVerifier, erasureQueue, disclosureLog } from "./bindings.js";
+         secretStore, alertSink, rateLimiter, processorNotifier, identityVerifier, erasureQueue, disclosureLog, fieldCipher } from "./bindings.js";
 import { correctionStore } from "./correction-store.js";     // your database, see "Adapter" below
 import { fieldRules } from "./correction-field-rules.js";      // D1, D2, D4, D5, D6 per field
 
@@ -50,7 +50,7 @@ const correctionFieldRules = loadFieldRules(fieldRules, registers.dataInventory,
 export const corrections = createCorrections({
   correctionFieldRules, correctionStore, authorizationGuard, auditRecorder, requestRegister, notifier, contactSource,
   clockSource, secretStore, alertSink, rateLimiter, recipientRegister: registers.recipientRegister, disclosureLog,
-  processorNotifier, identityVerifier, erasureQueue,
+  processorNotifier, identityVerifier, erasureQueue, fieldCipher,                   // fieldCipher: 05, once built
 }, { purposeId: "rights-requests", evidenceClassId: "correction.evidence" });
 
 const send = (res, fn) => fn.then(({ status, body }) => res.status(status).json(body),
@@ -146,6 +146,7 @@ may act for a person (D7).
 | `secretStore` | `read(keyId)` for each rule's `keyId`: at least 32 bytes (`keyBytes`), never in the database (26) |
 | `recipientRegister` | `get(id)`, `list({ dataClasses })` (27). Needed for D8 "all" |
 | `disclosureLog` (optional) | `forSubject(subjectId)` returns the shared `DisclosureRow` (`../shared-bindings.d.mts`); this utility reads `recipientId` and `dataClasses`. Narrows D8 to recipients that received this person's data. Its producer is 04 (sharing time). Until 04 is built, leave it out: D8 then tells every recipient registered for the class, which is wider but never misses one. Do not build it from 13's `data.disclose` records unless they carry `dataClasses` |
+| `fieldCipher` (optional, 05) | `isHighRisk(store, field)` and `seal({ store, subjectId }, record)`: 05's `createFieldCipher(...)`. A new value for a field in a D3 high-risk class is sealed per inventory copy **before** the correction transaction opens (it reads `secretStore`: rule 9), and `writeValue` receives the sealed `v1:` value. Without it, values are written as given |
 | `processorNotifier` | The shared `ProcessorNotifier` (one object for 03, 17 and 18); this utility calls only `correct(recipientId, { subjectId, classIds, fields, requestId, noticeId })`, which returns `{ confirmed, ref? }`; `confirmed: false` is recorded as failed and alerts, a throw means a transport error. Your notifier sends the current values of `fields` from your store; this utility never passes values to it. `noticeId` makes a repeat idempotent. **It goes to every recipient of the class, other fiduciaries too** (s.8(3) asks you to tell each one you shared with), not only processors: make `correct` deliver to fiduciary partners as well, or each of their corrections fails and alerts until it does |
 | `erasureQueue` | `request({ subjectId, classIds: [evidenceClassId], trigger: "purpose_end" })` for D5 uploads once decided (17). No `requestId`: the correction request is already closed, and 17 must not close it again |
 | `alertSink` | `raise("correction-propagation-failed", { requestId, recipientId, noticeId, reason })` (`not_confirmed`, `send_failed`, `unknown_recipient`), `raise("correction-history-undecryptable", { entryId, keyId, requestId })` |
@@ -167,7 +168,9 @@ may act for a person (D7).
 Each apply runs in one `correctionStore.transaction`: read the old value, write each inventory copy, append history,
 then `auditRecorder.write(tx, ...)` and update the pending row. Any failure rolls back all of it (R11). The register,
 recipients and notices come after the commit. A store the transaction cannot reach (a search index, a warehouse)
-gets an outbox row from `writeValue` inside the transaction, and a worker applies it.
+gets an outbox row from `writeValue` inside the transaction, and a worker applies it. With 05's `fieldCipher` bound,
+the new value of a high-risk field is sealed before `BEGIN` (for a reviewed change, from the pending row read before
+the transaction) and only the sealed value is written inside it.
 
 **PostgreSQL:** `BEGIN`; `getPending(requestId, tx)` is `SELECT ... FOR UPDATE`, so two reviewers cannot both count
 as the first; `COMMIT` or `ROLLBACK`. The audit table must be in the same database for `write(tx, ...)` to join it.

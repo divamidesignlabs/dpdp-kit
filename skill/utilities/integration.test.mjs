@@ -1,9 +1,11 @@
-// Kit-level test: the fifteen utilities wired together with their DEFAULT options and no adapter, wrapper or second
+// Kit-level test: the twenty utilities wired together with their DEFAULT options and no adapter, wrapper or second
 // recorder in between, as a host app would wire them. Each utility's own tests prove its control; this file proves
 // that their contracts fit (purposeId on every event, role fields, D2 failure modes, list events, types of calls,
 // for batch 2: the 31 register's verify / close rules, rightsRequestId, the erasure hand-over and its close; for
 // batch 3: the real sessionStore and rateLimiter in place of stubs, 12's sign-in flow recorded by 14 on one hasher,
-// role removal ending sessions, CSRF and public rate-limit refusals in the audit trail).
+// role removal ending sessions, CSRF and public rate-limit refusals in the audit trail; for batch 4: 04's real
+// disclosureLog fed by purposeCheck.disclose, refusals, objections, 05's sealed fields, 32's guardian check through 02,
+// 30's breach notices and 28's non-prod guard).
 // Run: node --test skill/utilities/*.test.mjs skill/utilities/*/*.test.mjs
 
 import assert from "node:assert/strict";
@@ -25,6 +27,12 @@ import { createMemoryAdapter as createSessionAdapter, createSessions } from "./s
 import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter, createRouteTable } from "./ratelimit/ratelimit.mjs";
 import { createAttemptRecorder, createIdentifierHasher, outcomeFor } from "./attempts/attempts.mjs";
 import { createCsrfGuard } from "./webguard/webguard.mjs";
+import { createDisclosureLog, createMemoryAdapter as createPurposeAdapter, createObjections, createPurposeCheck, loadFlowPurposeMap,
+  toHttp as purposeHttp } from "./purpose/purpose.mjs";
+import { createFieldCipher, isSealedValue } from "./minimise/minimise.mjs";
+import { createNonProdGuard } from "./masking/masking.mjs";
+import { createBreachNotices, createMemoryAdapter as createBreachAdapter } from "./breach/breach.mjs";
+import { createGuardian, createMemoryOrderAdapter } from "./guardian/guardian.mjs";
 
 const SECURITY = "security-monitoring";
 const row = (cls, purposeIds) => ({
@@ -203,9 +211,9 @@ const MAILER = {
 };
 const REGISTERS_2 = {
   dataInventory: [row("contact.email", ["learner-support", "course-offers", DUTIES]), row("marketing.prefs", ["course-offers"]),
-    row("profile.name", ["learner-support"]), row("network.ip", [SECURITY])],
+    row("profile.name", ["learner-support"]), row("network.ip", [SECURITY]), row("identity.govid", ["learner-support"])],
   purposeRegister: [
-    purpose("learner-support", "s.7(a)", "service", ["contact.email", "profile.name"], { recipients: ["mailer"] }),
+    purpose("learner-support", "s.7(a)", "service", ["contact.email", "profile.name", "identity.govid"], { recipients: ["mailer"] }),
     purpose("course-offers", "consent", "marketing", ["contact.email", "marketing.prefs"], { channels: ["email"], recipients: ["mailer"] }),
     purpose(SECURITY, "s.7(a)", "service", ["network.ip"]),
     purpose(DUTIES, "s.7(d)", "legal", ["contact.email"], { groundBasis: "DPDP Act s.5, s.11 to s.14; r.8(3)" }),
@@ -218,14 +226,32 @@ const CATALOGUE_2 = {
     "consent:write": { self: true, event: null }, "consent:read": { self: true, event: null }, "notice:publish": { event: null, purposeId: DUTIES },
     "personal-data:export": { self: true, purposeId: DUTIES }, "correction:request": { self: true, event: null },
     "correction:review": { event: null }, "correction:history": { event: "data.read", purposeId: DUTIES },
+    // batch 4: 04's flow permissions, 30's and 32's (conventions.md, "Permissions hosts add to 07's catalogue")
+    "support:send": { event: null, purposeId: "learner-support" }, "offers:use": { event: "data.read", purposeId: "course-offers" },
+    "breach:manage": { event: null, purposeId: DUTIES }, "breach:approve": { event: null, purposeId: DUTIES },
+    "breach:report": { event: null, purposeId: DUTIES }, "guardian:review": { event: null },
   },
   roles: {
     "notice-editor": { permissions: ["notice:publish"], privileged: true },
     "support-agent": { permissions: ["consent:write", "correction:request"] },
     "correction-reviewer": { permissions: ["correction:review", "correction:history"] },
     "rights-desk": { permissions: ["personal-data:export"] },
+    "mail-job": { permissions: ["support:send"] }, "offers-job": { permissions: ["offers:use"] },
+    "incident-manager": { permissions: ["breach:manage", "breach:report"] }, dpo: { permissions: ["breach:approve"] },
+    parent: { permissions: ["consent:write"] },                     // on a non-self subject; 32's link check limits it
   },
 };
+// 04: one purpose and permission per flow.
+const FLOWS_2 = { version: "2026-12-29", flows: {
+  "support-mail-send": { purposeId: "learner-support", permission: "support:send", kind: "disclose", dataClasses: ["contact.email"] },
+  "offers-target": { purposeId: "course-offers", permission: "offers:use", channel: "email", dataClasses: ["contact.email"] },
+} };
+const PROFILES_2 = {
+  u1: { isChild: false, preferredLanguage: "en", registeredChannels: ["email"] }, u2: { isChild: false, registeredChannels: [] },
+  c1: { isChild: true, guardianSubjectId: "p1", registeredChannels: [] }, c2: { isChild: true, guardianSubjectId: "p1", registeredChannels: [] },
+  p1: { isChild: false, preferredLanguage: "en", registeredChannels: ["email"] },
+};
+const GOVID_KEY = "field-key-govid";
 const CONTACT = { role: "Data Protection Officer", name: "Data Protection Officer", email: "dpo@example.in", isDpo: true };
 const LINKS = { notice: "/privacy", withdraw: "/privacy/consents", rights: "/privacy/requests", grievance: "/privacy/grievance",
   board: "https://board.example.in/complaints" };
@@ -237,7 +263,8 @@ const NOTICE_TEXT = {
     [SECURITY]: { purpose: "Keep the service secure", uses: "Detect misuse" },
     [DUTIES]: { purpose: "Meet our legal duties", uses: "Answer your requests and keep the records the law requires" },
   },
-  dataClasses: { "contact.email": "Email address", "marketing.prefs": "Offer preferences", "profile.name": "Display name", "network.ip": "IP address" },
+  dataClasses: { "contact.email": "Email address", "marketing.prefs": "Offer preferences", "profile.name": "Display name", "network.ip": "IP address",
+    "identity.govid": "Government ID number" },
   retention: { days: "Kept {days} days after we last use it ({basis})", none: "Erased when no longer needed, after the minimum the law sets",
     provisional: "How long we keep it is being decided by {decidedBy}" },
   recipients: { mailer: "Email delivery service in India" },
@@ -250,6 +277,7 @@ const SCHEDULE_2 = [
   { classId: "marketing.prefs", retainDays: null, owner: "DPO" },
   { classId: "profile.name", retainDays: 365, basis: "r.8(3) minimum", owner: "DPO" },
   { classId: "network.ip", retainDays: 180, basis: "CERT-In directions", owner: "security-lead" },
+  { classId: "identity.govid", retainDays: 365, basis: "r.8(3) minimum", owner: "DPO" },
 ];
 const CORRECTION_KEY = "corrections-key";
 const FIELD_RULES = {
@@ -259,20 +287,19 @@ const FIELD_RULES = {
   ip: { classId: "network.ip", route: "review", editable: false, keyId: CORRECTION_KEY, validate: (v) => String(v) },
 };
 
-// One disclosureLog in the shared DisclosureRow shape: 18 narrows corrections by it, 19 lists it in Part 3.
-const DISCLOSURES_2 = [{ subjectId: "u1", recipientId: "mailer", purposeId: "learner-support", dataClasses: ["contact.email"], at: "2026-12-01T00:00:00.000Z" }];
 
 const D1_ANSWERS = { "otp-send": { addressLimit: 10 }, signup: { limit: 20 }, "password-reset": { limit: 5 }, "public-form": { limit: 30 },
   export: { limit: 10 } };
 
 function app2() {
-  const alerts = [], stops = [], restricts = [], corrections = [], verifications = [], proofs = [], extraData = {};
+  const alerts = [], stops = [], restricts = [], corrections = [], verifications = [], proofs = [], extraData = {}, sealedRows = {}, sent = [];
   let now = new Date("2026-12-28T10:00:00.000Z");
   const clockSource = { now: () => new Date(now) };
   const alertSink = { raise: async (name, details) => { alerts.push({ name, ...details }); } };
-  let consentStore;
+  let consentStore, objections;
   const groundFor = async (subjectId, purposeId) => {                       // 27: does the person still have a ground?
     const p = registers.purposeRegister.get(purposeId);
+    if (p.ground === "s.7(a)") return !(await objections.has(subjectId, purposeId));   // 04's objectionRegister
     return p.ground !== "consent" || consentStore.hasConsent(subjectId, purposeId, "email");
   };
   const registers = loadRegisters(REGISTERS_2, { groundFor });
@@ -280,17 +307,22 @@ function app2() {
   const auditRecorder = createAuditRecorder({ adapter: auditAdapter, clockSource, alertSink });
   const auditContext = createAuditContext({ clientAddressResolver: { resolve: (req) => req.address ?? null } });
   const secretStore = createSecretStore({
-    provider: createMemoryProvider({ "consent-ledger-hmac-key": "a1".repeat(32), [CORRECTION_KEY]: "c3".repeat(32) }), clockSource, alertSink,
+    provider: createMemoryProvider({ "consent-ledger-hmac-key": "a1".repeat(32), [CORRECTION_KEY]: "c3".repeat(32), [GOVID_KEY]: "d4".repeat(32) }),
+    clockSource, alertSink,
     inventory: [
       { name: "consent-ledger-hmac-key", purpose: "consent chain", owner: "security-lead", kind: "hmac-key", minBytes: 32, encoding: "hex",
         rotationDays: null, noRotationReason: "consent rows carry no key id" },
       { name: CORRECTION_KEY, purpose: "correction history", owner: "security-lead", kind: "encryption-key", minBytes: 32, encoding: "hex",
         rotationDays: null, noRotationReason: "history rows carry their key id" },
+      { name: GOVID_KEY, purpose: "05 high-risk fields", owner: "security-lead", kind: "encryption-key", minBytes: 32, encoding: "hex",
+        rotationDays: null, noRotationReason: "sealed values carry their key id" },
     ],
   });
   const roleStore = createMemoryRoleStore({
-    actors: { u1: "user", u2: "user", ed1: "staff", s1: "staff", r1: "staff", d1: "staff" },
-    assignments: [["ed1", "notice-editor"], ["s1", "support-agent"], ["r1", "correction-reviewer"], ["d1", "rights-desk"]],
+    actors: { u1: "user", u2: "user", ed1: "staff", s1: "staff", r1: "staff", d1: "staff", c1: "user", c2: "user", p1: "user",
+      "svc-mail": "service", "svc-offers": "service", im1: "staff", dpo1: "staff" },
+    assignments: [["ed1", "notice-editor"], ["s1", "support-agent"], ["r1", "correction-reviewer"], ["d1", "rights-desk"],
+      ["svc-mail", "mail-job"], ["svc-offers", "offers-job"], ["im1", "incident-manager"], ["dpo1", "dpo"], ["p1", "parent"]],
   });
   const authorizationGuard = createAuthorizationGuard({ catalogue: loadCatalogue(CATALOGUE_2), roleStore, auditRecorder, alertSink, clockSource,
     securityPurposeId: SECURITY, purposeRegister: registers.purposeRegister });
@@ -311,8 +343,12 @@ function app2() {
     erase: async () => ({ confirmed: true }),
     correct: async (recipientId, notice) => { corrections.push({ recipientId, ...notice }); return { confirmed: true, ref: "c-1" }; },
   };
-  const notifier = { send: async () => {} };
-  const disclosureLog = { forSubject: async (subjectId) => DISCLOSURES_2.filter((d) => d.subjectId === subjectId) };
+  // conventions.md: notifier.send may return { status?, ok?, ref? }; a throw, ok: false or status "failed" is a failed send.
+  const notifier = { send: async (subjectId, templateId, data, opts) => { sent.push({ subjectId, templateId, data, channels: opts?.channels ?? null });
+    return { status: "sent", ref: `msg-${sent.length}` }; } };
+  const subjectProfile = { get: async (id) => PROFILES_2[id] ?? null };
+  const purposeAdapter = createPurposeAdapter();
+  const disclosureLog = createDisclosureLog({ adapter: purposeAdapter });   // 04's real log: purposeCheck.disclose writes it
   // 31 R12: the desk's intake and verify routes pass this as onVerified (requests README, "Routing").
   const routeVerified = async (row) => {
     if (row.type !== "erasure") return;
@@ -322,12 +358,19 @@ function app2() {
   };
 
   const retentionSchedule = createRetentionSchedule(SCHEDULE_2);
+  const fieldCipher = createFieldCipher({ dataInventory: registers.dataInventory, secretStore, auditRecorder, alertSink },
+    { highRiskClasses: { "identity.govid": GOVID_KEY }, rightsPurposeIds: [DUTIES] });   // 05
+  const flowPurposeMap = loadFlowPurposeMap(FLOWS_2, { purposeRegister: registers.purposeRegister });   // 04
   const noticeRegistry = createNoticeRegistry({ adapter: createNoticeAdapter(), purposeRegister: registers.purposeRegister,
     recipientRegister: registers.recipientRegister, retentionSchedule, contactSource, authorizationGuard, auditRecorder,
     alertSink, clockSource, notifier }, { noticePurposeId: DUTIES, links: LINKS });
   consentStore = createConsentStore({ adapter: createConsentAdapter(), secretStore, alertSink, clockSource });
+  const guardian = createGuardian({ subjectProfile, adapter: createMemoryOrderAdapter(), authorizationGuard, auditRecorder, clockSource,
+    alertSink, purposeRegister: registers.purposeRegister, consentStore,
+    ageVerifier: { verify: async ({ subjectId }) => (subjectId === "p1" ? { adult: true, ref: "kyc-p1" } : { adult: false }) } },
+  { mode: "children", purposeId: DUTIES });                                // 32
   const consent = createConsentCapture({ consentStore, noticeRegistry, authorizationGuard, auditRecorder, clockSource,
-    purposeRegister: registers.purposeRegister });
+    purposeRegister: registers.purposeRegister, subjectProfile });
   const requestRegister = createRequestRegister({ adapter: createRequestAdapter(), clockSource, auditRecorder, alertSink, identityVerifier,
     contactSource, purposeRegister: registers.purposeRegister, purposeId: DUTIES, serviceActorId: "rights-desk", deadlines: { grievance: 30 } });
   const erasureQueue = createErasureQueue({ adapter: createMemoryQueueAdapter(), dataInventory: registers.dataInventory,
@@ -336,6 +379,11 @@ function app2() {
     retentionSchedule, processingLog: { lastProcessedAt: async () => "2026-12-01T00:00:00.000Z" },
     storeErasers: { "postgres-main": { restrict: async () => {}, erase: async () => {}, holds: async () => false } },
     processorNotifier, requestRegister, notifier, auditRecorder, alertSink, clockSource, erasurePurposeId: DUTIES });
+  objections = createObjections({ adapter: purposeAdapter, purposeRegister: registers.purposeRegister,
+    recipientRegister: registers.recipientRegister, authorizationGuard, auditRecorder, processorNotifier, erasureQueue, alertSink, clockSource });
+  const purposeCheck = createPurposeCheck({ flowPurposeMap, purposeRegister: registers.purposeRegister,
+    recipientRegister: registers.recipientRegister, consentStore, objectionRegister: objections, subjectProfile, authorizationGuard,
+    auditRecorder, alertSink, clockSource, disclosureLog }, { securityPurposeId: SECURITY });   // 04, defaults
   const withdrawal = createWithdrawal({ consentStore, auditRecorder, authorizationGuard, clockSource, recipientRegister: registers.recipientRegister,
     processorNotifier, erasureQueue, purposeRegister: registers.purposeRegister, alertSink, adapter: createWithdrawalAdapter(), requestRegister,
     notifier }, { confirmWithinHours: 72 });
@@ -343,16 +391,34 @@ function app2() {
     values: { "postgres-main": { u1: { email: "asha@old.example", name: "Asha" } } } });
   const correctionsApi = createCorrections({ correctionFieldRules: loadFieldRules(FIELD_RULES, registers.dataInventory), correctionStore,
     authorizationGuard, auditRecorder, requestRegister, notifier, contactSource, clockSource, secretStore, alertSink, rateLimiter,
-    recipientRegister: registers.recipientRegister, processorNotifier, identityVerifier, erasureQueue, disclosureLog }, { purposeId: DUTIES });
+    recipientRegister: registers.recipientRegister, processorNotifier, identityVerifier, erasureQueue, disclosureLog, fieldCipher }, { purposeId: DUTIES });
   const exporter = createAccessExport({ identityVerifier, authorizationGuard, rateLimiter, requestRegister, auditRecorder, clockSource, alertSink,
     dataInventory: registers.dataInventory, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
     disclosureLog, contactSource,
-    storeReaders: { "postgres-main": async (subjectId) => [{ data: { email: `${subjectId}@example.in`, name: "Asha", ...extraData } }] } },
+    storeReaders: { "postgres-main": async (subjectId, fields, ctx) => {
+      const row = { email: `${subjectId}@example.in`, name: "Asha", ...extraData, ...(sealedRows[subjectId] ?? {}) };
+      const sealed = fieldCipher.highRiskFields("postgres-main").filter((f) => fields.includes(f) && row[f] != null);
+      return [{ data: sealed.length && ctx?.rightsRequestId                   // export/README.md, "Store readers": open 05's fields
+        ? await fieldCipher.open(ctx, { store: "postgres-main", subjectId, purposeId: ctx.purposeId, rightsRequestId: ctx.rightsRequestId,
+          resourceType: "access-request" }, row, sealed)
+        : row }];
+    } } },
   { purposeId: DUTIES });
+  const storeScanners = { "postgres-main": { subjectsWith: async () => ({ subjectIds: ["u1", "c1"],
+    query: "SELECT DISTINCT user_id FROM users WHERE updated_at BETWEEN $2 AND $3" }) } };
+  const breachTemplates = { get: async (templateId, language) => (templateId === "export-leak" && language === "en"
+    ? { templateId, language, version: "1", approvedBy: "dpo1", approvedAt: "2026-12-01T00:00:00.000Z",
+      slots: ["description", "consequences", "mitigation", "safetySteps", "contact"] } : null) };
+  const breach = createBreachNotices({ adapter: createBreachAdapter(), dataInventory: registers.dataInventory, storeScanners, subjectProfile,
+    disclosureLog, breachTemplates, notifier, contactSource, auditRecorder, alertSink, clockSource, authorizationGuard, requestRegister,
+    purposeRegister: registers.purposeRegister },
+  { purposeId: DUTIES, languages: ["en"], allowedOrigins: ["https://app.example.in"], templateIds: ["export-leak"],
+    deadlines: { noticeHours: 24 } });                                     // 30: D8 decided, so no provisional alert
   const records = (type) => auditAdapter.records().filter((r) => !type || r.eventType === type);
   const ctxOf = (actorId, actorType, extra = {}) => auditContext.fromRequest({ session: { actorId, actorType }, requestId: `req-${actorId}-${extra.n ?? 1}`, address: "203.0.113.9" });
   return { alerts, stops, restricts, corrections, verifications, proofs, extraData, noticeRegistry, consent, consentStore, requestRegister,
     erasureQueue, withdrawal, correctionsApi, correctionStore, exporter, records, ctxOf, routeVerified, retentionSchedule,
+    purposeCheck, objections, disclosureLog, fieldCipher, sealedRows, guardian, breach, sent, auditContext,
     setNow: (d) => { now = new Date(d); } };
 }
 
@@ -365,6 +431,12 @@ async function shownAndGranted(a, subjectId = "u1") {
   Object.assign(session, await a.noticeRegistry.markShown(session, { version: notice.version, hash: notice.hash }));
   await a.consent.capture(session, { choices: [{ purposeId: "course-offers", channel: "email", state: "granted" }] });
   return session;
+}
+
+/** 04: a real send to the mailer through purposeCheck.disclose, which writes the one disclosureLog row 18 and 19 read. */
+async function discloseEmail(a, subjectId = "u1") {
+  return a.purposeCheck.disclose(a.auditContext.forJob("svc-mail", { requestId: "job-mail-1" }), "support-mail-send",
+    { subjectId, recipientId: "mailer" });
 }
 
 test("batch 2: the real notice registry's markShown feeds consent capture; the record cites the shown notice", async () => {
@@ -421,6 +493,7 @@ test("batch 2: a self-service download through export opens, verifies and closes
 
 test("batch 2: a staff-assisted correction is verified by the real 31 register, reviewed and closed fulfilled", async () => {
   const a = app2();
+  await discloseEmail(a);                                                    // 18 tells the recipients 04's log names
   const staff = a.ctxOf("s1", "staff");
   const res = await a.correctionsApi.submit({ subjectId: "u1", actorId: staff.actorId, actorType: staff.actorType, requestId: staff.requestId },
     { changes: [{ field: "email", value: "Asha@New.example" }], reason: "learner called the help line" }, { proof: "id-checked" });
@@ -518,6 +591,7 @@ test("batch 2: a verified erasure request is routed to 17 by onVerified, and the
 
 test("batch 2: one disclosureLog feeds 18 and 19; 18's sealed history value is withheld from 19's file", async () => {
   const a = app2();
+  await discloseEmail(a);
   const me = a.ctxOf("u1", "user");
   const res = await a.correctionsApi.submit({ subjectId: "u1", actorId: me.actorId, actorType: me.actorType, requestId: me.requestId },
     { changes: [{ field: "email", value: "asha@new.example" }] });
@@ -534,6 +608,135 @@ test("batch 2: one disclosureLog feeds 18 and 19; 18's sealed history value is w
   assert.ok(!out.body.toString("utf8").includes(entry.newValue));
   assert.deepEqual(doc.sharedWith.map((r) => [r.recipientId, r.dataClasses]), [["mailer", ["contact.email"]]]);
   assert.deepEqual(a.alerts, []);
+});
+
+// ---- Batch 4: purpose (04), minimise (05), masking (28), breach (30), guardian (32), on default options -------------
+
+const asSession = (ctx, subjectId) => ({ subjectId, actorId: ctx.actorId, actorType: ctx.actorType, requestId: ctx.requestId, sourceAddress: ctx.sourceAddress });
+
+test("batch 4: a send through 04's purposeCheck.disclose is the disclosureLog row 19 shows and 18 picks its recipients from", async () => {
+  const a = app2();
+  const { dataClasses } = await discloseEmail(a);
+  assert.deepEqual(dataClasses, ["contact.email"]);
+  const [row] = await a.disclosureLog.forSubject("u1");
+  assert.deepEqual([row.recipientId, row.purposeId, row.dataClasses, row.lawfulRequest, row.suppressed], ["mailer", "learner-support", ["contact.email"], false, false]);
+  const [ev] = a.records("data.disclose");
+  assert.deepEqual([ev.actorId, ev.actorType, ev.subjectId, ev.purposeId, ev.dataClasses], ["svc-mail", "service", "u1", "learner-support", ["contact.email"]]);
+  const me = a.ctxOf("u1", "user");
+  const doc = JSON.parse((await a.exporter.exportMine({ ...asSession(me), stepUpAt: "2026-12-28T09:59:00.000Z" })).body.toString("utf8"));
+  assert.deepEqual(doc.sharedWith.map((r) => [r.recipientId, r.dataClasses]), [["mailer", ["contact.email"]]]);
+  assert.deepEqual((await a.disclosureLog.forSubject("u2")), []);                            // u2: nothing disclosed, nothing told
+  const res = await a.correctionsApi.submit(asSession(me, "u1"), { changes: [{ field: "email", value: "asha@new.example" }] });
+  await a.correctionsApi.review({ actorId: "r1", actorType: "staff", requestId: "req-r1-1" }, res.body.reference, { decision: "approve" });
+  assert.deepEqual(a.corrections.map((c) => c.recipientId), ["mailer"]);
+  assert.deepEqual(a.alerts, []);
+});
+
+test("batch 4: a use with no consent and a use outside the purpose get the same 403 body and a purpose.denied record each", async () => {
+  const a = app2();
+  const job = a.auditContext.forJob("svc-offers", { requestId: "job-offers-1" });
+  const noConsent = await a.purposeCheck.check(job, "offers-target", { subjectId: "u2" }).catch((e) => e);
+  const outside = await a.purposeCheck.check(job, "offers-target", { subjectId: "u2", dataClasses: ["profile.name"] }).catch((e) => e);
+  assert.deepEqual(purposeHttp(noConsent), purposeHttp(outside));
+  assert.deepEqual([purposeHttp(noConsent).status, purposeHttp(noConsent).body.error ?? noConsent.code], [403, "purpose_denied"]);
+  assert.deepEqual(a.records("purpose.denied").map((r) => [r.actorId, r.subjectId, r.purposeId, r.failureCategory, r.outcome]),
+    [["svc-offers", "u2", "course-offers", "no_consent", "denied"], ["svc-offers", "u2", "course-offers", "class_outside_purpose", "denied"]]);
+  await shownAndGranted(a, "u1");                                                             // 02's real record
+  await a.purposeCheck.check(job, "offers-target", { subjectId: "u1" });                      // now allowed
+  assert.deepEqual(a.alerts, []);
+});
+
+test("batch 4: an objection to an s.7(a) use stops the processor, hands the purpose's classes to 17 and refuses the next send", async () => {
+  const a = app2();
+  await discloseEmail(a);
+  const me = a.ctxOf("u1", "user");
+  const res = await a.objections.object(asSession(me, "u1"), { purposeId: "learner-support" });
+  assert.ok(res.status === 201 || res.status === 200, String(res.status));
+  assert.deepEqual(a.stops.map((x) => [x.recipientId, x.subjectId, x.purposeId, x.channel]), [["mailer", "u1", "learner-support", "any"]]);
+  const status = await a.erasureQueue.statusFor("u1");
+  assert.deepEqual(status.map((x) => [x.classId, x.trigger]).sort(), [["identity.govid", "objection"], ["profile.name", "objection"]]);   // email: still a ground
+  assert.equal(await a.objections.has("u1", "learner-support"), true);
+  const again = await discloseEmail(a).catch((e) => e);
+  assert.equal(again.status, 403);
+  assert.equal(a.records("purpose.denied").at(-1).failureCategory, "objected");
+  assert.deepEqual(a.records("objection.received").map((r) => [r.actorId, r.subjectId, r.purposeId]), [["u1", "u1", "learner-support"]]);
+  assert.deepEqual(a.alerts, []);
+});
+
+test("batch 4: a 05 high-risk field is sealed, opened under its purpose with a data.read, and exported in clear for the person", async () => {
+  const a = app2();
+  a.sealedRows.u1 = await a.fieldCipher.seal({ store: "postgres-main", subjectId: "u1" }, { govid: "ABCDE1234F" });
+  assert.ok(isSealedValue(a.sealedRows.u1.govid));
+  const staff = a.ctxOf("s1", "staff");
+  const opened = await a.fieldCipher.open(staff, { store: "postgres-main", subjectId: "u1", purposeId: "learner-support" }, a.sealedRows.u1, ["govid"]);
+  assert.equal(opened.govid, "ABCDE1234F");
+  const me = a.ctxOf("u1", "user");
+  const out = await a.exporter.exportMine({ ...asSession(me), stepUpAt: "2026-12-28T09:59:00.000Z" });
+  const doc = JSON.parse(out.body.toString("utf8"));
+  assert.equal(doc.personalData[0].records[0].values.govid, "ABCDE1234F");                   // the person's own data, in clear
+  assert.deepEqual(doc.manifest.withheld, []);
+  const rid = a.records("data.export")[0].rightsRequestId;
+  assert.deepEqual(a.records("data.read").map((r) => [r.actorId, r.subjectId, r.purposeId, r.dataClasses, r.rightsRequestId ?? null]),
+    [["s1", "u1", "learner-support", ["identity.govid"], null], ["u1", "u1", DUTIES, ["identity.govid"], rid]]);
+  assert.deepEqual(a.alerts, []);
+});
+
+test("batch 4: a parent verified by 32 for child c1 is refused when consenting for c2, and accepted for c1", async () => {
+  const a = app2();
+  await a.noticeRegistry.publish("ed1", { en: NOTICE_TEXT }, { requestId: "req-ed1" });
+  const parent = a.ctxOf("p1", "user");
+  const notice = await a.noticeRegistry.current("en");
+  const sessionFor = async (subjectId) => {
+    const session = { ...asSession(parent, subjectId), language: "en" };
+    return Object.assign(session, await a.noticeRegistry.markShown(session, { version: notice.version, hash: notice.hash }));
+  };
+  const choices = { choices: [{ purposeId: "course-offers", channel: "email", state: "granted" }] };
+  const verified = await a.guardian.guardianVerifier.verify(parent, { subjectId: "c1", method: "held_details" });
+  assert.equal(verified.subjectId, "c1");
+  await assert.rejects(a.consent.capture(await sessionFor("c2"), choices, { guardian: verified }),
+    (e) => e.status === 403 && e.code === "guardian_mismatch");
+  await assert.rejects(a.consent.capture(await sessionFor("c1"), choices), (e) => e.status === 403 && e.code === "proxy_not_allowed");   // no guardian result
+  assert.deepEqual(await a.consent.capture(await sessionFor("c1"), choices, { guardian: verified }), { status: 201, body: { saved: 1 } });
+  const row = await a.consentStore.latest("c1", "course-offers", "email");
+  assert.deepEqual([row.guardianSubjectId, row.verificationMethod, row.verificationRef, row.actorId, row.proxy], ["p1", "held_details", "kyc-p1", "p1", true]);
+  assert.equal(await a.consentStore.latest("c2", "course-offers", "email"), null);
+  assert.deepEqual(a.records("guardian.verify").map((r) => [r.actorId, r.subjectId, r.outcome, r.purposeId]), [["p1", "c1", "success", DUTIES]]);
+  assert.deepEqual(a.alerts, []);
+});
+
+test("batch 4: a breach is opened, approved and sent through the notifier; the child's guardian is notified too", async () => {
+  const a = app2();
+  const im = a.ctxOf("im1", "staff");
+  const facts = { en: { description: "An export file of email addresses was readable by others for a day",
+    consequences: "You may receive emails that pretend to come from us", mitigation: "We removed the file and rotated the keys",
+    safetySteps: "Do not reply to emails asking you to sign in" } };
+  const inc = await a.breach.open(im, { scope: { classIds: ["contact.email"], from: "2026-12-20T00:00:00.000Z", to: "2026-12-28T00:00:00.000Z" },
+    templateId: "export-leak", facts });
+  assert.equal((await a.breach.resolveAffected(im, inc.incidentId)).affected, 2);
+  await assert.rejects(a.breach.send(im, inc.incidentId), (e) => e.status === 409);          // not approved yet
+  await a.breach.approve(a.ctxOf("dpo1", "staff"), inc.incidentId);
+  await a.breach.send(im, inc.incidentId);
+  const to = (id) => a.sent.filter((m) => m.subjectId === id);
+  assert.ok(to("u1").length >= 1 && to("c1").length >= 1);
+  assert.ok(to("p1").length >= 1 && to("p1").every((m) => m.data.forGuardian === true));   // the guardian of c1
+  assert.equal(to("p1")[0].data.contact.email, CONTACT.email);
+  const sentRecords = a.records("breach.notice.sent");
+  assert.ok(sentRecords.every((r) => r.outcome === "success" && r.purposeId === DUTIES));
+  assert.deepEqual([...new Set(sentRecords.map((r) => r.subjectId))].sort(), ["c1", "u1"]);   // the guardian's notice names the child
+  assert.deepEqual(a.alerts, []);
+});
+
+test("batch 4: 28's non-prod guard refuses to start an environment that names a production endpoint", async () => {
+  const alerts = [];
+  const guard = createNonProdGuard({ clockSource: { now: () => new Date("2026-12-29T10:00:00.000Z") },
+    alertSink: { raise: async (name, details) => { alerts.push({ name, ...details }); } } },
+  { productionMarkers: ["db.prod.example.in"], productionKeyIds: ["kms-prod-1"] });
+  await assert.rejects(guard.check({ environment: "qa", endpoints: { db: "postgres://app@db.prod.example.in:5432/app" },
+    keyIds: { fieldEncryption: "kms-qa-1" }, outbound: "sink" }), (e) => e.status === 500 && e.code === "nonprod_unsafe");
+  assert.deepEqual(alerts.map((x) => [x.name, x.environment]), [["nonprod-unsafe-start", "qa"]]);
+  const ok = await guard.check({ environment: "qa", endpoints: { db: "postgres://app@db.qa.example.in:5432/app" },
+    keyIds: { fieldEncryption: "kms-qa-1" }, outbound: "sink" });
+  assert.equal(ok.treatAsProduction, false);
 });
 
 // ---- Batch 3: sessions (09), webguard (10), rate limits (12), failed attempts (14), all on default options ---------
