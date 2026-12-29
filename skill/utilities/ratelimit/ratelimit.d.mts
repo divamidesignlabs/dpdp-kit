@@ -3,11 +3,11 @@
 // section "TypeScript", after changing either file.
 
 import type {
-  ConsumeResult, LimitField, PeekResult, Policy, PolicyInput, PolicyNumber, PolicyTable, ProvisionalEntry, RateLimitAlgorithm, RateLimiter,
+  ConsumeResult, EventType, LimitField, PeekResult, Policy, PolicyInput, PolicyNumber, PolicyTable, ProvisionalEntry, RateLimitAlgorithm, RateLimiter,
 } from "../shared-bindings.mjs";
 /** The rateLimiter shapes are declared once in ../shared-bindings.d.mts (18, 19 and 31 take the same object). */
 export type {
-  ConsumeResult, LimitField, PeekResult, Policy, PolicyInput, PolicyNumber, PolicyTable, ProvisionalEntry, RateLimitAlgorithm, RateLimiter,
+  ConsumeResult, EventType, LimitField, PeekResult, Policy, PolicyInput, PolicyNumber, PolicyTable, ProvisionalEntry, RateLimitAlgorithm, RateLimiter,
 };
 
 export type ActorType = "user" | "staff" | "service" | "system";
@@ -37,6 +37,8 @@ export declare const ALERTS: Readonly<{
   stuffing: "credential-stuffing";
   auditFailed: "rate-limit-audit-failed";
   noticeFailed: "account-notice-failed";
+  captchaNotBound: "captcha-not-bound";
+  policyStoreFailed: "rate-limit-policy-store-failed";
 }>;
 /** Resolve TBD values to provisional numbers and check every number against BOUNDS. Throws on a bad table. */
 export declare function resolvePolicies(input?: Partial<Record<string, PolicyInput>>): { table: PolicyTable; provisional: ProvisionalEntry[] };
@@ -57,7 +59,8 @@ export interface HttpReply<B = { error: string; message: string }> {
 export interface TooManyBody { error: "too_many_requests"; message: string; retryAfterSeconds: number; retryAt?: string }
 /** The 429 reply: `Retry-After` is the true remaining wait, `Cache-Control: no-store`. */
 export declare function tooManyRequests(retryAfterSeconds: number, now?: Date): HttpReply<TooManyBody> & { status: 429 };
-export declare function toHttp(error: unknown): HttpReply<{ error: string; message: string; retryAfterSeconds?: number; retryAt?: string }>;
+/** A thrown 429 (any utility's, with `retryAfterSeconds`) becomes the R17 reply; pass `now` for `retryAt`. */
+export declare function toHttp(error: unknown, now?: Date): HttpReply<{ error: string; message: string; retryAfterSeconds?: number; retryAt?: string }>;
 
 // ---- Addresses and routes -------------------------------------------------------------------------------------
 
@@ -81,9 +84,23 @@ export declare function createClientAddressResolver<Req = any>(options?: {
 
 export declare function normalisePath(path: unknown, options?: { caseSensitive?: boolean }): string;
 
-export interface RouteDefinition { method: string; path: string; policy: string }
-/** `inFlow`: the policy is counted inside its flow, so route middleware calls `next()` without `consume`. */
-export interface RouteMatch { policy: string; key: string; inFlow: boolean }
+export interface RouteDefinition {
+  method: string;
+  path: string;
+  /** One policy, or one for signed-in callers and one for signed-out callers (both count as listed, T01). */
+  policy: string | { signedIn: string; signedOut: string };
+  /** The base event a refusal here is recorded under (14's `recordRefusal`). Default `eventTypeFor(method)`. */
+  eventType?: EventType;
+  /** Default "endpoint". */
+  resourceType?: string;
+}
+/**
+ * `inFlow`: the policy is counted inside its flow, so route middleware calls `next()` without `consume`.
+ * `eventType` and `resourceType`: pass them to 14's `attempts.recordRefusal` when this route refuses with 429.
+ */
+export interface RouteMatch { policy: string; key: string; inFlow: boolean; eventType: EventType; resourceType: string }
+/** The default refusal event of a route: `data.read` for GET and HEAD, otherwise `data.update`. */
+export declare function eventTypeFor(method: string): "data.read" | "data.update";
 export interface RouteTable {
   /** `subjectId` from the server session; `clientId` only after the host validated the API key. */
   match(req: { method?: string; path?: string; url?: string }, who?: { subjectId?: string | null; clientId?: string | null }): RouteMatch;
@@ -144,6 +161,14 @@ export interface IdentifierHasher { hash(typedIdentifier: string): Promise<strin
 /** 29's `captchaVerifier`. Return false for a failed check; THROW when the provider cannot be reached (D7). */
 export interface CaptchaVerifier { verify(token: string, action: string, ip?: string): Promise<boolean> | boolean }
 export interface Notifier { send(subjectId: string, templateId: string, data: Record<string, unknown>, options?: { channels?: string[] }): unknown }
+/**
+ * Where `configure` changes are kept, so every instance runs them (R25). `load()` once at start: per policy, the
+ * saved values (only existing numeric fields are read, each checked against BOUNDS). `save` after the config.change record.
+ */
+export interface PolicyStore {
+  load(): Promise<Record<string, Partial<Record<LimitField, number>>> | null | undefined> | Record<string, Partial<Record<LimitField, number>>> | null | undefined;
+  save(policyName: string, policy: Policy): Promise<unknown> | unknown;
+}
 
 // ---- rateLimiter ----------------------------------------------------------------------------------------------
 
@@ -154,6 +179,8 @@ export declare function createRateLimiter<Tx = any>(
     alertSink: AlertSink;
     authorizationGuard?: AuthorizationGuard;
     auditRecorder?: AuditWriter<any>;
+    /** Without one, a `configure` change lasts only for this running instance. */
+    policyStore?: PolicyStore;
   },
   options?: {
     policies?: Partial<Record<string, PolicyInput>>;
@@ -174,23 +201,26 @@ export declare function createRateLimiter<Tx = any>(
 export type FailureCategory = "bad_credential" | "unknown_account" | "account_locked" | "captcha_required" | "rate_limited";
 export interface SigninFailedBody { error: "sign_in_failed"; message: string; captchaRequired: boolean }
 /**
- * Send `status`, `headers` and `body` only. `failureCategory`, `accountId` and `priorFailures` are for 14's
- * `attempts.record` and never go in the reply: `accountId` on a failure is the account `verify()` named (null when
- * there is none, or when the attempt was refused before `verify()` ran); `priorFailures` on a success is the
- * identifier's failure count just before it (R03 of 14).
+ * Send `status`, `headers` (every variant has them, possibly `{}`) and `body` only. `failureCategory`, `accountId`,
+ * `priorFailures` and `identifierHash` are for 14's `attempts.record` and never go in the reply: `accountId` on a
+ * failure is the account `verify()` named (null when there is none, or when the attempt was refused: locked, CAPTCHA,
+ * address); `priorFailures` on a success is the identifier's failure count just before it (R03 of 14);
+ * `identifierHash` is the hash 12 counted on, so 14 need not hash again (inside a transaction it must not).
  */
 export type SigninResult =
-  | { status: 200; accountId: string; priorFailures: number }
-  | { status: 401; body: SigninFailedBody; failureCategory: FailureCategory; accountId: string | null }
-  | (HttpReply<TooManyBody> & { status: 429; failureCategory: "rate_limited"; accountId: null });
+  | { status: 200; headers: Record<string, string>; body?: undefined; accountId: string; priorFailures: number; identifierHash: string }
+  | { status: 401; headers: Record<string, string>; body: SigninFailedBody; failureCategory: FailureCategory; accountId: string | null; identifierHash: string }
+  | (HttpReply<TooManyBody> & { status: 429; failureCategory: "rate_limited"; accountId: null; identifierHash: string });
 export interface CaptchaRequiredBody { error: "captcha_required"; message: string; captchaRequired: true }
 export type GateResult =
-  | { allowed: true; degraded?: boolean }
-  | { allowed: false; status: number; body: CaptchaRequiredBody }
+  | { allowed: true; headers: Record<string, string>; degraded?: boolean }
+  | { allowed: false; status: number; headers: Record<string, string>; body: CaptchaRequiredBody }
   | ({ allowed: false } & HttpReply<TooManyBody>);
+/** `checked: false`: counted, and the code is still to be checked (31's `requestRegister.verify`). */
 export type OtpVerifyResult =
-  | { ok: true }
-  | { ok: false; status: 401; body: { error: "code_invalid"; message: string }; failureCategory: "bad_otp" | "expired_otp" };
+  | { ok: true; checked: boolean; headers: Record<string, string>; identifierHash: string }
+  | { ok: false; status: 401; headers: Record<string, string>; body: { error: "code_invalid"; message: string };
+      failureCategory: "bad_otp" | "expired_otp"; identifierHash: string };
 
 export interface AuthThrottle<Req = any> {
   /** `verify()` checks the credentials with the same timing for unknown identifiers. */
@@ -199,30 +229,42 @@ export interface AuthThrottle<Req = any> {
   unlock(actor: ActorRef, identifier: string, accountId: string, ctx?: RequestContext): Promise<void>;
   gate(req: Req, policyName: string, input?: { captchaToken?: string; failureStatus?: number }): Promise<GateResult>;
   otpSend(req: Req, input: { identifier: string; captchaToken?: string }): Promise<GateResult>;
-  otpVerify(req: Req, input: { identifier: string; issuedAt: string | Date }, check: () => Promise<boolean>): Promise<OtpVerifyResult>;
+  /**
+   * With `check`, 12 compares the code (`issuedAt` required). Without it (31: `identityVerifier` checks the code), 12
+   * counts per identifier and per `codeRef`, and `{ ok: true, checked: false }` means "now run the check".
+   */
+  otpVerify(req: Req, input: { identifier: string; issuedAt?: string | Date; codeRef?: string }, check?: () => Promise<boolean>): Promise<OtpVerifyResult>;
+  /** True while no CAPTCHA provider is bound (`captcha: "none"`). */
+  readonly provisional: boolean;
 }
+export interface AuthThrottleDeps<Req = any> {
+  rateLimiter: RateLimiter;
+  clientAddressResolver: ClientAddressResolver<Req>;
+  identifierHasher: IdentifierHasher;
+  captchaVerifier: CaptchaVerifier;
+  notifier: Notifier;
+  auditRecorder: AuditWriter<any>;
+  alertSink: AlertSink;
+  clockSource: ClockSource;
+  /** Needed for `unlock`. */
+  authorizationGuard?: AuthorizationGuard;
+}
+export interface AuthThrottleOptions {
+  securityPurposeId: string;
+  /** Default "rate-limiter". */
+  serviceActorId?: string;
+  /** D7. Default "closed". */
+  captchaDown?: "closed" | "degraded";
+  /** Default "account:unlock". */
+  unlockPermission?: string;
+  /** Default "bound". "none": no provider yet (pass `captchaVerifier: null`): provisional, D7 degraded limits, alerted. */
+  captcha?: "bound";
+}
+export declare function createAuthThrottle<Req = any>(deps: AuthThrottleDeps<Req>, options: AuthThrottleOptions): AuthThrottle<Req>;
+/** No CAPTCHA provider bound yet (control 29 not built): the CAPTCHA steps are skipped and the D7 degraded limits apply. */
 export declare function createAuthThrottle<Req = any>(
-  deps: {
-    rateLimiter: RateLimiter;
-    clientAddressResolver: ClientAddressResolver<Req>;
-    identifierHasher: IdentifierHasher;
-    captchaVerifier: CaptchaVerifier;
-    notifier: Notifier;
-    auditRecorder: AuditWriter<any>;
-    alertSink: AlertSink;
-    clockSource: ClockSource;
-    /** Needed for `unlock`. */
-    authorizationGuard?: AuthorizationGuard;
-  },
-  options: {
-    securityPurposeId: string;
-    /** Default "rate-limiter". */
-    serviceActorId?: string;
-    /** D7. Default "closed". */
-    captchaDown?: "closed" | "degraded";
-    /** Default "account:unlock". */
-    unlockPermission?: string;
-  },
+  deps: Omit<AuthThrottleDeps<Req>, "captchaVerifier"> & { captchaVerifier: null },
+  options: Omit<AuthThrottleOptions, "captcha"> & { captcha: "none" },
 ): AuthThrottle<Req>;
 
 // ---- GraphQL and resource caps --------------------------------------------------------------------------------

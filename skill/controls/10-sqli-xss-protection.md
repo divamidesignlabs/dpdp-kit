@@ -91,7 +91,7 @@ E examine, I interview (NIST SP 800-53A).
 
 | ID | Requirement | Level | Basis | Verified by |
 |---|---|---|---|---|
-| R05 | Every input location (body, query, path, header, upload, import) is validated on the server against a schema with types, lengths and allowed values; failure returns a client error and stops processing; an exception inside the validator also denies. Validation at a gateway alone does not count | MUST | S3 | T06, T07 |
+| R05 | Every input location (body, query, path, header, upload, import) is validated on the server against a schema with types, lengths and allowed values; failure returns a client error and stops processing; an exception inside the validator also denies. Validation at a gateway alone does not count. Where a schema is bound, an unknown or over-long field is refused here with `400`, before rate limits, attempt records or rights intake (12, 14, 31) see it | MUST | S3 | T06, T07 |
 | R06 | Body size, nesting depth and upload limits follow D7 and are enforced before the body is parsed; an oversized body gets `413`. Rate limits: see 12 | MUST | P1, S3 | T08 |
 
 ### 5.3 Output and the browser
@@ -113,7 +113,7 @@ E examine, I interview (NIST SP 800-53A).
 |---|---|---|---|---|
 | R15 | Every HTML response carries a strict CSP from `securityHeaders`: `script-src` with a per-response nonce or hashes plus `'strict-dynamic'`, no `'unsafe-inline'` or `'unsafe-eval'`, `object-src 'none'`, `base-uri 'none'` (or `'self'`), and `frame-ancestors`, with reports sent to a monitored endpoint. HSTS: see 25. Cookie flags: see 09 | MUST | S8 | T18, T19 |
 | R16 | A report-only CSP has a recorded end (D3); after it the policy is enforced. Report-only indefinitely is not allowed | MUST | P1, S8 | T20 |
-| R17 | A state-changing request never uses `GET` or `HEAD`, and on a cookie session passes a `SameSite` cookie (see 09) and also `csrfGuard`: a synchroniser token, a session-bound double-submit token, or an `Origin` check against an allow list (D4) | MUST | S9 | T21, T22 |
+| R17 | A state-changing request never uses `GET` or `HEAD`, and on a cookie session passes a `SameSite` cookie (see 09) and also `csrfGuard`: a synchroniser token, a session-bound double-submit token, or an `Origin` check against an allow list (D4). The token is kept with the session (09 R20) and replaced at sign-in. Before a session exists (sign-in, sign-up) the `Origin` check applies alone. A signed server-to-server route with no ambient credential may be a D6 exception: listed with its reason, logged at start-up, and still checked by its own signature | MUST | S9 | T21, T22 |
 | R18 | CORS never reflects an arbitrary `Origin` with `Access-Control-Allow-Credentials: true` | MUST | S6 | T23 |
 
 ### 5.5 Errors and logging
@@ -166,7 +166,8 @@ flowchart LR
    hatch in R08 go through it. Use `urlGuard` wherever a URL is written to a page.
 4. **Headers and CSRF:** set `securityHeaders` at the delivery point (fresh nonce per response, `nosniff`,
    `Content-Type`, uploads per D5), and add `csrfGuard` to every state-changing cookie-session route (D4), with the
-   actor from `auditContext`.
+   actor from `auditContext`. The token is stored on 09's session (`sessionStore.setCsrfToken`, rotated at sign-in);
+   sign-in and sign-up, with no session yet, pass on the `Origin` check; D6 exceptions go in `exempt`.
 5. **Errors:** add a global error handler that returns a generic message and logs through `eventLogger` with
    `redactionFilter` applied. Escape formula characters in every export. Alerts go to `alertSink`; times come from
    `clockSource`.
@@ -241,7 +242,7 @@ marked "unit" are implemented in `../utilities/webguard/webguard.test.mjs`; the 
 | T18 | R15 | Check the CSP on the main page, an error page and a redirect with `checkCsp`; check two responses' nonces | No problems; a fresh nonce each time; `script-src 'self' 'unsafe-inline'` fails | T, unit and end to end |
 | T19 | R15 | Add a test inline script without the nonce | Blocked and a report received | T, rendered UI |
 | T20 | R16 | Configure report-only with an end date, move the clock past it; configure report-only with no end | Report-only before, enforced after with one `csp-report-only-expired` alert; no end: enforced, `provisional`, alert raised | T, unit |
-| T21 | R17 | Cross-site form POST to a state-changing route with the session cookie but no token, a wrong token, a foreign `Origin`, and no `Origin` or `Referer` | 403 each, recorded as `authz.denied` with a `csrf_*` category; the right token and origin pass | T, unit and end to end |
+| T21 | R17 | Cross-site form POST to a state-changing route with the session cookie but no token, a wrong token, a foreign `Origin`, and no `Origin` or `Referer`; a sign-in POST with no session from the allowed and from a foreign origin; a POST to a listed exception and to an unlisted route next to it | 403 each, recorded as `authz.denied` with a `csrf_*` category; the right token and origin pass; the sign-in passes on its origin and the foreign one is refused; only the listed exception skips the check, and it is in the start-up log | T, unit and end to end |
 | T22 | R17 | Review the route list | No `GET` or `HEAD` route changes state | E |
 | T23 | R18 | Send `Origin: https://evil.example` to a credentialed CORS route | Not reflected; no credentials header | T, unit |
 | T24 | R19 | Force a query error and an unknown error | Generic message; no SQL, driver text, stack or token | T, unit |

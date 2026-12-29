@@ -157,6 +157,13 @@ export function createMemoryAdapter() {
       const r = rows.find((x) => x.sessionKey === sessionKey && x.endedAt === null);
       if (r) r.lastActivityAt = lastActivityAt;
     },
+    async setCsrfToken(tx, sessionKey, csrfToken) {
+      use(tx);
+      const r = rows.find((x) => x.sessionKey === sessionKey && x.endedAt === null);
+      if (!r) return false;
+      r.csrfToken = csrfToken;
+      return true;
+    },
     async end(tx, sessionKey, { endedAt, endReason }) {
       use(tx);
       const r = rows.find((x) => x.sessionKey === sessionKey && x.endedAt === null);
@@ -252,6 +259,7 @@ export function createSessions(deps, options = {}) {
       sessionRef: row.sessionRef, actorId: row.actorId, actorType: row.actorType, createdAt: iso(row.createdAt),
       idleExpiresAt: iso(idleExpiresAt), absoluteExpiresAt: iso(l.absoluteExpiresAt),
       warnAt: iso(Math.max(row.lastActivityAt, idleExpiresAt - timeouts.warnBeforeMs)),                 // R18
+      csrfToken: row.csrfToken ?? null,                    // 10's synchroniser token, stored here (setCsrfToken)
       headers: NO_STORE_HEADERS,
     });
   };
@@ -304,9 +312,10 @@ export function createSessions(deps, options = {}) {
      * Start a session after sign-in (06 renews the ID by calling this). `actor` comes from the authentication step,
      * never the request body. D4: past the cap, the oldest sessions end (`session.terminate`, reason replaced).
      */
-    async create(actor, ctx = {}) {
+    async create(actor, ctx = {}, { onCreated } = {}) {
       const actorId = actor?.actorId, actorType = actor?.actorType;
       if (!isId(actorId) || !TIERS.includes(actorType)) throw new SessionError(400, "bad_actor", "a session needs an opaque actorId and actorType user or staff");
+      if (onCreated !== undefined && typeof onCreated !== "function") throw new Error("onCreated must be a function");
       const sessionId = newSessionId();
       return run("create", async (tx, at, events) => {
         const cap = maxSessions[actorType];
@@ -316,10 +325,14 @@ export function createSessions(deps, options = {}) {
             if (await adapter.end(tx, old.sessionKey, { endedAt: at, endReason: "replaced" })) events.push(event("session.terminate", service, old, ctx, "replaced"));
         }
         const row = { sessionKey: sessionKeyOf(sessionId), sessionRef: String(idFactory()), actorId, actorType, createdAt: at,
-          absoluteExpiresAt: at + timeouts[actorType].absoluteMs, lastActivityAt: at, endedAt: null, endReason: null };
+          absoluteExpiresAt: at + timeouts[actorType].absoluteMs, lastActivityAt: at, endedAt: null, endReason: null, csrfToken: null };
         if (!isId(row.sessionRef)) throw new Error("idFactory must return an opaque ID");
         await adapter.insert(tx, row);
-        return { sessionId, cookie: sessionCookie(sessionId), ...view(row) };
+        const created = { sessionId, cookie: sessionCookie(sessionId), ...view(row) };
+        // The host's sign-in record (14's attempts.record with this tx), in the same transaction: no record, no session.
+        // Only the adapter and auditRecorder.write(tx, ...) may run here (utilities/README.md, rule 9).
+        if (onCreated) await onCreated(tx, Object.freeze({ ...created }));
+        return created;
       });
     },
 
@@ -349,6 +362,21 @@ export function createSessions(deps, options = {}) {
       }, END_HEADERS);
     },
 
+    /**
+     * Store 10's CSRF token on a live session (10 R17): `csrfGuard.issue(...)` makes it, this keeps it, and
+     * `sessionGuard.check` returns it as `csrfToken` for `csrfGuard.verify(req, session)`. Rotate it at sign-in.
+     */
+    async setCsrfToken(sessionId, csrfToken, ctx = {}) {
+      if (typeof csrfToken !== "string" || !/^[A-Za-z0-9_-]{16,256}$/.test(csrfToken))
+        throw new SessionError(400, "bad_csrf_token", "csrfToken must be 16 to 256 base64url characters");
+      return run("csrf", async (tx, at, events) => {
+        const r = await load(tx, sessionId, at, ctx, events);
+        if (r.error) return r;
+        await adapter.setCsrfToken(tx, r.row.sessionKey, csrfToken);
+        return { stored: true };
+      });
+    },
+
     /** "Your sessions" (R16): the person's live sessions, without IDs. `currentSessionId` marks the one in use. */
     async list(actorId, { currentSessionId } = {}) {
       if (!isId(actorId)) throw new SessionError(400, "bad_actor", "actorId must come from the server session");
@@ -365,16 +393,21 @@ export function createSessions(deps, options = {}) {
      */
     async endSession(ctx, sessionRef) {
       if (!isId(ctx?.actorId)) throw new SessionError(401, "no_session", "sign in to continue");
+      const gone = () => new SessionError(404, "not_found", "no such session");
+      // The guard is another binding: it is asked BEFORE the transaction opens, never inside it (a guard writing to
+      // the same single connection would wait on this transaction forever). The row is read again inside to end it.
+      const found = isId(sessionRef) ? await run("end", async (tx) => adapter.byRef(tx, sessionRef)) : null;
+      if (!found || found.endedAt !== null) throw gone();
+      const self = found.actorId === ctx.actorId;
+      if (!self) {
+        if (!authorizationGuard) throw gone();
+        await authorizationGuard.require({ id: ctx.actorId, type: ctx.actorType }, "session:terminate", found.actorId,
+          { ...(isId(ctx.requestId) ? { requestId: ctx.requestId } : {}), sourceAddress: ctx.sourceAddress ?? null });
+      }
+      const endReason = self ? "user" : "admin";
       return run("end", async (tx, at, events) => {
-        const row = isId(sessionRef) ? await adapter.byRef(tx, sessionRef) : null;
-        if (!row || row.endedAt !== null) return { error: new SessionError(404, "not_found", "no such session") };
-        const self = row.actorId === ctx.actorId;
-        if (!self) {
-          if (!authorizationGuard) return { error: new SessionError(404, "not_found", "no such session") };
-          await authorizationGuard.require({ id: ctx.actorId, type: ctx.actorType }, "session:terminate", row.actorId,
-            { ...(isId(ctx.requestId) ? { requestId: ctx.requestId } : {}), sourceAddress: ctx.sourceAddress ?? null });
-        }
-        const endReason = self ? "user" : "admin";
+        const row = await adapter.byRef(tx, sessionRef);
+        if (!row || row.endedAt !== null || row.actorId !== found.actorId) return { error: gone() };   // ended meanwhile
         await adapter.end(tx, row.sessionKey, { endedAt: at, endReason });
         events.push(event("session.terminate", { actorId: ctx.actorId, actorType: ctx.actorType }, row, ctx, endReason));
         return { ended: true };
@@ -385,15 +418,21 @@ export function createSessions(deps, options = {}) {
      * End every session and with it every refresh of a person (R15, R17): account disabled, password or factor
      * changed, role removed (07's roleAdmin passes the admin as `ctx`), or a back-channel logout from the identity
      * provider (`reason: "idp-logout"`, D5). The events name `ctx`'s actor when given, otherwise the session service.
+     * "Log out everywhere else" (R16): `reason: "user"` with `exceptSessionRef` (the session in use, from
+     * `sessionGuard.check`) and `ctx` naming the person; only their own sessions, endReason `user`.
      */
-    async terminateAllFor(actorId, { reason = "account-change", ctx } = {}) {
+    async terminateAllFor(actorId, { reason = "account-change", exceptSessionRef, ctx } = {}) {
       if (!isId(actorId)) throw new SessionError(400, "bad_actor", "actorId must be an opaque ID");
-      if (!["account-change", "idp-logout", "admin"].includes(reason)) throw new SessionError(400, "bad_reason", "reason must be account-change, idp-logout or admin");
+      if (!["account-change", "idp-logout", "admin", "user"].includes(reason)) throw new SessionError(400, "bad_reason", "reason must be account-change, idp-logout, admin or user");
+      if (exceptSessionRef !== undefined && !isId(exceptSessionRef)) throw new SessionError(400, "bad_session_ref", "exceptSessionRef must be a sessionRef");
+      if (reason === "user" && ctx?.actorId !== actorId) throw new SessionError(403, "not_own_sessions", "a person ends only their own other sessions");
       const actor = isId(ctx?.actorId) && ["user", "staff", "service"].includes(ctx?.actorType) ? { actorId: ctx.actorId, actorType: ctx.actorType } : service;
       return run("terminate-all", async (tx, at, events) => {
         let count = 0;
-        for (const row of await adapter.activeFor(tx, actorId))
+        for (const row of await adapter.activeFor(tx, actorId)) {
+          if (row.sessionRef === exceptSessionRef) continue;
           if (await adapter.end(tx, row.sessionKey, { endedAt: at, endReason: reason })) { count += 1; events.push(event("session.terminate", actor, row, ctx, reason)); }
+        }
         return { ended: count };
       });
     },

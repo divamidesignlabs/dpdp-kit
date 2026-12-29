@@ -13,8 +13,10 @@ import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "
 import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter } from "../ratelimit/ratelimit.mjs";
 import {
   AttemptError, DEFAULT_CHANNELS, FAILURE_CATEGORIES, FLOWS, LIMITS, createAttemptRecorder, createIdentifierHasher,
-  createMemoryEventBuffer, normaliseIdentifier, toHttp,
+  createMemoryEventBuffer, normaliseIdentifier, outcomeFor, toHttp,
 } from "./attempts.mjs";
+import { createMemoryAdapter as createSessionAdapter, createSessions } from "../session/session.mjs";
+import { validateInput } from "../webguard/webguard.mjs";
 
 const KEY = "a1".repeat(32);                                   // 32 bytes, hex
 const SECURITY = "security-monitoring";
@@ -64,10 +66,10 @@ function withThrottle(s) {
       const a = ACCOUNTS[normaliseIdentifier(identifier)];
       return { ok: a?.password === password, accountId: a?.id ?? null };
     }, ctx);
-    const base = { flow: "signin", channel: "web", identifier };
+    const base = { flow: "signin", channel: "web", identifierHash: out.identifierHash };   // 12 hashed it: no second hash
     await s.attempts.record(ctx, out.status === 200
       ? { ...base, outcome: "success", accountId: out.accountId, priorFailures: out.priorFailures }
-      : { ...base, outcome: "failure", category: out.failureCategory, accountId: out.accountId });
+      : { ...base, outcome: outcomeFor(out.failureCategory), category: out.failureCategory, accountId: out.accountId });
     return out;
   }
   const count = async (identifier) => (await rateLimiter.peek("signin", `id:${await s.identifierHasher.hash(identifier)}`)).count;
@@ -100,6 +102,31 @@ test("T01 each identity proof that fails produces exactly one event", async () =
   await s.attempts.record(s.anon(), { flow: "stepup", outcome: "failure", category: "bad_otp", channel: "web" });
   assert.deepEqual([s.records().at(-1).actorId, s.records().at(-1).actorType], ["unattributed", "system"]);
   assert.deepEqual(s.alerts.map((x) => x.name), ["audit-unattributed-write"]);
+});
+
+test("T01 a signed-out identity check (31) that fails in 12's otpVerify, or in the verifier, is one identity-check event", async () => {
+  const s = setup();
+  const t = withThrottle(s);
+  const req = { requestId: "req-9", peer: "203.0.113.7", socket: { remoteAddress: "203.0.113.7" }, headers: {} };
+  const ctx = s.auditContext.fromRequest(req, { publicRoute: true });
+  // 12 counts the check (31's identityVerifier compares the code); after 5, the 6th is void before the verifier runs
+  for (let i = 0; i < 5; i += 1) assert.equal((await t.throttle.otpVerify(req, { identifier: EMAIL, codeRef: "RQ-1" })).ok, true);
+  const v = await t.throttle.otpVerify(req, { identifier: EMAIL, codeRef: "RQ-1" });
+  assert.equal(v.failureCategory, "bad_otp");
+  const base = { flow: "identity-check", channel: "web", identifierHash: v.identifierHash, rightsRequestId: "RQ-1" };
+  await s.attempts.record(ctx, { ...base, outcome: outcomeFor(v.failureCategory), category: v.failureCategory });
+  await s.attempts.record(ctx, { ...base, outcome: outcomeFor("expired_otp"), category: "expired_otp" });
+  await s.attempts.record(ctx, { ...base, outcome: outcomeFor("identity_unverified"), category: "identity_unverified" });
+  assert.deepEqual(s.records().map((r) => [r.eventType, r.outcome, r.failureCategory, r.actorId, r.actorType, r.rightsRequestId]), [
+    ["request.update", "failure", "bad_otp", "rights-desk", "service", "RQ-1"],
+    ["request.update", "failure", "expired_otp", "rights-desk", "service", "RQ-1"],
+    ["request.update", "failure", "identity_unverified", "rights-desk", "service", "RQ-1"],
+  ]);                                                                                   // 31's own convention for a signed-out check
+  assert.ok(s.records().every((r) => r.identifierHash === v.identifierHash && r.sourceAddress === "203.0.113.7"));
+  assert.ok(!s.alerts.some((a) => a.name === "audit-unattributed-write"));              // no unattributed write
+  // signed in: the person stays the actor
+  await s.attempts.record(s.signedIn("u1"), { ...base, outcome: "failure", category: "identity_unverified", accountId: "u1" });
+  assert.deepEqual([s.records().at(-1).actorId, s.records().at(-1).actorType], ["u1", "user"]);
 });
 
 test("T02 a forbidden request and a rate-limited request produce events when D1 includes them", async () => {
@@ -197,7 +224,7 @@ test("T07 every event carries the canonical fields, the base type and a category
   const s = setup();
   await s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", category: "unknown_account", identifier: "nobody@example.in", channel: "web" });
   await s.attempts.record(s.signedIn("u1"), { flow: "stepup", outcome: "denied", category: "account_locked", accountId: "u1", channel: "web" });
-  await s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", category: "captcha_required", identifier: EMAIL, channel: "web" });   // 12's
+  await s.attempts.record(s.anon(), { flow: "signin", outcome: "denied", category: "captcha_required", identifier: EMAIL, channel: "web" });   // 12's
   for (const r of s.records()) {
     for (const f of CANONICAL) assert.ok(f in r, `${f} present`);
     assert.equal(r.purposeId, SECURITY);
@@ -206,6 +233,21 @@ test("T07 every event carries the canonical fields, the base type and a category
   assert.equal(s.records()[0].subjectId, null, "subjectId only when the account exists");
   await assert.rejects(s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", channel: "web" }), { code: "invalid_attempt" });
   await assert.rejects(s.attempts.record(s.anon(), { flow: "login", outcome: "failure", category: "bad_credential", channel: "web" }), { code: "invalid_attempt" });
+});
+
+test("T07 outcomeFor is the one mapping: refusals before any proof are denied, everything else failure; record refuses another", async () => {
+  assert.deepEqual(["account_locked", "rate_limited", "captcha_required"].map(outcomeFor), ["denied", "denied", "denied"]);
+  for (const c of FAILURE_CATEGORIES.filter((x) => !["account_locked", "rate_limited", "captcha_required"].includes(x)))
+    assert.equal(outcomeFor(c), "failure", c);
+  assert.throws(() => outcomeFor("Invalid password"), { code: "invalid_attempt" });
+  const s = setup();
+  for (const [outcome, category] of [["failure", "account_locked"], ["denied", "bad_credential"], ["failure", "captcha_required"]])
+    await assert.rejects(s.attempts.record(s.anon(), { flow: "signin", outcome, category, channel: "web" }), { code: "invalid_attempt" }, `${outcome}/${category}`);
+  // 12's sign-in result recorded with outcomeFor: a lock is denied, a wrong password a failure
+  const t = withThrottle(s);
+  for (let i = 0; i < 11; i += 1) await t.signin(EMAIL, "wrong");
+  assert.deepEqual(s.records().filter((r) => r.eventType === "auth.signin").slice(-2).map((r) => [r.failureCategory, r.outcome]),
+    [["bad_credential", "failure"], ["account_locked", "denied"]]);
 });
 
 test("T08 the category is chosen in code: error text never becomes or changes it", async () => {
@@ -250,7 +292,20 @@ test("T10 a forged X-Forwarded-For does not change sourceAddress", async () => {
   assert.equal(s.records()[0].sourceAddress, "203.0.113.7");
 });
 
-test("T11 a 5 000-character identifier and one with line breaks are cut and encoded; one event each", async () => {
+test("T11 on a schema-bound route 10 refuses an over-long identifier (400) first; recorded as invalid_input only when D1 is all", async () => {
+  const schema = { identifier: { type: "string", maxBytes: LIMITS.identifier, required: true }, password: { type: "string", maxBytes: 1024 } };
+  const body = { identifier: "a".repeat(5000), password: "x" };
+  const error = (() => { try { validateInput(body, schema); return null; } catch (e) { return e; } })();
+  assert.deepEqual([error?.status, error?.details.problems], [400, [{ field: "identifier", reason: "too_long" }]]);   // 12 and 14 never see it
+  for (const [scope, expected] of [["identity+refusals", 0], ["all", 1]]) {
+    const s = setup({ options: { scope } });
+    const r = await s.attempts.recordRefusal(s.anon(), { eventType: "auth.signin", resourceType: "auth", category: "invalid_input" });
+    assert.equal(s.records().length, expected, scope);
+    assert.equal(r.status, expected ? "written" : "skipped");
+  }
+});
+
+test("T11 without a schema: a 5 000-character identifier and one with line breaks are cut and encoded; one event each", async () => {
   const s = setup({ deps: { redactionFilter: { text: (t) => t } } });
   const long = "a".repeat(5000);
   const r1 = await s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", category: "unknown_account", identifier: long, channel: "web", userAgent: "U".repeat(5000) });
@@ -297,6 +352,31 @@ test("T12 with the event store down: D4 open lets the sign-in go on, alerts, and
   spool.auditAdapter._setDown(true);
   await spool.attempts.record(spool.anon(), { flow: "signin", outcome: "failure", category: "bad_credential", channel: "web" });
   assert.equal(own.size(), 1);
+});
+
+test("T12 a success written inside 09's session transaction (tx) follows 13 D2: no record, no session; one auth.signin per sign-in", async () => {
+  const s = setup();
+  const t = withThrottle(s);
+  const sessionAdapter = createSessionAdapter();
+  const { sessionStore } = createSessions({ adapter: sessionAdapter, clockSource: s.clockSource, alertSink: s.alertSink,
+    auditRecorder: s.auditRecorder, securityPurposeId: SECURITY });
+  const req = { requestId: "req-5", peer: "203.0.113.7", socket: { remoteAddress: "203.0.113.7" }, headers: {} };
+  const ctx = s.auditContext.fromRequest(req, { publicRoute: true });
+  const signin = async () => {
+    const out = await t.throttle.signin(req, { identifier: EMAIL, captchaToken: "human" }, async () => ({ ok: true, accountId: "u1" }), ctx);
+    return sessionStore.create({ actorId: out.accountId, actorType: "user" }, ctx, { onCreated: (tx) => s.attempts.record(ctx,
+      { flow: "signin", channel: "web", outcome: "success", accountId: out.accountId, priorFailures: out.priorFailures, identifierHash: out.identifierHash }, { tx }) });
+  };
+  await signin();
+  assert.equal(s.records().filter((r) => r.eventType === "auth.signin").length, 1, "one sign-in, one auth.signin");
+  assert.equal(sessionAdapter._rows().length, 1);
+  s.auditAdapter._setDown(true);
+  await assert.rejects(signin(), (e) => toHttp(e).status === 503);
+  assert.equal(sessionAdapter._rows().length, 1, "no record, no session");
+  assert.equal(await s.attempts.pending(), 0, "not buffered: inside the transaction 13 D2 applies, not 14 D4");
+  // with tx, the typed identifier is refused (hashing reads secretStore, which must not run inside a transaction)
+  await assert.rejects(s.attempts.record(ctx, { flow: "signin", channel: "web", outcome: "success", accountId: "u1", identifier: EMAIL }, { tx: {} }),
+    { code: "invalid_attempt" });
 });
 
 test("T13 identifierHasher normalises (NFKC, trim, lowercase) and keys the HMAC from secretStore", async () => {

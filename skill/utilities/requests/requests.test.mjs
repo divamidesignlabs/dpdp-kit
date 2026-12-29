@@ -13,6 +13,7 @@ import { loadRegisters } from "../registers/registers.mjs";
 import {
   ASSISTED_CHANNEL, DEFAULT_ESCALATION, INTAKE_CHANNELS, createMemoryAdapter, createRequestRegister, newReference, resolveDeadlines, toHttp,
 } from "./requests.mjs";
+import { validateInput } from "../webguard/webguard.mjs";
 
 const PURPOSE = "rights-requests";
 const DESK = "rights-desk";
@@ -317,6 +318,31 @@ test("T15 every change writes request.open, .update or .close with canonical fie
   assert.equal(e.adapter._rows().length, 1);
   assert.equal((await e.register.get(keep)).status, "received");
   assert.equal(toHttp(await e.register.update(keep, { status: "on_hold" }, staff("s1")).catch((x) => x)).status, 503);
+});
+
+test("T15 extras in an intake body are refused with 400 on a schema-bound route (10 R05), and never trusted without one", async () => {
+  const schema = { type: { type: "string", maxBytes: 20, required: true }, description: { type: "string", maxBytes: 2000 } };
+  const body = { type: "access", description: "my data", status: "closed", subjectId: "u2", dueAt: "2099-01-01T00:00:00.000Z" };
+  const error = (() => { try { validateInput(body, schema); return null; } catch (e) { return e; } })();
+  assert.equal(error?.status, 400);
+  assert.deepEqual(error.details.problems.map((p) => [p.field, p.reason]), [["status", "unknown_field"], ["subjectId", "unknown_field"], ["dueAt", "unknown_field"]]);
+  const d = setup();                                                                    // no schema: the register reads only its own fields
+  const id = await d.register.open({ ...body, subjectId: "u1", channel: "in-app" }, self("u1"));
+  const row = await d.register.get(id);
+  assert.deepEqual([row.status, row.subjectId, row.dueAt === "2099-01-01T00:00:00.000Z"], ["received", "u1", false]);
+});
+
+test("T15 identityVerifier, contactSource and onVerified run outside the register's transaction (one shared connection: no deadlock)", async () => {
+  const within = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("no answer within 2 s: deadlock?")), 2000).unref())]);
+  const d = setup({ verifyResult: async (input) => {
+    await d.adapter.transaction(async () => {});                                       // a verifier that uses the same connection
+    return { verified: input.proof === PROOF, subjectId: input.subjectId ?? "subj-otp", method: input.strength, ref: "ver-1" };
+  } });
+  const id = await within(d.register.open({ type: "grievance", subjectId: null, channel: "web-form" }, { actorId: "anonymous", actorType: "user" }));
+  let routed = 0;
+  await within(d.register.verify(id, PROOF, { actorId: "anonymous", actorType: "user" }, { onVerified: async () => { await d.adapter.transaction(async () => {}); routed += 1; } }));
+  await within(d.register.close(id, "fulfilled", {}, staff("s1")));
+  assert.deepEqual([(await d.register.get(id)).status, routed], ["closed", 1]);
 });
 
 test("T15 wired to the real auditContext, auditRecorder and purposeRegister with default options", async () => {

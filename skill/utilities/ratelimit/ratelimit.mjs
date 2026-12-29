@@ -41,7 +41,8 @@ const NUMBER_FIELDS = ["limit", "windowSeconds", "lockSeconds", "captchaAfter", 
 /** R25: documented bounds. Counts: 1 to 10x the kit default; sign-in lock at most 100 failures (NIST SP 800-63B). */
 export const BOUNDS = Object.freeze({ windowSeconds: [1, 86400], lockSeconds: [60, 86400], codeLifetimeSeconds: [30, 900], signinLimit: [3, 100], countFactor: 10 });
 export const ALERTS = Object.freeze({ provisional: "rate-limit-provisional", storeDown: "rate-limit-store-down", captchaDegraded: "captcha-degraded",
-  stuffing: "credential-stuffing", auditFailed: "rate-limit-audit-failed", noticeFailed: "account-notice-failed" });
+  stuffing: "credential-stuffing", auditFailed: "rate-limit-audit-failed", noticeFailed: "account-notice-failed",
+  captchaNotBound: "captcha-not-bound", policyStoreFailed: "rate-limit-policy-store-failed" });
 const MAX_KEY_BYTES = 200;
 const MAX_ENTRIES = 1000;
 
@@ -66,9 +67,12 @@ export function tooManyRequests(retryAfterSeconds, now) {
       ...(now ? { retryAt: new Date(now.getTime() + s * 1000).toISOString() } : {}) } };
 }
 
-/** Map any error to `{ status, headers, body }`. Unknown errors become 500 with no details. */
-export function toHttp(error) {
-  if (error instanceof RateLimitError && error.status === 429) return tooManyRequests(error.retryAfterSeconds ?? 1);
+/**
+ * Map any error to `{ status, headers, body }`. Unknown errors become 500 with no details. A thrown 429 (yours or
+ * any utility's, with `retryAfterSeconds`) becomes the R17 reply; pass `now` (clockSource.now()) for `retryAt`.
+ */
+export function toHttp(error, now) {
+  if (error?.status === 429) return tooManyRequests(Number.isFinite(error.retryAfterSeconds) ? error.retryAfterSeconds : 1, now);
   if (error instanceof RateLimitError)
     return { status: error.status, headers: { "Cache-Control": "no-store", ...(error.status === 503 ? { "Retry-After": "30" } : {}) },
       body: { error: error.code, message: error.message } };
@@ -181,17 +185,34 @@ export function normalisePath(path, { caseSensitive = false } = {}) {
   return caseSensitive ? n : n.toLowerCase();
 }
 
+/** The base event of a refusal on a route with no `eventType` of its own (14 R02): reads are `data.read`, the rest `data.update`. */
+export function eventTypeFor(method) {
+  return ["GET", "HEAD"].includes(String(method ?? "").toUpperCase()) ? "data.read" : "data.update";
+}
+const EVENT_TYPE = /^[a-z]+(\.[a-z]+)+$/;
+const RESOURCE_TYPE = /^[a-z][a-z0-9_.-]{0,63}$/;
+
 /**
- * The route inventory (R01). Each route names one policy; an unlisted route falls under api-user (signed in) or
- * api-anon. A non-standard policy is an exemption (R26): it names its caller and reason and keeps its own limit.
- * @param {{ method: string, path: string, policy: string }[]} routes
+ * The route inventory (R01). Each route names one policy, or `{ signedIn, signedOut }` when the two differ (both
+ * still listed, so the inventory stays complete); an unlisted route falls under api-user (signed in) or api-anon. A
+ * non-standard policy is an exemption (R26): it names its caller and reason and keeps its own limit. A route may name
+ * the `eventType` and `resourceType` its refusal is recorded under (14's `recordRefusal`); the default is
+ * `eventTypeFor(method)` and `"endpoint"`.
+ * @param {{ method: string, path: string, policy: string | { signedIn: string, signedOut: string }, eventType?: string, resourceType?: string }[]} routes
  * @param {{ clientAddressResolver: { bucket(req: any): string | null }, policies?: Record<string, object>, caseSensitive?: boolean }} options
  */
 export function createRouteTable(routes, { clientAddressResolver, policies = POLICIES, caseSensitive = false } = {}) {
   if (!clientAddressResolver?.bucket) throw new Error("routeTable needs clientAddressResolver");
   const table = routes.map((r) => {
-    if (!policies[r.policy]) throw new Error(`route ${r.method} ${r.path}: unknown policy ${r.policy}`);
-    return { method: String(r.method).toUpperCase(), parts: normalisePath(r.path, { caseSensitive }).split("/"), policy: r.policy };
+    const split = r.policy !== null && typeof r.policy === "object";
+    const named = split ? { signedIn: r.policy.signedIn, signedOut: r.policy.signedOut } : { signedIn: r.policy, signedOut: r.policy };
+    for (const name of Object.values(named))
+      if (typeof name !== "string" || !policies[name]) throw new Error(`route ${r.method} ${r.path}: unknown policy ${name}`);
+    if (r.eventType !== undefined && !EVENT_TYPE.test(String(r.eventType))) throw new Error(`route ${r.method} ${r.path}: eventType must be one of 13's event types`);
+    if (r.resourceType !== undefined && !RESOURCE_TYPE.test(String(r.resourceType))) throw new Error(`route ${r.method} ${r.path}: resourceType must be a short lowercase name`);
+    const method = String(r.method).toUpperCase();
+    return { method, parts: normalisePath(r.path, { caseSensitive }).split("/"), ...named,
+      eventType: r.eventType ?? (method === "*" ? null : eventTypeFor(method)), resourceType: r.resourceType ?? "endpoint" };
   });
   const fits = (r, method, parts) => (r.method === "*" || r.method === method) && r.parts.length === parts.length
     && r.parts.every((s, i) => s.startsWith(":") || s === parts[i]);
@@ -200,19 +221,21 @@ export function createRouteTable(routes, { clientAddressResolver, policies = POL
    *        host has VALIDATED (R05). An unchecked API key is never passed here: such a caller is counted by address.
    */
   function match(req, { subjectId = null, clientId = null } = {}) {
+    const method = String(req?.method ?? "GET").toUpperCase();
     const parts = normalisePath(req?.path ?? req?.url, { caseSensitive }).split("/");
-    const route = table.find((r) => fits(r, String(req?.method ?? "GET").toUpperCase(), parts));
-    const policy = route?.policy ?? (subjectId ? "api-user" : "api-anon");
+    const route = table.find((r) => fits(r, method, parts));
+    const policy = route ? (subjectId ? route.signedIn : route.signedOut) : (subjectId ? "api-user" : "api-anon");
+    const refusal = { eventType: route?.eventType ?? eventTypeFor(method), resourceType: route?.resourceType ?? "endpoint" };
     const inFlow = FLOW_POLICIES.includes(policy);
     const exemption = policies[policy]?.exemption;
-    if (exemption) return { policy, key: `exempt:${exemption.caller}`, inFlow };
-    if (subjectId) return { policy, key: `subject:${subjectId}`, inFlow };
-    if (clientId) return { policy, key: `client:${clientId}`, inFlow };
+    if (exemption) return { policy, key: `exempt:${exemption.caller}`, inFlow, ...refusal };
+    if (subjectId) return { policy, key: `subject:${subjectId}`, inFlow, ...refusal };
+    if (clientId) return { policy, key: `client:${clientId}`, inFlow, ...refusal };
     const bucket = clientAddressResolver.bucket(req);
     if (!bucket) throw new RateLimitError(400, "client_address_unknown", "The request could not be processed.");
-    return { policy, key: `addr:${bucket}`, inFlow };
+    return { policy, key: `addr:${bucket}`, inFlow, ...refusal };
   }
-  return Object.freeze({ match, policies: () => [...new Set(table.map((r) => r.policy))] });
+  return Object.freeze({ match, policies: () => [...new Set(table.flatMap((r) => [r.signedIn, r.signedOut]))] });
 }
 
 // ---- 5. Policy validation (R01, R25, R26) ---------------------------------------------------------------------
@@ -300,12 +323,15 @@ export function createMemoryStore() {
 /**
  * The `rateLimiter` binding (owner 12). `consume(policyName, key)` keeps the conventions contract
  * `{ allowed, retryAfterSeconds? }` that 18, 19 and 31 already use; the other calls are for 12's own flows.
- * @param {object} deps `store`, `clockSource`, `alertSink`; for `configure`: `authorizationGuard`, `auditRecorder`
+ * @param {object} deps `store`, `clockSource`, `alertSink`; for `configure`: `authorizationGuard`, `auditRecorder`;
+ *   optional `policyStore` ({ load(), save(name, policy) }) so a `configure` change outlives this instance (R25)
  * @param {object} [options] `policies`, `storeFailure` (D4), `storeTimeoutMs`, `securityPurposeId`, `configurePermission`
  */
 export function createRateLimiter(deps, options = {}) {
-  const { store, clockSource, alertSink, authorizationGuard, auditRecorder } = deps ?? {};
+  const { store, clockSource, alertSink, authorizationGuard, auditRecorder, policyStore } = deps ?? {};
   for (const n of ["store", "clockSource", "alertSink"]) if (!deps?.[n]) throw new Error(`rateLimiter needs ${n}`);
+  if (policyStore !== undefined && (typeof policyStore?.load !== "function" || typeof policyStore?.save !== "function"))
+    throw new Error("policyStore needs load() and save(policyName, policy)");
   const { policies = POLICIES, storeFailure = "guarded-closed", storeTimeoutMs = 250, securityPurposeId,
     configurePermission = "rate-limit:configure" } = options;
   if (!["guarded-closed", "closed", "open"].includes(storeFailure)) throw new Error("storeFailure must be guarded-closed, closed or open (D4)");
@@ -316,6 +342,34 @@ export function createRateLimiter(deps, options = {}) {
   if (provisional.length) void alert(ALERTS.provisional, { provisional });
   let storeDown = false;
 
+  /** The policy with `changes` applied: existing numeric fields only, copied one by one, checked against BOUNDS. */
+  function merged(policyName, changes, { strict }) {
+    const current = policyOf(policyName);
+    const given = Object.keys(changes ?? {});
+    const changed = given.filter((f) => NUMBER_FIELDS.includes(f) && current[f] !== undefined);
+    if (strict && (!changed.length || changed.length !== given.length)) throw new RateLimitError(400, "bad_change", "only existing limit values can be changed");
+    const next = { ...current };
+    for (const f of changed) next[f] = changes[f];                         // copied field by field, never spread from the body
+    checkPolicy(policyName, next);
+    return { next, changed };
+  }
+  function apply(policyName, next, changed) {
+    table = { ...table, [policyName]: Object.freeze(next) };
+    for (let i = provisional.length - 1; i >= 0; i--)
+      if (provisional[i].policy === policyName && changed.includes(provisional[i].field)) provisional.splice(i, 1);
+  }
+  /**
+   * R25: values saved by `configure` on any instance, loaded once at start. A value outside BOUNDS, or a store that
+   * cannot be read, keeps the configured (validated) value and alerts; it never switches a limit off.
+   */
+  const ready = !policyStore ? Promise.resolve() : (async () => {
+    let saved;
+    try { saved = await policyStore.load(); } catch { await alert(ALERTS.policyStoreFailed, { operation: "load" }); return; }
+    for (const [name, values] of Object.entries(saved ?? {})) {
+      try { const { next, changed } = merged(name, values, { strict: false }); apply(name, next, changed); }
+      catch { await alert(ALERTS.policyStoreFailed, { operation: "load", policy: String(name).slice(0, 64) }); }
+    }
+  })();
   const nowMs = () => clockSource.now().getTime();
   const policyOf = (name) => { const p = table[name]; if (!p) throw new RateLimitError(500, "unknown_policy", `no rate-limit policy ${name}`); return p; };
   function keyOf(policyName, key) {
@@ -351,6 +405,7 @@ export function createRateLimiter(deps, options = {}) {
    * per-address limit, D7 halving) and `options.cost` (a GraphQL batch counted as several attempts, R07).
    */
   async function consume(policyName, key, { limit, cost = 1 } = {}) {
+    await ready;
     const p = policyOf(policyName);
     const k = keyOf(policyName, key);
     const max = limit ?? p.limit;
@@ -377,6 +432,7 @@ export function createRateLimiter(deps, options = {}) {
 
   /** Record one failure (R02: failures only), with `member` for distinct counts (R09). Always stored. */
   async function record(policyName, key, { member = null } = {}) {
+    await ready;
     const p = policyOf(policyName);
     const k = keyOf(policyName, key);
     return run(policyName, async (tx) => {
@@ -389,6 +445,7 @@ export function createRateLimiter(deps, options = {}) {
 
   /** Counts, the wait until the count drops below `limit`, and any lock (R11, R12, R17). */
   async function peek(policyName, key, { limit } = {}) {
+    await ready;
     const p = policyOf(policyName);
     const k = keyOf(policyName, key);
     return run(policyName, async (tx) => {
@@ -402,11 +459,13 @@ export function createRateLimiter(deps, options = {}) {
   }
 
   async function reset(policyName, key) {
+    await ready;
     const k = keyOf(policyName, key);
     return run(policyName, async (tx) => { await store.delete(tx, k); }, undefined);
   }
   /** R11: a lock that releases by itself after `seconds` (default the policy's lockSeconds). */
   async function lock(policyName, key, seconds) {
+    await ready;
     const p = policyOf(policyName);
     const k = keyOf(policyName, key);
     return run(policyName, async (tx) => {
@@ -416,12 +475,14 @@ export function createRateLimiter(deps, options = {}) {
     }, undefined);
   }
   async function unlock(policyName, key) {
+    await ready;
     const k = keyOf(policyName, key);
     return run(policyName, async (tx) => { await store.delete(tx, `${k}|lock`); await store.delete(tx, k); }, undefined);
   }
 
   /** R21: at most `concurrent` at once per key (export: 1). Returns `{ acquired, release }`; a lease ends by itself. */
   async function acquire(policyName, key, { leaseSeconds = 3600 } = {}) {
+    await ready;
     const p = policyOf(policyName);
     const k = `${keyOf(policyName, key)}|lease`;
     const max = p.concurrent ?? 1;
@@ -443,28 +504,29 @@ export function createRateLimiter(deps, options = {}) {
 
   /**
    * R25: authorised staff change a limit; the value is checked against BOUNDS and logged as config.change before it
-   * applies. Persist the returned policy in your configuration so every instance loads it.
+   * applies. With `policyStore` the change is saved after the record and before it applies (every instance loads it
+   * at start); without one it lasts only for this running instance.
    */
   async function configure(actor, policyName, changes, ctx = {}) {
+    await ready;
     if (!authorizationGuard || !auditRecorder || !securityPurposeId) throw new Error("configure needs authorizationGuard, auditRecorder and options.securityPurposeId");
     const decision = await authorizationGuard.require(actor, configurePermission, null, ctx);
-    const current = policyOf(policyName);
-    const changed = Object.keys(changes ?? {}).filter((f) => NUMBER_FIELDS.includes(f) && current[f] !== undefined);
-    if (!changed.length || changed.length !== Object.keys(changes).length) throw new RateLimitError(400, "bad_change", "only existing limit values can be changed");
-    const next = { ...current };
-    for (const f of changed) next[f] = changes[f];                         // copied field by field, never spread from the body
-    checkPolicy(policyName, next);
+    const { next, changed } = merged(policyName, changes, { strict: true });
     await auditRecorder.write({ eventType: "config.change", outcome: "success", actorId: decision.actorId, actorType: decision.actorType,
       resourceType: "rate-limit", resourceId: policyName, changedFields: changed, purposeId: securityPurposeId,
       requestId: ctx.requestId ?? null, sourceAddress: ctx.sourceAddress ?? null });
-    table = { ...table, [policyName]: Object.freeze(next) };
-    for (let i = provisional.length - 1; i >= 0; i--)
-      if (provisional[i].policy === policyName && changed.includes(provisional[i].field)) provisional.splice(i, 1);
+    if (policyStore) {
+      try { await policyStore.save(policyName, { ...next }); } catch {
+        await alert(ALERTS.policyStoreFailed, { operation: "save", policy: policyName });
+        throw new RateLimitError(503, "policy_store_unavailable", "The change could not be saved, so it was not applied.");
+      }
+    }
+    apply(policyName, next, changed);
     return { ...next };
   }
 
   return Object.freeze({
-    consume, record, peek, reset, lock, unlock, acquire, configure,
+    consume, record, peek, reset, lock, unlock, acquire, configure, ready,
     policy: (name) => ({ ...policyOf(name) }),
     policies: () => structuredClone(table),
     get provisional() { return provisional.map((x) => ({ ...x })); },
@@ -477,22 +539,28 @@ const SIGNIN_FAILED = Object.freeze({ error: "sign_in_failed", message: "Sign-in
 
 /**
  * The flows 12 owns: sign-in, OTP send and check, and the CAPTCHA gate for signup, reset and public forms.
- * @param {object} deps `rateLimiter` (this file's), `clientAddressResolver`, `identifierHasher`, `captchaVerifier`,
- *   `notifier`, `auditRecorder`, `alertSink`, `clockSource`; `authorizationGuard` for staff unlock
- * @param {object} options `securityPurposeId` (required), `serviceActorId`, `captchaDown` (D7), `unlockPermission`
+ * @param {object} deps `rateLimiter` (this file's), `clientAddressResolver`, `identifierHasher`, `captchaVerifier`
+ *   (null only with `captcha: "none"`), `notifier`, `auditRecorder`, `alertSink`, `clockSource`; `authorizationGuard`
+ *   for staff unlock
+ * @param {object} options `securityPurposeId` (required), `serviceActorId`, `captchaDown` (D7), `unlockPermission`,
+ *   `captcha`: "bound" (default) or "none" (no provider bound yet: provisional, D7 degraded limits, alerted)
  */
 export function createAuthThrottle(deps, options = {}) {
   const { rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier, notifier, auditRecorder, alertSink, clockSource,
     authorizationGuard } = deps ?? {};
-  for (const n of ["rateLimiter", "clientAddressResolver", "identifierHasher", "captchaVerifier", "notifier", "auditRecorder", "alertSink", "clockSource"])
-    if (!deps?.[n]) throw new Error(`authThrottle needs ${n}`);
-  const { securityPurposeId, serviceActorId = "rate-limiter", captchaDown = "closed", unlockPermission = "account:unlock" } = options;
+  const { securityPurposeId, serviceActorId = "rate-limiter", captchaDown = "closed", unlockPermission = "account:unlock", captcha: captchaMode = "bound" } = options;
+  if (!["bound", "none"].includes(captchaMode)) throw new Error("captcha must be bound or none");
+  const unbound = captchaMode === "none";
+  if (unbound && captchaVerifier != null) throw new Error("captcha \"none\" means no captchaVerifier: pass captchaVerifier: null, or drop the option");
+  for (const n of ["rateLimiter", "clientAddressResolver", "identifierHasher", ...(unbound ? [] : ["captchaVerifier"]), "notifier", "auditRecorder", "alertSink", "clockSource"])
+    if (!deps?.[n]) throw new Error(`authThrottle needs ${n}${n === "captchaVerifier" ? " (or captcha: \"none\" until a provider is bound)" : ""}`);
   if (!securityPurposeId) throw new Error("options.securityPurposeId is required: the purposeRegister id for security monitoring");
   if (!["closed", "degraded"].includes(captchaDown)) throw new Error("captchaDown must be closed or degraded (D7)");
   const alert = async (name, details) => { try { await alertSink.raise(name, details); } catch { /* never changes the answer */ } };
+  if (unbound) void alert(ALERTS.captchaNotBound, { mode: "degraded" });  // provisional: a host may refuse production
   const now = () => clockSource.now();
-  const failed = (captchaRequired, failureCategory, accountId = null) => ({ status: 401, body: { ...SIGNIN_FAILED, captchaRequired },
-    failureCategory, accountId });                                          // failureCategory and accountId: for 14 only
+  const failed = (captchaRequired, failureCategory, accountId, identifierHash) => ({ status: 401, headers: {},
+    body: { ...SIGNIN_FAILED, captchaRequired }, failureCategory, accountId, identifierHash });   // the last three: for 14 only
   const half = (n, degraded) => (degraded ? Math.max(1, Math.floor(n / 2)) : n);
 
   function addressOf(req) {
@@ -500,8 +568,12 @@ export function createAuthThrottle(deps, options = {}) {
     if (!bucket) throw new RateLimitError(400, "client_address_unknown", "The request could not be processed.");   // R04: never pooled
     return `addr:${bucket}`;
   }
-  /** R08, R10: "pass", "fail" or "degraded". A throw from captchaVerifier means the provider cannot be reached. */
+  /**
+   * R08, R10: "pass", "fail" or "degraded". A throw from captchaVerifier means the provider cannot be reached. With
+   * no provider bound (`captcha: "none"`) the step is skipped and the D7 degraded limits apply (alerted at start).
+   */
   async function captcha(token, action, req) {
+    if (unbound) return "degraded";
     try {
       return (await captchaVerifier.verify(String(token ?? ""), action, clientAddressResolver.resolve(req) ?? undefined)) === true ? "pass" : "fail";
     } catch {
@@ -528,25 +600,30 @@ export function createAuthThrottle(deps, options = {}) {
     const addrKey = addressOf(req);
     const idHash = await identifierHasher.hash(String(identifier ?? ""));   // R02: account or not, one normal form
     const idKey = `id:${idHash}`;
+    const limited = (wait) => ({ ...tooManyRequests(wait, now()), failureCategory: "rate_limited", accountId: null, identifierHash: idHash });
     const addr = await rateLimiter.peek("signin", addrKey, { limit: p.addressLimit });
-    if (addr.count >= p.addressLimit) return { ...tooManyRequests(addr.retryAfterSeconds, now()), failureCategory: "rate_limited", accountId: null };   // R12
+    if (addr.count >= p.addressLimit) return limited(addr.retryAfterSeconds);   // R12: a different answer, so it may come early
     const id = await rateLimiter.peek("signin", idKey);
-    if (id.lockedForSeconds > 0) return failed(true, "account_locked");     // R15: looks like a wrong password
+    let refusal = null;
+    if (id.lockedForSeconds > 0) refusal = "account_locked";               // R15: looks like a wrong password
     const stuffing = addr.distinct >= p.stuffingIdentifiers;                // R09: CAPTCHA on every attempt from it
     let degraded = false;
-    if (stuffing || id.count >= p.captchaAfter) {                           // R08
+    if (!refusal && (stuffing || id.count >= p.captchaAfter)) {             // R08
       const c = await captcha(captchaToken, "signin", req);
-      if (c === "fail") return failed(true, "captcha_required");
+      if (c === "fail") refusal = "captcha_required";
       degraded = c === "degraded";
       if (degraded && addr.count >= half(p.addressLimit, true)) {           // R10: D7 halves the limits
         const again = await rateLimiter.peek("signin", addrKey, { limit: half(p.addressLimit, true) });
-        return { ...tooManyRequests(again.retryAfterSeconds, now()), failureCategory: "rate_limited", accountId: null };
+        return limited(again.retryAfterSeconds);
       }
     }
+    // R15 timing: every attempt that gets this far costs one credential check, the refused ones too, whose result is
+    // then ignored. Locked and CAPTCHA-refused answers cannot be told from a wrong password by time.
     const result = await verify();
+    if (refusal) return failed(true, refusal, null, idHash);
     if (result?.ok === true) {
       await rateLimiter.reset("signin", idKey);                             // R02: a success resets the identifier counter
-      return { status: 200, accountId: result.accountId, priorFailures: id.count };   // 14 R03: the count before the reset
+      return { status: 200, headers: {}, accountId: result.accountId, priorFailures: id.count, identifierHash: idHash };   // 14 R03: the count before the reset
     }
     const accountId = result?.accountId ?? null;
     const after = await rateLimiter.record("signin", idKey);                // R02: failures only
@@ -560,7 +637,7 @@ export function createAuthThrottle(deps, options = {}) {
         requestId: ctx.requestId ?? null, sourceAddress: ctx.sourceAddress ?? null });
     }
     return failed(addrAfter.distinct >= p.stuffingIdentifiers || after.count >= p.captchaAfter, accountId ? "bad_credential" : "unknown_account",
-      accountId);
+      accountId, idHash);
   }
 
   /** R19, R27: staff unlock. Needs `unlockPermission`; tells the owner and writes auth.unlock. */
@@ -586,11 +663,11 @@ export function createAuthThrottle(deps, options = {}) {
     let degraded = false;
     if (p.captcha === "always") {
       const c = await captcha(captchaToken, policyName, req);
-      if (c === "fail") return { allowed: false, status: failureStatus, body: { error: "captcha_required", message: "Complete the check and try again.", captchaRequired: true } };
+      if (c === "fail") return { allowed: false, status: failureStatus, headers: {}, body: { error: "captcha_required", message: "Complete the check and try again.", captchaRequired: true } };
       degraded = c === "degraded";
     }
     const r = await rateLimiter.consume(policyName, addrKey, { limit: half(p.addressLimit ?? p.limit, degraded && policyName === "otp-send") });
-    return r.allowed ? { allowed: true, degraded } : { allowed: false, ...tooManyRequests(r.retryAfterSeconds, now()) };
+    return r.allowed ? { allowed: true, headers: {}, degraded } : { allowed: false, ...tooManyRequests(r.retryAfterSeconds, now()) };
   }
 
   /** R13: at most `limit` sends per identifier and the per-address limit, after the CAPTCHA (R08). */
@@ -599,27 +676,42 @@ export function createAuthThrottle(deps, options = {}) {
     if (!g.allowed) return g;
     const idKey = `id:${await identifierHasher.hash(String(identifier ?? ""))}`;
     const r = await rateLimiter.consume("otp-send", idKey, { limit: half(rateLimiter.policy("otp-send").limit, g.degraded) });
-    return r.allowed ? { allowed: true } : { allowed: false, ...tooManyRequests(r.retryAfterSeconds, now()) };
+    return r.allowed ? { allowed: true, headers: {} } : { allowed: false, ...tooManyRequests(r.retryAfterSeconds, now()) };
   }
 
   /**
-   * R13: a code is void after `codeLifetimeSeconds` or after `limit` checks per identifier, counted across codes, so a
-   * new code does not reset the count. No CAPTCHA here (R08). `check()` compares the code and returns a boolean.
+   * R13: a code is void after `codeLifetimeSeconds` or after `limit` checks: per identifier, counted across codes (a
+   * new code does not reset it), and per code when `codeRef` names it. No CAPTCHA here (R08).
+   * With `check()` (12 compares the code, true or false) a pass resets the identifier's count.
+   * Without `check` (31: `identityVerifier` issues and checks the code inside `requestRegister.verify`), this counts the
+   * attempt and returns `{ ok: true, checked: false }`: run the check next. `issuedAt` is then optional (the
+   * verifier knows the code's age). A failure carries `failureCategory` for 14's `identity-check` record.
    */
-  async function otpVerify(req, { identifier, issuedAt } = {}, check) {
+  async function otpVerify(req, { identifier, issuedAt, codeRef } = {}, check) {
     const p = rateLimiter.policy("otp-verify");
-    const idKey = `id:${await identifierHasher.hash(String(identifier ?? ""))}`;
-    const fail = (failureCategory) => ({ ok: false, status: 401, body: { error: "code_invalid", message: "The code is wrong or has expired." }, failureCategory });
-    const issued = new Date(issuedAt).getTime();
-    if (!Number.isFinite(issued) || now().getTime() - issued > p.codeLifetimeSeconds * 1000) return fail("expired_otp");
+    if (check !== undefined && typeof check !== "function") throw new Error("check must be a function returning true or false");
+    if (codeRef !== undefined && (typeof codeRef !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(codeRef)))
+      throw new RateLimitError(400, "bad_code_ref", "The request could not be processed.");
+    const identifierHash = await identifierHasher.hash(String(identifier ?? ""));
+    const idKey = `id:${identifierHash}`;
+    const fail = (failureCategory) => ({ ok: false, status: 401, headers: {}, body: { error: "code_invalid", message: "The code is wrong or has expired." },
+      failureCategory, identifierHash });
+    if (issuedAt !== undefined || check) {
+      const issued = new Date(issuedAt).getTime();
+      if (!Number.isFinite(issued) || now().getTime() - issued > p.codeLifetimeSeconds * 1000) return fail("expired_otp");
+    }
     const r = await rateLimiter.consume("otp-verify", idKey);
     if (!r.allowed) return fail("bad_otp");                                 // void: even the right code is refused
+    if (codeRef !== undefined && !(await rateLimiter.consume("otp-verify", `code:${codeRef}`)).allowed) return fail("bad_otp");   // per code
+    if (!check) return { ok: true, checked: false, headers: {}, identifierHash };
     if ((await check()) !== true) return fail("bad_otp");
     await rateLimiter.reset("otp-verify", idKey);
-    return { ok: true };
+    return { ok: true, checked: true, headers: {}, identifierHash };
   }
 
-  return Object.freeze({ signin, unlock, gate, otpSend, otpVerify });
+  return Object.freeze({ signin, unlock, gate, otpSend, otpVerify,
+    /** True while no CAPTCHA provider is bound (`captcha: "none"`): refuse production on it if you must. */
+    provisional: unbound });
 }
 
 // ---- 8. GraphQL and resource caps (R07, R21) ------------------------------------------------------------------

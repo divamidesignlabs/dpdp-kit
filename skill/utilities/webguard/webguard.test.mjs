@@ -289,6 +289,48 @@ test("T21 the token is 32 random bytes per session, rotated on demand; origin-on
   assert.throws(() => createCsrfGuard({ auditRecorder: { write: async () => {} } }, { allowedOrigins: [`${ORIGIN}/app`], securityPurposeId: "s" }), refused(500));
 });
 
+test("T21 with no session yet (sign-in, sign-up) the default guard checks the origin alone; noSession refuse demands a token", async () => {
+  const { guard, ctx, writes } = csrfSetup();
+  const anon = { actorId: "anonymous", actorType: "user", requestId: "req-2", sourceAddress: "203.0.113.9" };
+  await guard.verify({ method: "POST", path: "/api/auth/signin", headers: { origin: ORIGIN } }, undefined, anon);      // passes: no token exists yet
+  await guard.verify({ method: "POST", path: "/api/auth/signup", headers: { referer: `${ORIGIN}/join` } }, null, anon);
+  await assert.rejects(guard.verify({ method: "POST", path: "/api/auth/signin", headers: { origin: "https://evil.example" } }, undefined, anon), refused(403));
+  await assert.rejects(guard.verify({ method: "POST", path: "/api/auth/signin", headers: {} }, undefined, anon), refused(403));
+  assert.deepEqual(writes.map((w) => w.failureCategory), ["csrf_origin", "csrf_origin_missing"]);
+  // a session object without a token is not "no session": still refused (csrf_no_session_token)
+  await assert.rejects(guard.verify({ method: "POST", headers: { origin: ORIGIN } }, { actorId: "u_1" }, ctx), refused(403));
+  const strict = csrfSetup({ options: { noSession: "refuse" } });
+  await assert.rejects(strict.guard.verify({ method: "POST", headers: { origin: ORIGIN } }, undefined, anon), refused(403));
+  assert.equal(strict.writes.at(-1).failureCategory, "csrf_no_session_token");
+  assert.throws(() => csrfSetup({ options: { noSession: "allow" } }), refused(500));
+});
+
+test("T21 an exempt signed server-to-server route skips the check, is logged at start-up, and nothing else is exempt", async () => {
+  const exempt = [{ method: "POST", path: "/api/consent-manager/:id/consents", reason: "HMAC-signed by the Consent Manager; no cookie" }];
+  const { guard, session, ctx, writes, eventLogger } = csrfSetup({ options: { exempt } });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(eventLogger.lines.map((l) => [l.level, l.m, l.f.method, l.f.path]), [["warn", "csrf exemption", "POST", "/api/consent-manager/:id/consents"]]);
+  await guard.verify({ method: "POST", path: "/api/consent-manager/cm-1/consents", headers: { origin: "https://cm.example" } }, session, ctx);   // the host checks the signature
+  await guard.verify({ method: "POST", url: "/api/consent-manager/cm-1/consents?x=1", headers: {} }, undefined, ctx);
+  for (const [method, path] of [["PUT", "/api/consent-manager/cm-1/consents"], ["POST", "/api/consent-manager/consents"], ["POST", "/api/consent-manager/cm-1/consents/x"]])
+    await assert.rejects(guard.verify({ method, path, headers: { origin: "https://cm.example" } }, session, ctx), refused(403), `${method} ${path}`);
+  assert.equal(writes.length, 3);
+  for (const bad of [[{ method: "POST", path: "/x" }], [{ method: "POST", path: "x", reason: "r" }], [{ path: "/x", reason: "r" }], "POST /x"])
+    assert.throws(() => csrfSetup({ options: { exempt: bad } }), refused(500));
+  assert.throws(() => createCsrfGuard({ auditRecorder: { write: async () => {} } }, { allowedOrigins: [ORIGIN], securityPurposeId: "s", exempt }), refused(500));   // no logger
+});
+
+test("T21 issue leaves a frozen session (09's check view) unchanged and returns a fresh token to store", () => {
+  const { guard } = csrfSetup();
+  const view = Object.freeze({ actorId: "u_1", csrfToken: null });
+  const token = guard.issue(view);
+  assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(view.csrfToken, null);
+  const stored = Object.freeze({ csrfToken: token });
+  assert.equal(guard.issue(stored), token);
+  assert.notEqual(guard.issue(stored, { rotate: true }), token);
+});
+
 test("T21 a CSRF refusal still refuses when the audit store is down, and says so through eventLogger", async () => {
   const { guard, session, ctx, eventLogger } = csrfSetup({ auditDown: true });
   await assert.rejects(guard.verify({ method: "POST", headers: { origin: "https://evil.example" } }, session, ctx), refused(403));

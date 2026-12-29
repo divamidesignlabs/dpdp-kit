@@ -84,7 +84,7 @@ E examine, I interview (NIST SP 800-53A).
 
 | ID | Requirement | Level | Basis | Verified by |
 |---|---|---|---|---|
-| R07 | Each event carries the canonical fields (see 13), uses the base `eventType` of its flow from the closed list (for example `auth.signin`), and sets `outcome` `failure` or `denied` with a `failureCategory` | MUST | P1 | T07 |
+| R07 | Each event carries the canonical fields (see 13), uses the base `eventType` of its flow from the closed list (for example `auth.signin`), and sets `outcome` `failure` or `denied` with a `failureCategory`: `denied` for a refusal made before any proof was checked (`account_locked`, `rate_limited`, `captcha_required`), `failure` for every other category (`outcomeFor` in the utility; 12 R27 uses the same mapping) | MUST | P1 | T07 |
 | R08 | The category comes from the fixed list in §6, is chosen in code, and is never derived from error-message text | MUST | P1 | T08 |
 | R09 | Events hold no password, OTP, token or typed identifier in clear; the identifier follows D3 | MUST | L3 | T09 |
 | R10 | `identifierHasher` (owned here, shared with 08 and 12) normalises with NFKC, trim and lowercase, then HMACs with a key from `secretStore`, so counters and events correlate | MUST | P1 | T13 |
@@ -95,7 +95,7 @@ E examine, I interview (NIST SP 800-53A).
 
 | ID | Requirement | Level | Basis | Verified by |
 |---|---|---|---|---|
-| R13 | When an event cannot be written, the system follows D4, raises an alert and replays the buffer without loss | MUST | S2 | T12 |
+| R13 | When an event cannot be written, the system follows D4, raises an alert and replays the buffer without loss. A success written inside the session's creation (09, one `auth.signin` per sign-in) follows 13 D2 instead: no record, no session | MUST | S2 | T12 |
 | R14 | 14 keeps no counters of its own: each failure is counted once, by 12's flow, keyed on the same `identifierHasher` output that 14 records; 14 records each attempt from 12's result (`failureCategory`, `priorFailures`). The fail-closed decision when a counter is unknown is 12's (12 D4) | MUST | L2, P1 | T14 |
 
 ## 6. Event specification
@@ -109,6 +109,7 @@ and the meaning of each field on an attempt. Machine-readable copy: `FLOWS` and 
 | Sign-in, SSO callback | `auth.signin` | `bad_credential`, `unknown_account`, `account_locked`, `captcha_required`, `bad_otp`, `expired_otp`, `sso_failed`, `rate_limited` |
 | Second factor, step-up | `auth.mfa`, `auth.stepup` | `bad_otp`, `expired_otp`, `bad_second_factor`, `account_locked`, `rate_limited` |
 | Password reset | `auth.recovery` | `reset_refused`, `bad_otp`, `expired_otp`, `rate_limited` |
+| Identity check of a rights request (31 R08; counted by 12's OTP limit) | `request.update` (the 31 row's type, with `rightsRequestId`) | `bad_otp`, `expired_otp`, `identity_unverified` |
 | Token refresh | `token.refresh` | `token_refused` |
 | Lock, unlock (written by 12's flow) | `auth.lock`, `auth.unlock` | none (`outcome: success`; the actor is the cause) |
 | Rate-limited or (D1 third option) rejected request on any route | the route's own type | `rate_limited`, `invalid_input` |
@@ -117,13 +118,14 @@ and the meaning of each field on an attempt. Machine-readable copy: `FLOWS` and 
 
 | Field | Set by | Notes |
 |---|---|---|
-| `actorId`, `actorType` | `auditContext`, from the session | A failure keeps the session's actor (`anonymous` on a public sign-in, recovery or token-refresh route, and on a public `rate_limited` refusal); the typed account is never the actor of a failure. A success names the account |
+| `actorId`, `actorType` | `auditContext`, from the session | A failure keeps the session's actor (`anonymous` on a public sign-in, recovery or token-refresh route, and on a public `rate_limited` refusal; a signed-out identity check is the rights desk's service actor, as 31 records it); the typed account is never the actor of a failure. A success names the account |
 | `subjectId` | Server code | The account, only when it exists |
 | `resourceType`, `resourceId` | Server code | `auth` and the channel name (`account` and the account ID on 12's lock and unlock records) |
 | `purposeId` | Configuration | The security-monitoring purpose in `purposeRegister` |
 | `failureCategory` | Server code | Required on `failure` and `denied` (R07, R08) |
 | `priorFailures` | 12's sign-in result | On a success (R03) |
-| `identifierHash` | `identifierHasher` | D3; never the typed value (R09) |
+| `identifierHash` | `identifierHasher`, or 12's result (the hash it counted on) | D3; never the typed value (R09) |
+| `rightsRequestId` | Server code | On an identity check: the 31 row it serves |
 | `userAgent` | Request, through `redactionFilter` | Cut and encoded (R12) |
 | `sourceAddress`, `requestId` | `auditContext` | From `clientAddressResolver` and the server's request ID (R11) |
 
@@ -139,10 +141,9 @@ sequenceDiagram
     participant B as eventBuffer
     R->>L: signin(req, { identifier }, verify, ctx)
     L->>H: hash(identifier): counter key id:<hash>
-    L-->>R: { status, failureCategory, accountId, priorFailures } (counts, locks, auth.lock: 12)
-    R->>A: record(ctx, { flow, outcome, category, channel, identifier, accountId, priorFailures })
-    A->>H: hash(identifier) (same object, same key from secretStore)
-    A->>W: write(event)
+    L-->>R: { status, failureCategory, accountId, priorFailures, identifierHash } (counts, locks, auth.lock: 12)
+    R->>A: record(ctx, { flow, outcome: outcomeFor(category), category, channel, identifierHash, accountId, priorFailures })
+    A->>W: write(event) (a success: write(tx, event) inside 09's session creation)
     alt store down and D4 open
         A->>B: push(event), alertSink: attempt-event-buffered
     end
@@ -160,8 +161,10 @@ sequenceDiagram
 3. **Build** `identifierHasher` with the key from `secretStore`, and one recorder on `auditRecorder`: canonical
    fields, `at` from `clockSource` (set by 13), `sourceAddress` from `clientAddressResolver` through `auditContext`,
    D3 identifier handling and `redactionFilter` on typed text. Reference: `../utilities/attempts/README.md`.
-4. **Call** it from every channel with 12's result (`failureCategory`, `accountId`, `priorFailures`); 12's flow writes
-   the lock and unlock records itself, on the same hash (see 12 R27).
+4. **Call** it from every channel with 12's result (`failureCategory` with `outcomeFor`, `accountId`,
+   `priorFailures`, `identifierHash`); 12's flow writes the lock and unlock records itself, on the same hash (see 12
+   R27). Record a sign-in success inside 09's `sessionStore.create` (`onCreated(tx)`, passing `tx`), so each sign-in
+   writes one `auth.signin`. Build the hasher in the same change as 12's sign-in flow (see 12 §8).
 5. **Remove** any default-off flag and any lookup of category from message text.
 6. **Wire** write failures to the bounded `eventBuffer`, with replay, and to `alertSink` (D4).
 7. **Tests:** turn each T-case in §9 into a test that keeps its T-ID. Report each R-ID as Met, Partly met or Not met.
@@ -172,7 +175,7 @@ JavaScript or TypeScript projects can use `../utilities/attempts/` directly; oth
 
 ```js
 // Illustrative: wiring the reference utility. From server/src/dpdp/ the kit is ../../../ (see the utility README).
-import { createAttemptRecorder, createIdentifierHasher } from "../../../dpdp-kit/skill/utilities/attempts/attempts.mjs";
+import { createAttemptRecorder, createIdentifierHasher, outcomeFor } from "../../../dpdp-kit/skill/utilities/attempts/attempts.mjs";
 import { createAuthThrottle } from "../../../dpdp-kit/skill/utilities/ratelimit/ratelimit.mjs";
 
 const identifierHasher = createIdentifierHasher({ secretStore });             // key "identifier-hmac-key"; ONE object for 12 and 14
@@ -184,11 +187,14 @@ const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, id
 async function signin(req, typedIdentifier, password) {
   const ctx = auditContext.fromRequest(req, { publicRoute: true });          // actor, requestId, sourceAddress: server side
   const out = await authThrottle.signin(req, { identifier: typedIdentifier }, () => verifyCredentials(typedIdentifier, password), ctx);
-  const base = { flow: "signin", channel: "web", identifier: typedIdentifier, userAgent: req.get("user-agent") };   // hashed (R09)
-  await attempts.record(ctx, out.status === 200
-    ? { ...base, outcome: "success", accountId: out.accountId, priorFailures: out.priorFailures }   // R03
-    : { ...base, outcome: "failure", category: out.failureCategory, accountId: out.accountId });   // chosen in code by 12 (R08)
-  return out;                                                                // send status, headers, body only
+  const base = { flow: "signin", channel: "web", identifierHash: out.identifierHash, userAgent: req.get("user-agent") };   // 12's hash (R09)
+  if (out.status !== 200) {
+    await attempts.record(ctx, { ...base, outcome: outcomeFor(out.failureCategory), category: out.failureCategory,   // chosen in code by 12 (R08)
+      accountId: out.accountId });
+    return out;                                                              // send status, headers, body only
+  }
+  return sessionStore.create({ actorId: out.accountId, actorType: "user" }, ctx, {   // 09: one auth.signin, inside the session's creation
+    onCreated: (tx) => attempts.record(ctx, { ...base, outcome: "success", accountId: out.accountId, priorFailures: out.priorFailures }, { tx }) });   // R03
 }
 // Refused export: recordRefusal(ctx, { eventType: "data.export", resourceType: "export", category: "rate_limited" }).
 ```
@@ -212,18 +218,18 @@ Cases marked "unit" are implemented in `../utilities/attempts/attempts.test.mjs`
 
 | ID | Covers | Procedure | Expected result | Method |
 |---|---|---|---|---|
-| T01 | R01 | Make a wrong password, wrong OTP, wrong second factor, refused reset step, refused refresh token and failed SSO callback; send a refresh token with no session | Each produces one event of its flow's type with its category; the no-session refresh is `anonymous`, not alerted | T, unit and end to end |
+| T01 | R01 | Make a wrong password, wrong OTP, wrong second factor, refused reset step, refused refresh token and failed SSO callback; send a refresh token with no session; fail a signed-out rights-request identity check past 12's OTP limit | Each produces one event of its flow's type with its category; the no-session refresh is `anonymous`, not alerted; the identity check is one `request.update` failure (`bad_otp`) naming the 31 row | T, unit and end to end |
 | T02 | R02 | Request a forbidden resource and send a rate-limited request, with D1 at its default, at "identity only" and at "all" | Default: an `authz.denied` (by 07's guard) and a `denied` / `rate_limited` event; identity only: no refusal event; all: a validation rejection is recorded too | T, unit and end to end |
 | T03 | R03 | Three failures then a success for one identifier through 12's flow; repeat with D2 "failures only" | A success event with `priorFailures: 3` from 12's result; under "failures only" a clean success is not recorded, one after a failure is | T, unit |
 | T04 | R04 | Trigger a lock through 12's flow, then unlock as staff; try the unlock as a user | Two events, one each, from 12: the lock by the lockout service, the unlock by the staff `actorId`; none from 14; the user is refused | T, unit |
 | T05 | R05 | Disable lockout, leave every feature flag unset, and pass a counter that fails; grep the code for flags around recording | Failures are still recorded each time (the recorder takes no counter); no flag found | T unit, E |
 | T06 | R06 | Make the same failure through web, mobile API, admin and SSO | Events with the same shape and category, differing only in channel | T, unit and end to end |
-| T07 | R07 | Fail a sign-in with an unknown account, a locked step-up and a lock; send a failure with no category and an unknown flow | Every event has all canonical fields, its base type and a category; the bad calls are refused | T, unit |
+| T07 | R07 | Fail a sign-in with an unknown account, a locked step-up and a lock; send a failure with no category and an unknown flow; record a lock as `failure` and a wrong password as `denied` | Every event has all canonical fields, its base type and a category; locked, rate-limited and CAPTCHA refusals are `denied`, the rest `failure`; the bad calls and wrong pairings are refused | T, unit |
 | T08 | R08 | Fail a sign-in twice with differently worded error messages; pass message text or an `Error` as the category | Same category both times; the others refused | T, unit |
 | T09 | R09 | Type a password into the identifier field; send an OTP and an email in the user agent; grep every event, alert and the log store for the test password, OTP and email | Nothing found; the identifier appears only as a keyed hash (none under D3 "nothing"); "in clear" refused at start | T, unit and database |
 | T10 | R11 | Send a request with a forged `X-Forwarded-For`, and a `sourceAddress` in the input | `sourceAddress` is the resolver's value | T, unit and end to end |
-| T11 | R12 | Send a 5 000-character identifier and user agent, and values with line breaks | Cut to the byte limits and encoded; each write succeeds with one event | T, unit |
-| T12 | R13 | With the event store down, fail and then pass a sign-in; fill the buffer; restore the store and replay twice; repeat with D4 "closed" | Sign-in goes on, alerts fire, the overflow alerts as lost; after recovery the buffered events arrive once each, in order; under "closed" the sign-in gets 503 | T, unit |
+| T11 | R12 | Send a 5 000-character identifier to a route with a 10 schema, at D1 default and at "all"; then without a schema, send it with a user agent and values with line breaks | With the schema: refused by 10 with `400` before 12 or 14 see it, and recorded (`invalid_input`) only under "all". Without: cut to the byte limits and encoded; each write succeeds with one event | T, unit |
+| T12 | R13 | With the event store down, fail and then pass a sign-in; fill the buffer; restore the store and replay twice; repeat with D4 "closed"; record a success inside 09's session creation with the store up, then down | Sign-in goes on, alerts fire, the overflow alerts as lost; after recovery the buffered events arrive once each, in order; under "closed" the sign-in gets 503. Inside the session's creation: exactly one `auth.signin`; with the store down, 503, no session and nothing buffered (13 D2) | T, unit |
 | T13 | R10 | Hash an identifier with different case, spaces and full-width letters; hash with another key and with a 16-byte key | Same hash; different hash; refused; the event's hash is the one 12's counter is keyed on | T, unit |
 | T14 | R14 | Fail a sign-in three times through 12's flow, recording each with 14; record one more failure without 12; make hashing fail | 12's count is 3 (one per failure) and stays 3; the recorder has no counting call; the unhashed failure is still recorded, with an alert | T, unit |
 

@@ -16,8 +16,9 @@ import { createMemoryAdapter as withdrawalMemory, createWithdrawal } from "./wit
 import { createCorrections, createMemoryCorrectionStore, loadFieldRules } from "./corrections/corrections.mjs";
 import { createAccessExport } from "./export/export.mjs";
 import { createMemoryAdapter as sessionMemory, createSessions } from "./session/session.mjs";
-import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter } from "./ratelimit/ratelimit.mjs";
-import { createAttemptRecorder, createIdentifierHasher } from "./attempts/attempts.mjs";
+import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter, createRouteTable, toHttp as rateToHttp,
+  type PolicyStore } from "./ratelimit/ratelimit.mjs";
+import { createAttemptRecorder, createIdentifierHasher, outcomeFor } from "./attempts/attempts.mjs";
 import { createCsrfGuard, createSecurityHeaders } from "./webguard/webguard.mjs";
 import type { DisclosureLog, ProcessorNotifier, RateLimiter } from "./shared-bindings.mjs";
 
@@ -180,7 +181,7 @@ const publicCtx = auditContext3.fromRequest(httpReq, { publicRoute: true });
 void authThrottle.signin(httpReq, { identifier: httpReq.body.identifier }, async () => ({ ok: false, accountId: null }), publicCtx)
   .then((out) => attempts.record(publicCtx, out.status === 200
     ? { flow: "signin", channel: "web", identifier: httpReq.body.identifier, outcome: "success", accountId: out.accountId, priorFailures: out.priorFailures }
-    : { flow: "signin", channel: "web", identifier: httpReq.body.identifier, outcome: "failure", category: out.failureCategory, accountId: out.accountId }));
+    : { flow: "signin", channel: "web", identifier: httpReq.body.identifier, outcome: outcomeFor(out.failureCategory), category: out.failureCategory, accountId: out.accountId }));
 void attempts.recordRefusal(publicCtx, { eventType: "request.open", resourceType: "request", category: "rate_limited" });
 void sessionStore.terminateAllFor("u1", { ctx: auditContext3.fromRequest(httpReq) });
 void sessionGuard.check("sid", { userInitiated: true }, publicCtx);
@@ -188,6 +189,62 @@ const csrfGuard = createCsrfGuard({ auditRecorder, eventLogger: { warn: async ()
   { allowedOrigins: ["https://app.example.in"], securityPurposeId: "security-monitoring" });
 void csrfGuard.verify(httpReq, { csrfToken: "t" }, auditContext3.fromRequest(httpReq));
 void createSecurityHeaders({ alertSink, clockSource }, { reportUri: "/csp-reports" }).html("bm9uY2Utbm9uY2Utbm9uY2U=");
+
+// ---- Batch 3 demo fixes: the README snippets, strict, with no cast ------------------------------------------------
+
+// 12's sign-in route (ratelimit/README.md, attempts/README.md): every result has headers; 14's outcomeFor; the
+// success inside 09's session transaction (onCreated tx); the session's CSRF token stored by 09, checked by 10.
+declare const res: { status(n: number): typeof res; set(h: Record<string, string>): typeof res; json(b: unknown): void };
+void (async () => {
+  const out = await authThrottle.signin(httpReq, { identifier: httpReq.body.identifier }, async () => ({ ok: true, accountId: "u1" }), publicCtx);
+  if (out.status !== 200) {
+    await attempts.record(publicCtx, { flow: "signin", channel: "web", identifierHash: out.identifierHash, accountId: out.accountId,
+      outcome: outcomeFor(out.failureCategory), category: out.failureCategory });
+    res.status(out.status).set(out.headers).json(out.body);
+    return;
+  }
+  const created = await sessionStore.create({ actorId: out.accountId, actorType: "user" }, publicCtx, {
+    onCreated: (tx) => attempts.record(publicCtx, { flow: "signin", channel: "web", outcome: "success", accountId: out.accountId,
+      priorFailures: out.priorFailures, identifierHash: out.identifierHash }, { tx }),
+  });
+  await sessionStore.setCsrfToken(created.sessionId, csrfGuard.issue({}, { rotate: true }), publicCtx);
+  const view = await sessionGuard.check(created.sessionId, { userInitiated: true });
+  await csrfGuard.verify(httpReq, view, auditContext3.fromRequest(httpReq));            // 09's view is 10's session
+  const token = csrfGuard.issue({ csrfToken: view.csrfToken });
+  if (token !== view.csrfToken) await sessionStore.setCsrfToken(created.sessionId, token);
+  await sessionStore.terminateAllFor(view.actorId, { reason: "user", exceptSessionRef: view.sessionRef, ctx: auditContext3.fromRequest(httpReq) });
+  const g = await authThrottle.gate(httpReq, "password-reset", { captchaToken: "t", failureStatus: 400 });
+  if (!g.allowed) res.status(g.status).set(g.headers).json(g.body);
+  const sent = await authThrottle.otpSend(httpReq, { identifier: "a@b.in", captchaToken: "t" });
+  if (!sent.allowed) res.status(sent.status).set(sent.headers).json(sent.body);
+  // 31's signed-out identity check (requests/README.md): 12 counts without a check, 14 records identity-check
+  const t = await authThrottle.otpVerify(httpReq, { identifier: "a@b.in", codeRef: "RQ-1" });
+  if (!t.ok) {
+    await attempts.record(publicCtx, { flow: "identity-check", channel: "web", identifierHash: t.identifierHash, rightsRequestId: "RQ-1",
+      outcome: outcomeFor(t.failureCategory), category: t.failureCategory });
+    res.status(t.status).set(t.headers).json(t.body);
+  }
+  const reply = rateToHttp(new Error("x"), clockSource.now());
+  res.status(reply.status).set(reply.headers).json(reply.body);
+})();
+// A route that names a policy per caller and its refusal event; the match feeds 14's recordRefusal as it is.
+const routeTable = createRouteTable([{ method: "POST", path: "/api/contact", policy: { signedIn: "api-user", signedOut: "public-form" },
+  eventType: "request.open", resourceType: "request" }, { method: "GET", path: "/api/courses", policy: "api-anon" }],
+{ clientAddressResolver, policies: rateLimiter.policies() });
+const matched = routeTable.match(httpReq);
+void attempts.recordRefusal(publicCtx, { eventType: matched.eventType, resourceType: matched.resourceType, category: "rate_limited" });
+// No CAPTCHA provider bound yet: explicit, provisional.
+const unboundThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier: null, notifier, auditRecorder,
+  alertSink, clockSource }, { securityPurposeId: "security-monitoring", captcha: "none" });
+void unboundThrottle.provisional;
+// A policyStore keeps configure changes for every instance.
+const policyStore: PolicyStore = { load: async () => ({ "api-anon": { limit: 120 } }), save: async () => {} };
+const persisted = createRateLimiter({ store: createMemoryStore(), clockSource, alertSink, authorizationGuard, auditRecorder, policyStore },
+  { securityPurposeId: "security-monitoring" });
+void persisted.ready.then(() => persisted.configure({ id: "s1", type: "staff" }, "api-anon", { limit: 90 }));
+// 10's guard with exemptions and the no-session rule.
+void createCsrfGuard({ auditRecorder, eventLogger: { warn: async () => {} } }, { allowedOrigins: ["https://app.example.in"],
+  securityPurposeId: "security-monitoring", noSession: "origin", exempt: [{ method: "POST", path: "/api/cm/:id/consents", reason: "HMAC-signed" }] });
 
 // The retired shapes no longer fit (each line must fail to compile).
 const correctionDeps = { correctionFieldRules: loadFieldRules(fieldRules, registers.dataInventory), correctionStore: createMemoryCorrectionStore(),
@@ -201,6 +258,12 @@ createCorrections({ ...correctionDeps, processorNotifier, rateLimiter: { consume
 void attempts.recordLock;
 // @ts-expect-error 14's retired rateLimiter dependency (12 owns counting)
 void createAttemptRecorder({ auditRecorder, identifierHasher, alertSink, rateLimiter }, { purposeId: "p", policies: {} });
+// @ts-expect-error a CAPTCHA verifier with captcha "none" is a contradiction
+createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier: { verify: () => true }, notifier, auditRecorder,
+  alertSink, clockSource }, { securityPurposeId: "s", captcha: "none" });
+// @ts-expect-error no verifier without the explicit "none"
+createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier: null, notifier, auditRecorder, alertSink, clockSource },
+  { securityPurposeId: "s" });
 // @ts-expect-error export's old identityVerifier.requireRecent(session)
 createAccessExport({ identityVerifier: { requireRecent: async () => true }, authorizationGuard, rateLimiter, requestRegister, auditRecorder,
   clockSource, dataInventory: registers.dataInventory, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,

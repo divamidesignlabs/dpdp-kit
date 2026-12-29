@@ -169,6 +169,15 @@ test("T13 a database failure part-way through rolls back every item and reports 
   assert.equal(d.audit.length, 0);
 });
 
+test("T13 the ledger key is read before the consent transaction opens (one shared connection: no deadlock)", async () => {
+  const within = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("no answer within 2 s: deadlock?")), 2000).unref())]);
+  const adapter = createMemoryAdapter();
+  const d = setup({ adapter });
+  d.secretStore.read = async () => { await adapter.transaction(async () => {}); return KEY; };   // a secret store on the same connection
+  assert.deepEqual(await within(d.capture(session(), { choices: [offers()] })), { status: 201, body: { saved: 1 } });
+  assert.equal((await stored(d)).length, 1);
+});
+
 test("T13 an audit-write failure rolls back the consent records too", async () => {
   const d = setup({ failAudit: true });
   await assert.rejects(d.capture(session(), { choices: [offers()] }));

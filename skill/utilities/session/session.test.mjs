@@ -30,7 +30,7 @@ const CATALOGUE = {
   },
 };
 
-function setup({ timeoutConfig, options, withGuard = true } = {}) {
+function setup({ timeoutConfig, options, withGuard = true, wrapGuard } = {}) {
   let t = T0;
   const alerts = [];
   const clockSource = { now: () => new Date(t) };
@@ -44,8 +44,9 @@ function setup({ timeoutConfig, options, withGuard = true } = {}) {
   const authorizationGuard = createAuthorizationGuard({ catalogue: loadCatalogue(CATALOGUE), roleStore, auditRecorder, alertSink,
     clockSource, securityPurposeId: SECURITY });
   const adapter = createMemoryAdapter();
+  const guard = wrapGuard ? wrapGuard(authorizationGuard, adapter) : authorizationGuard;
   const { sessionStore, sessionGuard } = createSessions({ adapter, clockSource, alertSink, auditRecorder, securityPurposeId: SECURITY,
-    timeoutConfig, ...(withGuard ? { authorizationGuard } : {}) }, options);
+    timeoutConfig, ...(withGuard ? { authorizationGuard: guard } : {}) }, options);
   const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, sessionStore, clockSource,
     securityPurposeId: SECURITY });
   const records = (type) => auditAdapter.records().filter((r) => !type || r.eventType === type);
@@ -56,6 +57,8 @@ const user = { actorId: "u1", actorType: "user" };
 const staff = { actorId: "s1", actorType: "staff" };
 const ctx = (actorId, actorType = "user") => ({ actorId, actorType, requestId: `req-${actorId}`, sourceAddress: "203.0.113.7" });
 const refused = (p, status, code) => assert.rejects(p, (e) => e.status === status && (!code || e.code === code));
+/** A deadlock fails the test instead of hanging it. */
+const within = (p, ms = 2000) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`no answer within ${ms} ms: deadlock?`)), ms).unref())]);
 
 test("T01 a request after the idle timeout is refused with 401 and the clearing headers; just before, it passes", async () => {
   const d = setup();
@@ -286,6 +289,42 @@ test("T14 the sessions list shows the person's live sessions; ending one makes i
   assert.throws(() => setup({ options: { maxSessions: { staff: 0 } } }), /D4/);
 });
 
+test("T14 staff ending another person's session: the guard is asked outside the session transaction (single connection, no deadlock)", async () => {
+  // A guard whose own work uses the same single connection (a SQLite role lookup, an audit write through the shared
+  // queue) opens a transaction there. Asked inside the session transaction, it would wait for that one forever.
+  let guardCalls = 0;
+  const d = setup({ wrapGuard: (real, adapter) => ({ require: async (...args) => {
+    guardCalls += 1;
+    await adapter.transaction(async (tx) => adapter.byRef(tx, "no-such-ref"));
+    return real.require(...args);
+  } }) });
+  const s = await d.sessionStore.create(user);
+  assert.deepEqual(await within(d.sessionStore.endSession(ctx("sa1", "staff"), s.sessionRef)), { ended: true });
+  assert.equal(guardCalls, 1);
+  await refused(d.sessionGuard.check(s.sessionId), 401, "no_session");
+  await refused(within(d.sessionStore.endSession(ctx("u2"), (await d.sessionStore.create(user)).sessionRef)), 403);   // refused, still no deadlock
+  assert.deepEqual(d.records("session.terminate").map((r) => [r.actorId, r.endReason]), [["sa1", "admin"]]);
+});
+
+test("T14 log out everywhere else: every other session of the person ends with endReason user; the current one stays", async () => {
+  const d = setup();
+  const a = await d.sessionStore.create(user);
+  const b = await d.sessionStore.create(user);
+  const current = await d.sessionStore.create(user);
+  const theirs = await d.sessionStore.create({ actorId: "u2", actorType: "user" });
+  const v = await d.sessionGuard.check(current.sessionId, { userInitiated: true });
+  assert.deepEqual(await d.sessionStore.terminateAllFor("u1", { reason: "user", exceptSessionRef: v.sessionRef, ctx: ctx("u1") }), { ended: 2 });
+  await refused(d.sessionGuard.check(a.sessionId), 401, "no_session");
+  await refused(d.sessionGuard.check(b.sessionId), 401, "no_session");
+  assert.equal((await d.sessionGuard.check(current.sessionId)).actorId, "u1");
+  assert.equal((await d.sessionGuard.check(theirs.sessionId)).actorId, "u2");
+  assert.deepEqual(d.records("session.terminate").map((r) => [r.actorId, r.subjectId, r.endReason]), [["u1", "u1", "user"], ["u1", "u1", "user"]]);
+  assert.deepEqual(d.adapter._rows().filter((r) => r.endReason).map((r) => r.endReason), ["user", "user"]);
+  // "user" is only for the person's own sessions
+  await refused(d.sessionStore.terminateAllFor("u2", { reason: "user", ctx: ctx("u1") }), 403, "not_own_sessions");
+  await refused(d.sessionStore.terminateAllFor("u1", { reason: "user", exceptSessionRef: "bad ref!", ctx: ctx("u1") }), 400);
+});
+
 test("T15 a back-channel logout from the identity provider ends the person's local sessions", async () => {
   const d = setup();
   const s = await d.sessionStore.create(staff);
@@ -342,11 +381,42 @@ test("T17 an audit store outage never keeps a session open: the end stands and t
   assert.ok(d.alerts.some((a) => a.name === "audit-write-failed"));
 });
 
+test("T18 the session keeps 10's CSRF token: setCsrfToken stores it on a live session and check returns it", async () => {
+  const d = setup();
+  const s = await d.sessionStore.create(user);
+  assert.equal(s.csrfToken, null);                                        // a new session (every sign-in) starts with none
+  assert.equal((await d.sessionGuard.check(s.sessionId)).csrfToken, null);
+  const token = "Q".repeat(43);
+  assert.deepEqual(await d.sessionStore.setCsrfToken(s.sessionId, token), { stored: true });
+  assert.equal((await d.sessionGuard.check(s.sessionId)).csrfToken, token);
+  const other = await d.sessionStore.create(user);
+  assert.equal((await d.sessionGuard.check(other.sessionId)).csrfToken, null, "per session, never shared");
+  await refused(d.sessionStore.setCsrfToken(s.sessionId, "short"), 400, "bad_csrf_token");
+  await d.sessionStore.logout(s.sessionId);
+  await refused(d.sessionStore.setCsrfToken(s.sessionId, token), 401, "no_session");
+  assert.ok(!JSON.stringify(d.auditAdapter.records()).includes(token));
+});
+
 test("T17 the adapter is only used inside a transaction (single-connection SQLite safe)", async () => {
   const adapter = createMemoryAdapter();
   await assert.rejects(adapter.byKey(undefined, "k"), /outside the open transaction/);
   await assert.rejects(adapter.transaction(async () => adapter.byKey({}, "k")), /outside the open transaction/);
   assert.equal(await adapter.transaction(async (tx) => adapter.byKey(tx, "k")), null);
+});
+
+test("T17 a session start writes no auth.signin; onCreated runs inside the session transaction and its failure leaves no session", async () => {
+  const d = setup();
+  let seenTx = null;
+  const s = await d.sessionStore.create(user, ctx("u1"), { onCreated: async (tx, created) => {
+    seenTx = tx;
+    assert.equal(await d.adapter.byRef(tx, created.sessionRef).then((r) => r.actorId), "u1");   // the open transaction's tx
+  } });
+  assert.ok(seenTx);
+  assert.equal((await d.sessionGuard.check(s.sessionId)).actorId, "u1");
+  assert.deepEqual(d.records("auth.signin"), []);                         // 14 writes the one sign-in record
+  const before = d.adapter._rows().length;
+  await assert.rejects(d.sessionStore.create(user, ctx("u1"), { onCreated: async () => { throw new Error("audit store down"); } }));
+  assert.equal(d.adapter._rows().length, before, "no record, no session");
 });
 
 test("T17 a session needs a real actor; sessions are only for users and staff", async () => {

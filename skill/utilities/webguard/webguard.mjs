@@ -407,18 +407,39 @@ export const SAFE_METHODS = Object.freeze(["GET", "HEAD", "OPTIONS"]);
 const CSRF_TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const AUDITABLE_ACTORS = ["user", "staff", "service"];
 
+const pathParts = (p) => String(p ?? "").split(/[?#]/)[0].split("/").filter(Boolean);
+
 /**
  * The `csrfGuard` binding for cookie-session routes (R17, D4). Strategy "synchronizer" (default): an allowed `Origin`
  * (or `Referer`) AND the session's token in the `x-csrf-token` header or `_csrf` form field. "origin-only": the origin
- * check alone. A refusal is 403 and is recorded as `authz.denied` (failureCategory `csrf_*`) through `auditRecorder`
- * under `securityPurposeId`, also for `anonymous` on a public route; with no actor at all (system / unattributed) it
- * goes to `eventLogger.warn` instead (R20).
+ * check alone. With no session yet (sign-in, sign-up, a signed-out form) the synchroniser strategy checks the origin
+ * alone (`noSession: "origin"`, default) or refuses (`"refuse"`). `exempt` lists signed server-to-server routes
+ * (`{ method, path, reason }`, `:name` matches one path segment): each is written to `eventLogger.warn` at start-up,
+ * and a request there skips this check; the host must still check the route's own signature. A refusal is 403 and is
+ * recorded as `authz.denied` (failureCategory `csrf_*`) through `auditRecorder` under `securityPurposeId`, also for
+ * `anonymous` on a public route; with no actor at all (system / unattributed) it goes to `eventLogger.warn` (R20).
  */
 export function createCsrfGuard({ auditRecorder, eventLogger }, { allowedOrigins, securityPurposeId, strategy = "synchronizer",
-  tokenHeader = "x-csrf-token", tokenField = "_csrf" }) {
+  tokenHeader = "x-csrf-token", tokenField = "_csrf", noSession = "origin", exempt = [] }) {
   const origins = createOriginPolicy(allowedOrigins);
   if (typeof securityPurposeId !== "string" || !securityPurposeId) throw fail(500, "security_purpose_required");
   if (strategy !== "synchronizer" && strategy !== "origin-only") throw fail(500, "csrf_strategy_invalid");
+  if (noSession !== "origin" && noSession !== "refuse") throw fail(500, "csrf_no_session_invalid");
+  if (!Array.isArray(exempt)) throw fail(500, "csrf_exempt_invalid");
+  const exemptions = exempt.map((e) => {
+    const method = String(e?.method ?? "").toUpperCase();
+    if (!/^[A-Z]{3,10}$/.test(method) || typeof e?.path !== "string" || !e.path.startsWith("/") || typeof e?.reason !== "string" || !e.reason.trim())
+      throw fail(500, "csrf_exempt_invalid");                                              // each names method, path and reason
+    return Object.freeze({ method, path: e.path, reason: e.reason, parts: pathParts(e.path) });
+  });
+  if (exemptions.length && typeof eventLogger?.warn !== "function") throw fail(500, "csrf_exempt_needs_logger");
+  for (const e of exemptions)                                                              // the start-up log (D6 register)
+    Promise.resolve(eventLogger.warn("csrf exemption", { method: e.method, path: encodeLogText(e.path, 200), reason: encodeLogText(e.reason, 300) })).catch(() => {});
+  const isExempt = (method, request) => {
+    const parts = pathParts(request?.path ?? request?.url);
+    return exemptions.some((e) => e.method === method && e.parts.length === parts.length
+      && e.parts.every((s, i) => (s.startsWith(":") ? parts[i].length > 0 : s === parts[i])));
+  };
 
   function originProblem(headers) {
     const origin = headerOf(headers, "origin");
@@ -462,18 +483,26 @@ export function createCsrfGuard({ auditRecorder, eventLogger }, { allowedOrigins
 
   return Object.freeze({
     strategy,
-    /** The session's token, created on first use; `rotate: true` after sign-in or a privilege change (06). */
+    /**
+     * The session's token, created on first use; `rotate: true` after sign-in or a privilege change (06). A frozen
+     * session (09's `sessionGuard.check` view) is left as it is: store the returned token with
+     * `sessionStore.setCsrfToken` when it differs from `session.csrfToken`.
+     */
     issue(session, { rotate = false } = {}) {
       if (!session || typeof session !== "object") throw fail(500, "csrf_no_session");
-      if (rotate || typeof session.csrfToken !== "string" || !CSRF_TOKEN.test(session.csrfToken))
-        session.csrfToken = randomBytes(32).toString("base64url");
-      return session.csrfToken;
+      if (!rotate && typeof session.csrfToken === "string" && CSRF_TOKEN.test(session.csrfToken)) return session.csrfToken;
+      const token = randomBytes(32).toString("base64url");
+      if (!Object.isFrozen(session)) session.csrfToken = token;
+      return token;
     },
     /** Resolves for safe methods and good requests; otherwise records the refusal and throws 403 (R17). */
     async verify(request, session, ctx) {
       const method = String(request?.method ?? "").toUpperCase();
       if (SAFE_METHODS.includes(method)) return;
-      const category = originProblem(request?.headers) ?? (strategy === "synchronizer" ? tokenProblem(request, session) : null);
+      if (isExempt(method, request)) return;                                               // signed route: the host checks the signature
+      const hasSession = session !== null && session !== undefined;
+      const token = strategy === "synchronizer" && (hasSession || noSession === "refuse");
+      const category = originProblem(request?.headers) ?? (token ? tokenProblem(request, session) : null);
       if (!category) return;
       await record(category, ctx);
       throw fail(403, "csrf_failed");

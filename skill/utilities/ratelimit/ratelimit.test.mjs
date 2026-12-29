@@ -14,7 +14,7 @@ import { loadRegisters } from "../registers/registers.mjs";
 import { createMemoryAdapter as createRequestAdapter, createRequestRegister } from "../requests/requests.mjs";
 import { createIdentifierHasher } from "../attempts/attempts.mjs";
 import {
-  POLICY_NAMES, RateLimitError, addressBucket, clampPageSize, createAuthThrottle, createClientAddressResolver, createMemoryStore,
+  POLICY_NAMES, RateLimitError, addressBucket, eventTypeFor, clampPageSize, createAuthThrottle, createClientAddressResolver, createMemoryStore,
   createRateLimiter, createRouteTable, inspectGraphql, normalisePath, resolvePolicies, toHttp, tooManyRequests,
 } from "./ratelimit.mjs";
 
@@ -28,7 +28,7 @@ const CATALOGUE = {
 const ACCOUNTS = { "asha@example.in": { id: "u1", password: "right" }, "user@example.com": { id: "u2", password: "right" } };
 const norm = (s) => String(s).normalize("NFKC").trim().toLowerCase();
 
-function setup({ policies, storeFailure, storeTimeoutMs, captchaDown, store = createMemoryStore() } = {}) {
+function setup({ policies, storeFailure, storeTimeoutMs, captchaDown, store = createMemoryStore(), unbound = false, policyStore } = {}) {
   let now = new Date("2026-12-29T10:00:00.000Z");
   const clockSource = { now: () => now };
   const alerts = [];
@@ -39,7 +39,7 @@ function setup({ policies, storeFailure, storeTimeoutMs, captchaDown, store = cr
     assignments: [["st1", "support"], ["adm", "limits-admin"]] });
   const authorizationGuard = createAuthorizationGuard({ catalogue: loadCatalogue(CATALOGUE), roleStore, auditRecorder, alertSink, clockSource,
     securityPurposeId: SECURITY });
-  const rateLimiter = createRateLimiter({ store, clockSource, alertSink, authorizationGuard, auditRecorder },
+  const rateLimiter = createRateLimiter({ store, clockSource, alertSink, authorizationGuard, auditRecorder, ...(policyStore ? { policyStore } : {}) },
     { policies, storeFailure, storeTimeoutMs, securityPurposeId: SECURITY });
   const clientAddressResolver = createClientAddressResolver({ trustedProxies: ["10.0.0.0/8"] });
   // 14's real identifierHasher (NFKC, trim, lowercase, keyed HMAC): the one object 12 counts on and 14 records.
@@ -52,17 +52,19 @@ function setup({ policies, storeFailure, storeTimeoutMs, captchaDown, store = cr
   } };
   const notices = [];
   const notifier = { send: async (subjectId, templateId, data) => { notices.push({ subjectId, templateId, data }); } };
-  const throttle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier, notifier, auditRecorder,
-    alertSink, clockSource, authorizationGuard }, { securityPurposeId: SECURITY, captchaDown });
+  const throttle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier: unbound ? null : captchaVerifier,
+    notifier, auditRecorder, alertSink, clockSource, authorizationGuard }, { securityPurposeId: SECURITY, captchaDown, ...(unbound ? { captcha: "none" } : {}) });
   const req = (ip = "203.0.113.9", extra = {}) => ({ method: "POST", path: "/login", socket: { remoteAddress: ip }, headers: {}, ...extra });
+  const verifyCalls = [];
   const verifyFor = (identifier, password) => async () => {
+    verifyCalls.push(norm(identifier));
     const a = ACCOUNTS[norm(identifier)];
     return a && a.password === password ? { ok: true, accountId: a.id } : { ok: false, accountId: a?.id ?? null };
   };
   const signin = (identifier, password, { ip, captchaToken = "human", request } = {}) =>
     throttle.signin(request ?? req(ip), { identifier, captchaToken }, verifyFor(identifier, password), { requestId: "req-1", sourceAddress: ip ?? "203.0.113.9" });
   const records = (type) => auditAdapter.records().filter((r) => !type || r.eventType === type);
-  return { rateLimiter, throttle, clientAddressResolver, identifierHasher, captcha, notices, alerts, auditAdapter, auditRecorder, authorizationGuard,
+  return { rateLimiter, throttle, clientAddressResolver, identifierHasher, captcha, notices, alerts, verifyCalls, auditAdapter, auditRecorder, authorizationGuard,
     clockSource, alertSink, store, req, signin, records, advance: (ms) => { now = new Date(now.getTime() + ms); } };
 }
 const MIN = 60_000;
@@ -77,9 +79,10 @@ test("T01 every route maps to a named policy; an unlisted route falls under api-
     { method: "POST", path: "/login", policy: "signin" }, { method: "POST", path: "/otp", policy: "otp-send" },
     { method: "POST", path: "/requests/:type", policy: "rights-request" },
   ], { clientAddressResolver: s.clientAddressResolver, policies: s.rateLimiter.policies() });
-  assert.deepEqual(routes.match(s.req("203.0.113.9", { path: "/requests/erasure" }), { subjectId: "u1" }), { policy: "rights-request", key: "subject:u1", inFlow: true });
-  assert.deepEqual(routes.match(s.req("203.0.113.9", { method: "GET", path: "/courses" }), { subjectId: "u1" }), { policy: "api-user", key: "subject:u1", inFlow: false });
-  assert.deepEqual(routes.match(s.req("203.0.113.9", { method: "GET", path: "/courses" })), { policy: "api-anon", key: "addr:203.0.113.9", inFlow: false });
+  const refusal = { eventType: "data.update", resourceType: "endpoint" };
+  assert.deepEqual(routes.match(s.req("203.0.113.9", { path: "/requests/erasure" }), { subjectId: "u1" }), { policy: "rights-request", key: "subject:u1", inFlow: true, ...refusal });
+  assert.deepEqual(routes.match(s.req("203.0.113.9", { method: "GET", path: "/courses" }), { subjectId: "u1" }), { policy: "api-user", key: "subject:u1", inFlow: false, eventType: "data.read", resourceType: "endpoint" });
+  assert.deepEqual(routes.match(s.req("203.0.113.9", { method: "GET", path: "/courses" })), { policy: "api-anon", key: "addr:203.0.113.9", inFlow: false, eventType: "data.read", resourceType: "endpoint" });
   assert.equal(routes.match(s.req()).inFlow, true);                                       // /login: counted by authThrottle, not twice
   assert.throws(() => createRouteTable([{ method: "GET", path: "/x", policy: "lenient" }], { clientAddressResolver: s.clientAddressResolver }), /unknown policy/);
   const table = s.rateLimiter.policies();
@@ -92,6 +95,27 @@ test("T01 every route maps to a named policy; an unlisted route falls under api-
   const decided = setup({ policies: { "otp-send": { addressLimit: 10 }, signup: { limit: 20 }, "password-reset": { limit: 5 },
     "public-form": { limit: 30 }, export: { limit: 10, windowSeconds: 3600 } } });
   assert.deepEqual([decided.rateLimiter.provisional, decided.alerts], [[], []]);
+});
+
+test("T01 a route may name one policy for signed-in and another for signed-out callers; both stay in the inventory", async () => {
+  const s = setup({ policies: { "public-form": { limit: 2 } } });
+  const routes = createRouteTable([
+    { method: "POST", path: "/contact", policy: { signedIn: "api-user", signedOut: "public-form" }, eventType: "request.open", resourceType: "request" },
+    { method: "GET", path: "/courses/:id", policy: "api-anon" },
+  ], { clientAddressResolver: s.clientAddressResolver, policies: s.rateLimiter.policies() });
+  const req = s.req("203.0.113.9", { path: "/contact" });
+  assert.deepEqual(routes.match(req, { subjectId: "u1" }), { policy: "api-user", key: "subject:u1", inFlow: false, eventType: "request.open", resourceType: "request" });
+  assert.deepEqual(routes.match(req), { policy: "public-form", key: "addr:203.0.113.9", inFlow: true, eventType: "request.open", resourceType: "request" });
+  assert.deepEqual(routes.policies().sort(), ["api-anon", "api-user", "public-form"]);   // T01: every policy a route can use is listed
+  // the route's refusal event (14's recordRefusal); without one, eventTypeFor(method)
+  assert.deepEqual([eventTypeFor("GET"), eventTypeFor("head"), eventTypeFor("POST"), eventTypeFor("DELETE")], ["data.read", "data.read", "data.update", "data.update"]);
+  assert.equal(routes.match(s.req("203.0.113.9", { method: "GET", path: "/courses/7" })).eventType, "data.read");
+  assert.throws(() => createRouteTable([{ method: "POST", path: "/x", policy: { signedIn: "api-user", signedOut: "lenient" } }],
+    { clientAddressResolver: s.clientAddressResolver }), /unknown policy lenient/);
+  assert.throws(() => createRouteTable([{ method: "POST", path: "/x", policy: { signedIn: "api-user" } }],
+    { clientAddressResolver: s.clientAddressResolver }), /unknown policy undefined/);
+  assert.throws(() => createRouteTable([{ method: "POST", path: "/x", policy: "api-user", eventType: "Data Update" }],
+    { clientAddressResolver: s.clientAddressResolver }), /eventType/);
 });
 
 // ---- Sign-in: T02-T06, T12, T14 -----------------------------------------------------------------------------------
@@ -118,7 +142,8 @@ test("T03 ten failures lock the identifier for 15 minutes; the right password is
   const during = await s.signin("asha@example.in", "right");
   assert.deepEqual([during.status, during.failureCategory], [401, "account_locked"]);
   s.advance(2_000);                                                                        // no admin action
-  assert.deepEqual(await s.signin("asha@example.in", "right"), { status: 200, accountId: "u1", priorFailures: 0 });   // the window has passed
+  assert.deepEqual(await s.signin("asha@example.in", "right"), { status: 200, headers: {}, accountId: "u1", priorFailures: 0,
+    identifierHash: await s.identifierHasher.hash("asha@example.in") });                  // the window has passed
 });
 
 test("T04 wrong password, unknown identifier and locked identifier get the same status and body", async () => {
@@ -137,6 +162,25 @@ test("T04 wrong password, unknown identifier and locked identifier get the same 
   assert.deepEqual([wrong, unknown, locked].map((r) => r.failureCategory), ["bad_credential", "unknown_account", "account_locked"]);   // for 14 only
   assert.deepEqual([wrong, unknown, locked].map((r) => r.accountId), ["u1", null, null]);          // for 14's subjectId; never in the body
   assert.ok(!("failureCategory" in wrong.body));
+});
+
+test("T04 every sign-in that reaches the credential step runs verify() once, refused ones too, so refusals cost one password check", async () => {
+  const s = setup();
+  const calls = async (fn) => { const before = s.verifyCalls.length; const r = await fn(); return [r.failureCategory ?? r.status, s.verifyCalls.length - before]; };
+  assert.deepEqual(await calls(() => s.signin("asha@example.in", "wrong")), ["bad_credential", 1]);
+  assert.deepEqual(await calls(() => s.signin("nobody@example.in", "wrong")), ["unknown_account", 1]);
+  await fail(s, "asha@example.in", 2);                                                     // 3 failures: CAPTCHA from now on
+  assert.deepEqual(await calls(() => s.signin("asha@example.in", "right", { captchaToken: "" })), ["captcha_required", 1]);
+  await fail(s, "asha@example.in", 7);                                                     // 10: locked
+  assert.deepEqual(await calls(() => s.signin("asha@example.in", "right")), ["account_locked", 1]);
+  // its result is ignored: the right password during a lock or without CAPTCHA is still refused, and counts nothing
+  assert.equal((await s.rateLimiter.peek("signin", `id:${await s.identifierHasher.hash("asha@example.in")}`)).count, 10);
+  // the address refusal (a different answer, 429) may stay early
+  const busy = setup({ policies: { signin: { addressLimit: 3 } } });
+  await fail(busy, "x@example.in", 3);
+  const before = busy.verifyCalls.length;
+  assert.equal((await busy.signin("y@example.in", "wrong")).status, 429);
+  assert.equal(busy.verifyCalls.length, before);
 });
 
 test("T05 differently typed forms of one identifier share one counter; successes do not add to it", async () => {
@@ -164,6 +208,16 @@ test("T06 101 failures from one address, or from addresses in one IPv6 /64, get 
   assert.equal((await v6.signin("x@example.in", "wrong", { ip: "2001:db8:1:2:ffff:1:2:3" })).status, 429);
   assert.equal((await v6.signin("x@example.in", "wrong", { ip: "2001:db8:1:3::1" })).status, 401);   // another /64
   assert.equal(addressBucket("2001:DB8:1:2:0:0:0:1"), "2001:db8:1:2::/64");
+});
+
+test("T06 a thrown 429 maps to the same reply as tooManyRequests, with retryAt when toHttp gets the time", () => {
+  const now = new Date("2026-12-29T10:00:00.000Z");
+  const r = toHttp(new RateLimitError(429, "too_many_requests", "Too many requests.", 90), now);
+  assert.deepEqual(r, tooManyRequests(90, now));
+  assert.deepEqual([r.status, r.headers["Retry-After"], r.body.retryAt], [429, "90", "2026-12-29T10:01:30.000Z"]);
+  const other = Object.assign(new Error("limited"), { status: 429, retryAfterSeconds: 30 });   // any utility's 429
+  assert.equal(toHttp(other, now).body.retryAt, "2026-12-29T10:00:30.000Z");
+  assert.equal(toHttp(other).body.retryAt, undefined);
 });
 
 test("T12 a lock and a staff unlock each tell the owner; a lock on a non-existing identifier sends nothing and looks the same", async () => {
@@ -278,6 +332,24 @@ test("T10 an OTP fails after 5 wrong checks even when the 6th is right; a 4th se
   assert.deepEqual(perAddress, [true, true, true, true, false]);                         // the documented per-address limit
 });
 
+test("T10 without check (31's identityVerifier checks the code): 12 counts per identifier across codes and per code, and voids after 5", async () => {
+  const s = setup();
+  const attempt = (identifier, codeRef) => s.throttle.otpVerify(s.req(), { identifier, codeRef });
+  const first = await attempt("asha@example.in", "RQ-1");
+  assert.deepEqual([first.ok, first.checked, first.headers], [true, false, {}]);         // counted; now run 31's verify
+  for (let i = 0; i < 4; i++) assert.equal((await attempt("asha@example.in", "RQ-1")).ok, true);
+  const sixth = await attempt("asha@example.in", "RQ-2");                                 // a new code: the identifier's count stays
+  assert.deepEqual([sixth.ok, sixth.status, sixth.failureCategory, sixth.headers], [false, 401, "bad_otp", {}]);
+  // per code: 5 checks of one code from different identifiers also void it
+  const t = setup();
+  for (let i = 0; i < 5; i++) assert.equal((await t.throttle.otpVerify(t.req(), { identifier: `p${i}@example.in`, codeRef: "RQ-9" })).ok, true);
+  assert.equal((await t.throttle.otpVerify(t.req(), { identifier: "p9@example.in", codeRef: "RQ-9" })).failureCategory, "bad_otp");
+  // an issuedAt past the lifetime is expired before anything is counted
+  const old = new Date(t.clockSource.now().getTime() - 6 * MIN).toISOString();
+  assert.equal((await t.throttle.otpVerify(t.req(), { identifier: "q@example.in", issuedAt: old })).failureCategory, "expired_otp");
+  await assert.rejects(t.throttle.otpVerify(t.req(), { identifier: "q@example.in", codeRef: "bad ref" }), (e) => e.status === 400);
+});
+
 test("T13 forgotten-password requests never lock the account or add to the sign-in counter", async () => {
   const s = setup();
   for (let i = 0; i < 20; i++) await s.throttle.gate(s.req(), "password-reset", { captchaToken: "human" });
@@ -322,6 +394,26 @@ test("T16 with the CAPTCHA provider down, guarded requests are refused; in D7 de
   const otp = [];
   for (let i = 0; i < 3; i++) otp.push((await perAddress.throttle.otpSend(perAddress.req("198.51.100.30"), { identifier: `o${i}@example.in` })).allowed);
   assert.deepEqual(otp, [true, true, false]);
+});
+
+test("T16 with no CAPTCHA provider bound (captcha: none): provisional, alerted at start, and the D7 degraded limits apply", async () => {
+  const s = setup({ unbound: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(s.throttle.provisional, true);
+  assert.deepEqual(s.alerts.filter((a) => a.name === "captcha-not-bound").length, 1);
+  assert.equal(setup().throttle.provisional, false);
+  assert.equal((await s.throttle.gate(s.req(), "signup", { captchaToken: "" })).allowed, true);    // the step is skipped
+  await fail(s, "asha@example.in", 5);                                                     // sign-in locks at 5, not 10
+  assert.equal((await s.signin("asha@example.in", "right")).failureCategory, "account_locked");
+  const sends = [];
+  for (let i = 0; i < 2; i++) sends.push((await s.throttle.otpSend(s.req("198.51.100.40"), { identifier: "ravi@example.in" })).allowed);
+  assert.deepEqual(sends, [true, false]);                                                  // 3 OTP sends become 1
+  assert.equal(s.captcha.calls.length, 0);
+  // "none" is explicit: no verifier and no option still refuses to start, and a verifier with "none" is a contradiction
+  const base = { rateLimiter: s.rateLimiter, clientAddressResolver: s.clientAddressResolver, identifierHasher: s.identifierHasher,
+    notifier: { send: async () => {} }, auditRecorder: s.auditRecorder, alertSink: s.alertSink, clockSource: s.clockSource };
+  assert.throws(() => createAuthThrottle({ ...base, captchaVerifier: null }, { securityPurposeId: SECURITY }), /captchaVerifier/);
+  assert.throws(() => createAuthThrottle({ ...base, captchaVerifier: { verify: () => true } }, { securityPurposeId: SECURITY, captcha: "none" }), /none/);
 });
 
 // ---- T11 rights requests through the real 31 register ---------------------------------------------------------
@@ -441,6 +533,38 @@ test("T21 a non-admin cannot change a limit; an admin change outside min/max is 
   assert.deepEqual([change.actorId, change.resourceType, change.resourceId, change.changedFields, change.purposeId, change.requestId],
     ["adm", "rate-limit", "signup", ["limit"], SECURITY, "req-7"]);
   assert.throws(() => resolvePolicies({ signin: { limit: 101 } }), /between 3 and 100/);  // start-up check too
+});
+
+test("T21 with a policyStore a change is saved after its config.change record and loaded at start; without one it is this instance's only", async () => {
+  const saved = {};
+  const order = [];
+  const policyStore = { load: async () => structuredClone(saved), save: async (name, policy) => { order.push("save"); saved[name] = policy; } };
+  const a = setup({ policyStore });
+  await a.rateLimiter.ready;
+  const write = a.auditRecorder.write;
+  a.auditRecorder.write = async (...args) => { order.push("record"); return write(...args); };
+  await a.rateLimiter.configure("adm", "api-anon", { limit: 120 });
+  assert.deepEqual(order, ["record", "save"]);
+  assert.equal(saved["api-anon"].limit, 120);
+  const b = setup({ policyStore });                                                        // another instance, or a restart
+  await b.rateLimiter.ready;
+  assert.equal(b.rateLimiter.policy("api-anon").limit, 120);
+  // a stored value outside BOUNDS keeps the configured value and alerts; a store that cannot be read too
+  saved.signin = { limit: 500 };
+  const c = setup({ policyStore });
+  assert.equal((await c.rateLimiter.consume("api-anon", "addr:203.0.113.9")).allowed, true);   // calls wait for the load
+  assert.deepEqual([c.rateLimiter.policy("signin").limit, c.rateLimiter.policy("api-anon").limit], [10, 120]);
+  assert.ok(c.alerts.some((x) => x.name === "rate-limit-policy-store-failed" && x.policy === "signin"));
+  const d = setup({ policyStore: { load: async () => { throw new Error("down"); }, save: async () => { throw new Error("down"); } } });
+  await d.rateLimiter.ready;
+  assert.equal(d.rateLimiter.policy("api-anon").limit, 60);
+  await assert.rejects(d.rateLimiter.configure("adm", "api-anon", { limit: 120 }), (e) => e.status === 503 && e.code === "policy_store_unavailable");
+  assert.equal(d.rateLimiter.policy("api-anon").limit, 60, "not saved, not applied");
+  // without a policyStore: the change applies to this instance only, and a new instance starts from the configuration
+  const e = setup();
+  await e.rateLimiter.configure("adm", "api-anon", { limit: 120 });
+  assert.deepEqual([e.rateLimiter.policy("api-anon").limit, setup().rateLimiter.policy("api-anon").limit], [120, 60]);
+  assert.throws(() => createRateLimiter({ store: createMemoryStore(), clockSource: e.clockSource, alertSink: e.alertSink, policyStore: {} }), /policyStore/);
 });
 
 test("T22 an exemption names its caller and reason and keeps its own limit", async () => {

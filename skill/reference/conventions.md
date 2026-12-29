@@ -151,11 +151,14 @@ Use these exact signatures so the same call reads the same everywhere:
   `.recordDenial(actorId, permission, category, ctx?)` records a denial the app found itself (owner 07).
 - `scopeResolver.filterFor(actorId, resource)` returns a non-empty filter; `roleStore.rolesFor(actorId, tx?)` returns
   `{ actorType, roles }` (owner 07).
-- `sessionStore.terminateAllFor(actorId, { reason?, ctx? })` ends every session and refresh token of a person and
-  returns `{ ended }`. `reason` is `account-change` (default), `idp-logout` or `admin`; `ctx` (`auditContext` output)
-  names who did it in the `session.terminate` records, otherwise the session service. 07's `roleAdmin` passes the
-  admin as `ctx`; a store that takes only `(actorId)` still fits. Also `.create({ actorId, actorType }, ctx?)` after
-  sign-in (a new ID every time), `.forRefresh(sessionId, { lifetimeSeconds }, ctx?)` for 11 before every refresh,
+- `sessionStore.terminateAllFor(actorId, { reason?, exceptSessionRef?, ctx? })` ends every session and refresh token
+  of a person and returns `{ ended }`. `reason` is `account-change` (default), `idp-logout`, `admin`, or `user` for
+  "log out everywhere else" (with `exceptSessionRef`, the session in use, and `ctx` naming the same person); `ctx`
+  (`auditContext` output) names who did it in the `session.terminate` records, otherwise the session service. 07's
+  `roleAdmin` passes the admin as `ctx`; a store that takes only `(actorId)` still fits. Also `.create({ actorId,
+  actorType }, ctx?, { onCreated? }?)` after sign-in (a new ID every time; `onCreated(tx, session)` runs inside its
+  transaction, where 14 writes the one `auth.signin`; 09 writes none), `.setCsrfToken(sessionId, token, ctx?)` (10's
+  token, kept on the session row and returned by `check` as `csrfToken`), `.forRefresh(sessionId, { lifetimeSeconds }, ctx?)` for 11 before every refresh,
   `.logout(sessionId, ctx?)` (ends only the presented session; returns the clearing headers and a fixed redirect),
   `.list(actorId, { currentSessionId? })` and `.endSession(ctx, sessionRef)` (the owner, or staff with
   `session:terminate`) (owner 09).
@@ -213,7 +216,13 @@ Use these exact signatures so the same call reads the same everywhere:
   `cost` are for 12's own flows. 12's flows also use `.record`, `.peek`, `.reset`, `.lock`, `.unlock`, `.acquire` and
   `.configure(actor, policyName, changes, ctx?)` (staff with `rate-limit:configure`, logged as `config.change`); its
   sign-in flow `createAuthThrottle(...).signin(req, { identifier, captchaToken? }, verify, ctx)` returns the reply
-  plus `failureCategory`, `accountId` and `priorFailures` for 14's `attempts.record` (owner 12).
+  plus `failureCategory`, `accountId`, `priorFailures` and `identifierHash` for 14's `attempts.record`; every flow
+  result carries `headers` (possibly `{}`); `.otpVerify(req, { identifier, issuedAt?, codeRef? }, check?)` without
+  `check` only counts (31's `identityVerifier` checks the code). `createAuthThrottle` takes `captchaVerifier: null`
+  only with the option `captcha: "none"` (no provider bound: provisional, D7 degraded limits). Route table entries
+  may name `policy: { signedIn, signedOut }`, `eventType` and `resourceType`; `eventTypeFor(method)` is the default
+  refusal event. An optional `policyStore` (`load()`, `save(name, policy)`) keeps `configure` changes for every
+  instance (owner 12).
 - `notifier.send(subjectId, templateId, data, { channels? })`.
 - `contactSource.current()` returns `{ role, name, email, phone?, address?, isDpo }`; `email` is required, and every
   copy (notice, acknowledgement, reply, export) takes only these fields (owner 20). **Migrating from batch 1:** a host
@@ -244,9 +253,11 @@ Use these exact signatures so the same call reads the same everywhere:
   records `identifierHash`), so counters and records match; 12 never keys on the raw identifier (owner 14).
 - `captchaVerifier.verify(token, action, ip?)` returns true on a pass and false on a failed check, and throws an error
   with status 503 when the provider cannot be reached, so 12 can apply its D7 outage rule (owner 29).
-- `csrfGuard.issue(session, { rotate? }?)` returns the session's token; `.verify(req, session, ctx)` resolves for
-  safe methods and good requests, otherwise records `authz.denied` (`failureCategory` `csrf_...`) and throws 403
-  (owner 10).
+- `csrfGuard.issue(session, { rotate? }?)` returns the session's token (09 stores it: `sessionStore.setCsrfToken`);
+  `.verify(req, session, ctx)` resolves for safe methods and good requests, otherwise records `authz.denied`
+  (`failureCategory` `csrf_...`) and throws 403. With no session (`null` or `undefined`) the origin is checked alone
+  (`noSession: "origin"`, default); `exempt: [{ method, path, reason }]` lists signed server-to-server routes, each
+  logged at start-up (owner 10).
 - `securityHeaders.html(nonce)`, `.json()`, `.download(filename, contentType?)` return header objects; `.provisional`
   is true while a report-only CSP has no end date (owner 10).
 - `htmlSanitizer.clean(html)` returns safe HTML (string or Promise).
@@ -268,7 +279,9 @@ that row; when 03 hands a withdrawal's classes to 17 with the `requestId`, 17 cl
 **Failure categories (owner 14).** `failureCategory` on identity and refusal events comes from this list, chosen in
 code, never from error text (`FAILURE_CATEGORIES` in `utilities/attempts/`): `bad_credential`, `unknown_account`,
 `account_locked`, `captcha_required`, `bad_otp`, `expired_otp`, `bad_second_factor`, `reset_refused`,
-`token_refused`, `sso_failed`, `forbidden`, `rate_limited`, `write_failed`, `invalid_input`. Authorisation refusals
+`token_refused`, `sso_failed`, `forbidden`, `rate_limited`, `write_failed`, `invalid_input`, `identity_unverified`.
+`account_locked`, `rate_limited` and `captcha_required` are recorded with `outcome: denied`, every other one with
+`outcome: failure` (`outcomeFor` in `utilities/attempts/`; 12 and 31 use the same). Authorisation refusals
 use 07's finer categories, which refine `forbidden`: `no_permission`, `out_of_scope`, `unknown_permission`,
 `unknown_actor`, `check_error`. CSRF refusals use 10's `csrf_origin`, `csrf_origin_missing`, `csrf_token_missing`,
 `csrf_token_mismatch`, `csrf_no_session_token`.
@@ -277,7 +290,7 @@ use 07's finer categories, which refine `forbidden`: `no_permission`, `out_of_sc
 - 09: `session-store-unavailable`, `session-timeout-provisional`.
 - 10: `html-sanitizer-unsafe`, `csp-report-only-expired`, `csp-report-only-without-end`.
 - 12: `rate-limit-provisional`, `rate-limit-store-down`, `captcha-degraded`, `credential-stuffing`,
-  `rate-limit-audit-failed`, `account-notice-failed`.
+  `rate-limit-audit-failed`, `account-notice-failed`, `captcha-not-bound`, `rate-limit-policy-store-failed`.
 - 14: `attempt-event-buffered`, `attempt-event-lost`, `attempt-identifier-unhashed`.
 
 **Notifier templates (batch 3).** `account-locked` (data `{ lockedUntil }`) and `account-unlocked` (12), sent to the

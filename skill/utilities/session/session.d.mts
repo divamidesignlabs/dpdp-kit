@@ -64,6 +64,8 @@ export interface SessionRow {
   lastActivityAt: number;
   endedAt: number | null;
   endReason: EndReason | null;
+  /** 10's synchroniser token for this session (setCsrfToken), or null until one is issued. */
+  csrfToken?: string | null;
 }
 
 /** Storage. Every method but `transaction` runs inside `transaction(work)` and takes its `tx`. */
@@ -77,6 +79,8 @@ export interface SessionAdapter<Tx = unknown> {
   touch(tx: Tx, sessionKey: string, lastActivityAt: number): Promise<unknown> | unknown;
   /** Ends an open session; returns false when it had already ended. */
   end(tx: Tx, sessionKey: string, change: { endedAt: number; endReason: EndReason }): Promise<boolean> | boolean;
+  /** Stores 10's CSRF token on an open session; returns false when it had already ended. */
+  setCsrfToken(tx: Tx, sessionKey: string, csrfToken: string): Promise<boolean> | boolean;
 }
 export interface MemorySessionAdapter extends SessionAdapter<object> {
   _rows(): SessionRow[];
@@ -133,6 +137,8 @@ export interface SessionView {
   readonly absoluteExpiresAt: string;
   /** When the client shows the idle warning (at least MIN_WARNING_SECONDS before idleExpiresAt). */
   readonly warnAt: string;
+  /** 10's CSRF token stored with the session (`setCsrfToken`), or null: pass the view to `csrfGuard.verify(req, session)`. */
+  readonly csrfToken: string | null;
   readonly headers: Readonly<{ "Cache-Control": "no-store" }>;
 }
 export interface CreatedSession extends SessionView {
@@ -152,16 +158,28 @@ export interface SessionGuard {
   check(sessionId: string | null | undefined, options?: { userInitiated?: boolean }, ctx?: SessionContext): Promise<SessionView>;
   extend(sessionId: string | null | undefined, ctx?: SessionContext): Promise<SessionView>;
 }
-export interface SessionStore {
+export interface SessionStore<Tx = unknown> {
   readonly timeouts: Timeouts;
   readonly provisional: readonly string[];
-  create(actor: { actorId: string; actorType: Tier }, ctx?: SessionContext): Promise<CreatedSession>;
+  /**
+   * `onCreated(tx, session)` runs inside the session's transaction, for the sign-in record (14's
+   * `attempts.record(ctx, attempt, { tx })`): if it throws, no session is created. Call only `tx`-taking code there.
+   */
+  create(actor: { actorId: string; actorType: Tier }, ctx?: SessionContext,
+    options?: { onCreated?: (tx: Tx, session: Readonly<CreatedSession>) => Promise<unknown> | unknown }): Promise<CreatedSession>;
+  /** Store 10's CSRF token on the live session named by `sessionId` (401 when it has ended). */
+  setCsrfToken(sessionId: string | null | undefined, csrfToken: string, ctx?: SessionContext): Promise<{ stored: true }>;
   forRefresh(sessionId: string | null | undefined, options: { lifetimeSeconds: number }, ctx?: SessionContext): Promise<SessionView & { expiresAt: string }>;
   logout(sessionId: string | null | undefined, ctx?: SessionContext): Promise<{ ended: boolean; headers: typeof END_HEADERS; redirectTo: string }>;
   list(actorId: string, options?: { currentSessionId?: string }): Promise<SessionListEntry[]>;
   endSession(ctx: SessionContext, sessionRef: string): Promise<{ ended: true }>;
-  /** The conventions call. 07's roleAdmin passes the admin as `ctx`, so the records name who removed the role. */
-  terminateAllFor(actorId: string, options?: { reason?: "account-change" | "idp-logout" | "admin"; ctx?: SessionContext }): Promise<{ ended: number }>;
+  /**
+   * The conventions call. 07's roleAdmin passes the admin as `ctx`, so the records name who removed the role.
+   * "Log out everywhere else": `{ reason: "user", exceptSessionRef: current.sessionRef, ctx }` with ctx naming the person.
+   */
+  terminateAllFor(actorId: string, options?: {
+    reason?: "account-change" | "idp-logout" | "admin" | "user"; exceptSessionRef?: string; ctx?: SessionContext;
+  }): Promise<{ ended: number }>;
 }
 
 export interface SessionDeps<Tx = unknown> {
@@ -183,6 +201,6 @@ export interface SessionOptions {
   idFactory?: () => string;
 }
 export declare function createSessions<Tx = unknown>(deps: SessionDeps<Tx>, options?: SessionOptions): {
-  sessionStore: SessionStore;
+  sessionStore: SessionStore<Tx>;
   sessionGuard: SessionGuard;
 };

@@ -22,8 +22,8 @@ import { createMemoryAdapter as createWithdrawalAdapter, createWithdrawal } from
 import { createCorrections, createMemoryCorrectionStore, loadFieldRules } from "./corrections/corrections.mjs";
 import { createAccessExport } from "./export/export.mjs";
 import { createMemoryAdapter as createSessionAdapter, createSessions } from "./session/session.mjs";
-import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter } from "./ratelimit/ratelimit.mjs";
-import { createAttemptRecorder, createIdentifierHasher } from "./attempts/attempts.mjs";
+import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter, createRouteTable } from "./ratelimit/ratelimit.mjs";
+import { createAttemptRecorder, createIdentifierHasher, outcomeFor } from "./attempts/attempts.mjs";
 import { createCsrfGuard } from "./webguard/webguard.mjs";
 
 const SECURITY = "security-monitoring";
@@ -546,6 +546,7 @@ const CATALOGUE_3 = {
   },
   roles: {
     "role-admin": { permissions: ["role:assign"], privileged: true }, "support-agent": { permissions: ["note:read", "account:unlock"] },
+    "session-admin": { permissions: ["session:terminate"] },
   },
 };
 const ACCOUNTS_3 = { "asha@example.in": { id: "u1", password: "right" } };
@@ -566,11 +567,16 @@ function app3() {
     inventory: [{ name: "identifier-hmac-key", purpose: "identifier hashes for counters and records", owner: "security-lead", kind: "hmac-key",
       minBytes: 32, encoding: "hex", rotationDays: null, noRotationReason: "a rotation resets every counter" }],
   });
-  const roleStore = createMemoryRoleStore({ actors: { u1: "user", s2: "staff", a1: "staff", st1: "staff" },
-    assignments: [["a1", "role-admin"], ["s2", "support-agent"], ["st1", "support-agent"]] });
+  // One simulated database connection: the role store reads through the session adapter's queue, as a guard whose
+  // roles live in the app's SQLite file would. A guard asked inside a session transaction would wait forever.
+  const sessionAdapter = createSessionAdapter();
+  const roleStore = createMemoryRoleStore({ actors: { u1: "user", s2: "staff", a1: "staff", st1: "staff", sa1: "staff" },
+    assignments: [["a1", "role-admin"], ["s2", "support-agent"], ["st1", "support-agent"], ["sa1", "session-admin"]] });
+  const rolesFor = roleStore.rolesFor;
+  roleStore.rolesFor = async (actorId, tx) => { if (tx === undefined) await sessionAdapter.transaction(async () => {}); return rolesFor(actorId, tx); };
   const authorizationGuard = createAuthorizationGuard({ catalogue: loadCatalogue(CATALOGUE_3), roleStore, auditRecorder, alertSink, clockSource,
     securityPurposeId: SECURITY });
-  const { sessionStore, sessionGuard } = createSessions({ adapter: createSessionAdapter(), clockSource, alertSink, auditRecorder,
+  const { sessionStore, sessionGuard } = createSessions({ adapter: sessionAdapter, clockSource, alertSink, auditRecorder,
     authorizationGuard, securityPurposeId: SECURITY });
   const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, clockSource, securityPurposeId: SECURITY, sessionStore });
   const identifierHasher = createIdentifierHasher({ secretStore });           // ONE hasher: 12 counts on it, 14 records it
@@ -583,23 +589,34 @@ function app3() {
   const csrfGuard = createCsrfGuard({ auditRecorder, eventLogger: { warn: async (m, f) => { logLines.push(f); }, error: async () => {} } },
     { allowedOrigins: [ORIGIN], securityPurposeId: SECURITY });
   const requestRegister = createRequestRegister({ adapter: createRequestAdapter(), clockSource, auditRecorder, alertSink,
-    identityVerifier: { verify: async () => ({ verified: false }) }, contactSource: { current: async () => CONTACT },
+    identityVerifier: { verify: async ({ proof }) => (proof?.otp === "246810" ? { verified: true, subjectId: "u1", method: "otp", ref: "otp-1" } : { verified: false }) },
+    contactSource: { current: async () => CONTACT },
     purposeRegister: registers.purposeRegister, purposeId: DUTIES, serviceActorId: "rights-desk", deadlines: { grievance: 30 } });
   const httpReq = (extra = {}) => ({ method: "POST", path: "/api/signin", socket: { remoteAddress: "203.0.113.9" }, headers: {}, requestId: "req-3", ...extra });
+  const verifyCalls = [];
 
-  /** The sign-in route of attempts/README.md: 12 decides and counts, 14 records 12's result. */
-  async function signin(identifier, password) {
+  /**
+   * The sign-in route of attempts/README.md and session/README.md: 12 decides and counts; 14 records 12's result, a
+   * failure with outcomeFor, a success inside 09's session transaction; then the session's CSRF token (10).
+   */
+  async function signin(identifier, password, { captchaToken = "human" } = {}) {
     const req = httpReq();
     const ctx = auditContext.fromRequest(req, { publicRoute: true });
-    const out = await authThrottle.signin(req, { identifier, captchaToken: "human" }, async () => {
+    const out = await authThrottle.signin(req, { identifier, captchaToken }, async () => {
+      verifyCalls.push(identifier);
       const a = ACCOUNTS_3[String(identifier).normalize("NFKC").trim().toLowerCase()];
       return { ok: a?.password === password, accountId: a?.id ?? null };
     }, ctx);
-    const base = { flow: "signin", channel: "web", identifier };
-    await attempts.record(ctx, out.status === 200
-      ? { ...base, outcome: "success", accountId: out.accountId, priorFailures: out.priorFailures }
-      : { ...base, outcome: "failure", category: out.failureCategory, accountId: out.accountId });
-    return out;
+    const base = { flow: "signin", channel: "web", identifierHash: out.identifierHash };
+    if (out.status !== 200) {
+      await attempts.record(ctx, { ...base, outcome: outcomeFor(out.failureCategory), category: out.failureCategory, accountId: out.accountId });
+      return out;
+    }
+    const session = await sessionStore.create({ actorId: out.accountId, actorType: "user" }, ctx, {
+      onCreated: (tx) => attempts.record(ctx, { ...base, outcome: "success", accountId: out.accountId, priorFailures: out.priorFailures }, { tx }) });
+    const csrfToken = csrfGuard.issue({}, { rotate: true });
+    await sessionStore.setCsrfToken(session.sessionId, csrfToken, ctx);
+    return { ...out, session, csrfToken };
   }
   /** The signed-out rights intake of requests/README.md, with 14 recording 12's refusal. */
   async function intake(req) {
@@ -613,8 +630,9 @@ function app3() {
     return { status: 201, requestId: await requestRegister.open({ type: "grievance", subjectId, channel: subjectId ? "in-app" : "web-form" }, ctx) };
   }
   const records = (type) => auditAdapter.records().filter((r) => !type || r.eventType === type);
-  return { alerts, records, auditContext, sessionStore, sessionGuard, roleAdmin, rateLimiter, authThrottle, identifierHasher, attempts,
-    csrfGuard, logLines, requestRegister, signin, intake, httpReq, advance: (ms) => { now = new Date(now.getTime() + ms); } };
+  return { alerts, records, auditContext, auditAdapter, sessionStore, sessionGuard, sessionAdapter, roleAdmin, rateLimiter, authThrottle, identifierHasher,
+    attempts, csrfGuard, logLines, requestRegister, signin, intake, httpReq, verifyCalls, clientAddressResolver,
+    advance: (ms) => { now = new Date(now.getTime() + ms); } };
 }
 
 const answerOf = (r) => ({ status: r.status, body: r.body });
@@ -631,13 +649,15 @@ test("batch 3: sign-in failures go through 12's flow and are recorded by 14: one
   assert.deepEqual(fails.map((r) => r.failureCategory), Array(10).fill("bad_credential"));
   const locks = a.records("auth.lock");
   assert.deepEqual(locks.map((r) => [r.actorId, r.actorType, r.subjectId, r.identifierHash, r.priorFailures]), [["rate-limiter", "service", "u1", hash, 10]]);
+  assert.deepEqual(fails.map((r) => r.outcome), Array(10).fill("failure"));
   // Locked (the right password) and an unknown identifier at the same stage get the same answer; 14 records both.
   const locked = await a.signin("asha@example.in", "right");
   for (let i = 0; i < 3; i++) await a.signin("nobody@example.in", "wrong");
   const unknown = await a.signin("nobody@example.in", "wrong");
   assert.deepEqual(answerOf(locked), answerOf(unknown));
-  assert.deepEqual(a.records("auth.signin").slice(-5).map((r) => [r.failureCategory, r.subjectId]),
-    [["account_locked", null], ["unknown_account", null], ["unknown_account", null], ["unknown_account", null], ["unknown_account", null]]);
+  assert.deepEqual(a.records("auth.signin").slice(-5).map((r) => [r.failureCategory, r.outcome, r.subjectId]),
+    [["account_locked", "denied", null], ["unknown_account", "failure", null], ["unknown_account", "failure", null], ["unknown_account", "failure", null],
+      ["unknown_account", "failure", null]]);                                  // 14's outcomeFor: a lock is denied
   assert.equal(a.records("auth.lock").length, 1);
   // Staff unlock (12), then a success: 14 records it with 12's priorFailures.
   await a.authThrottle.unlock({ id: "st1", type: "staff" }, "asha@example.in", "u1", { requestId: "req-st1" });
@@ -686,4 +706,108 @@ test("batch 3: a CSRF refusal is an authz.denied record from the session's actor
   assert.deepEqual(a.records("authz.denied").map((r) => [r.actorId, r.actorType, r.failureCategory, r.purposeId, r.sourceAddress]),
     [["u1", "user", "csrf_origin", SECURITY, "203.0.113.9"], ["anonymous", "user", "csrf_origin", SECURITY, "203.0.113.9"]]);
   assert.deepEqual([a.logLines, a.alerts.map((x) => x.name)], [[], ["rate-limit-provisional"]]);
+});
+
+const within = (p, ms = 2000) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`no answer within ${ms} ms: deadlock?`)), ms).unref())]);
+
+test("batch 3 demo: one sign-in writes exactly one auth.signin, inside the session transaction; none and no session when the audit store is down", async () => {
+  const a = app3();
+  const ok = await a.signin("asha@example.in", "right");
+  assert.equal(ok.status, 200);
+  assert.deepEqual(a.records("auth.signin").map((r) => [r.outcome, r.actorId, r.priorFailures]), [["success", "u1", 0]]);
+  assert.equal((await a.sessionGuard.check(ok.session.sessionId)).actorId, "u1");
+  const rows = a.sessionAdapter._rows().length;
+  a.auditAdapter._setDown(true);
+  await assert.rejects(a.signin("asha@example.in", "right"), (e) => e.status === 503);
+  assert.equal(a.sessionAdapter._rows().length, rows, "no record, no session (13 D2)");
+  assert.equal(await a.attempts.pending(), 0);
+});
+
+test("batch 3 demo: refused sign-ins (CAPTCHA, locked) still run verify() once, so every 401 costs one password check", async () => {
+  const a = app3();
+  for (let i = 0; i < 3; i++) await a.signin("asha@example.in", "wrong");
+  const before = a.verifyCalls.length;
+  const noCaptcha = await a.signin("asha@example.in", "right", { captchaToken: "" });
+  assert.deepEqual([noCaptcha.failureCategory, a.verifyCalls.length - before], ["captcha_required", 1]);
+  for (let i = 0; i < 7; i++) await a.signin("asha@example.in", "wrong");
+  const mid = a.verifyCalls.length;
+  const locked = await a.signin("asha@example.in", "right");
+  assert.deepEqual([locked.failureCategory, a.verifyCalls.length - mid], ["account_locked", 1]);
+  assert.deepEqual(a.records("auth.signin").filter((r) => r.outcome === "denied").map((r) => r.failureCategory), ["captcha_required", "account_locked"]);
+});
+
+test("batch 3 demo: staff end another person's session through the real guard on one shared connection, without a deadlock", async () => {
+  const a = app3();
+  const s = await a.sessionStore.create({ actorId: "u1", actorType: "user" });
+  const ctx = { ...a.auditContext.fromRequest(a.httpReq({ session: { actorId: "sa1", actorType: "staff" } })) };
+  assert.deepEqual(await within(a.sessionStore.endSession(ctx, s.sessionRef)), { ended: true });
+  await assert.rejects(a.sessionGuard.check(s.sessionId), (e) => e.status === 401);
+  assert.deepEqual(a.records("session.terminate").map((r) => [r.actorId, r.subjectId, r.endReason]), [["sa1", "u1", "admin"]]);
+  // "log out everywhere else"
+  const one = await a.sessionStore.create({ actorId: "u1", actorType: "user" });
+  const two = await a.sessionStore.create({ actorId: "u1", actorType: "user" });
+  const view = await a.sessionGuard.check(two.sessionId, { userInitiated: true });
+  const own = a.auditContext.fromRequest(a.httpReq({ session: { actorId: "u1", actorType: "user" } }));
+  assert.deepEqual(await a.sessionStore.terminateAllFor("u1", { reason: "user", exceptSessionRef: view.sessionRef, ctx: own }), { ended: 1 });
+  await assert.rejects(a.sessionGuard.check(one.sessionId), (e) => e.status === 401);
+  assert.equal((await a.sessionGuard.check(two.sessionId)).actorId, "u1");
+});
+
+test("batch 3 demo: the CSRF token lives on 09's session and 10 checks it from the check view; sign-in with no session passes on its origin", async () => {
+  const a = app3();
+  const signinReq = a.httpReq({ headers: { origin: ORIGIN } });
+  await a.csrfGuard.verify(signinReq, undefined, a.auditContext.fromRequest(signinReq, { publicRoute: true }));   // no session yet: origin only
+  const ok = await a.signin("asha@example.in", "right");
+  const view = await a.sessionGuard.check(ok.session.sessionId, { userInitiated: true });
+  assert.equal(view.csrfToken, ok.csrfToken);
+  const req = a.httpReq({ path: "/api/profile", session: view, headers: { origin: ORIGIN, "x-csrf-token": ok.csrfToken } });
+  await a.csrfGuard.verify(req, view, a.auditContext.fromRequest(req));
+  const forged = a.httpReq({ path: "/api/profile", session: view, headers: { origin: ORIGIN, "x-csrf-token": "x".repeat(43) } });
+  await assert.rejects(a.csrfGuard.verify(forged, view, a.auditContext.fromRequest(forged)), (e) => e.status === 403);
+  // a new sign-in is a new session with a new token: the old one does not pass on it
+  const again = await a.signin("asha@example.in", "right");
+  const v2 = await a.sessionGuard.check(again.session.sessionId);
+  assert.notEqual(v2.csrfToken, ok.csrfToken);
+  assert.deepEqual(a.records("authz.denied").map((r) => [r.actorId, r.failureCategory]), [["u1", "csrf_token_mismatch"]]);
+});
+
+test("batch 3 demo: a signed-out identity check is limited by 12 (per identifier and per code) and its failures recorded by 14", async () => {
+  const a = app3();
+  const req = a.httpReq({ path: "/api/rights-requests" });
+  const { requestId } = await a.intake(req);
+  const ctx = a.auditContext.fromRequest(req, { publicRoute: true });
+  async function verifyRoute(code) {                          // requests/README.md, "Identity checks"
+    const t = await a.authThrottle.otpVerify(req, { identifier: "asha@example.in", codeRef: requestId });
+    if (!t.ok) {
+      await a.attempts.record(ctx, { flow: "identity-check", channel: "web", identifierHash: t.identifierHash, rightsRequestId: requestId,
+        outcome: outcomeFor(t.failureCategory), category: t.failureCategory });
+      return t.status;
+    }
+    try { await a.requestRegister.verify(requestId, { otp: code }, ctx); return 200; } catch (e) { return e.status; }
+  }
+  for (let i = 0; i < 4; i++) assert.equal(await verifyRoute("000000"), 403);          // 31 refuses and records each
+  assert.equal(await verifyRoute("246810"), 200);                                         // the 5th check passes
+  assert.equal(await verifyRoute("246810"), 401);                                         // a 6th check: void in 12
+  const updates = a.records("request.update").filter((r) => r.outcome === "failure");
+  assert.deepEqual(updates.map((r) => [r.failureCategory, r.actorId]),
+    [...Array(4).fill(["identity_unverified", "rights-desk"]), ["bad_otp", "rights-desk"]]);   // 31's four, then 14's one
+  assert.equal(updates.at(-1).rightsRequestId, requestId);
+  assert.ok(!a.alerts.some((x) => x.name === "audit-unattributed-write"));
+});
+
+test("batch 3 demo: a route's 429 is recorded under the route's own event type (route table eventType, else eventTypeFor)", async () => {
+  const a = app3();
+  const routes = createRouteTable([
+    { method: "POST", path: "/api/contact", policy: { signedIn: "api-user", signedOut: "public-form" }, eventType: "request.open", resourceType: "request" },
+  ], { clientAddressResolver: a.clientAddressResolver, policies: a.rateLimiter.policies() });
+  const limited = async (req) => {
+    const m = routes.match(req);
+    const r = await a.rateLimiter.consume("api-anon", m.key, { limit: 1 });
+    if (!r.allowed) await a.attempts.recordRefusal(a.auditContext.fromRequest(req, { publicRoute: true }), { eventType: m.eventType, resourceType: m.resourceType, category: "rate_limited" });
+    return m;
+  };
+  for (let i = 0; i < 2; i++) await limited(a.httpReq({ path: "/api/contact" }));
+  for (let i = 0; i < 2; i++) await limited(a.httpReq({ method: "GET", path: "/api/courses", socket: { remoteAddress: "198.51.100.7" } }));
+  assert.deepEqual(a.records().filter((r) => r.failureCategory === "rate_limited").map((r) => [r.eventType, r.resourceType, r.outcome, r.actorId]),
+    [["request.open", "request", "denied", "anonymous"], ["data.read", "endpoint", "denied", "anonymous"]]);
 });

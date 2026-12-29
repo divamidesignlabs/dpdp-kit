@@ -10,6 +10,7 @@ import {
   AccessError, FORBIDDEN_BODY, NOT_FOUND_BODY, auditRoutes, createAuthorizationGuard, createMemoryRoleStore,
   createRoleAdmin, createScopeResolver, loadCatalogue, loadPublicRoutes, pickAllowed, toHttp, withScope,
 } from "./access.mjs";
+import { validateInput } from "../webguard/webguard.mjs";
 
 const CATALOGUE = {
   version: "2026-12-01",
@@ -318,6 +319,17 @@ test("T11 an update body with roles, ownerId or tenantId leaves them unchanged",
   assert.equal(updated.isAdmin, undefined);
 });
 
+test("T11 a sign-up body with roles, ownerId or tenantId is refused with 400 on a schema-bound route (10 R05), before any handler", () => {
+  const schema = { email: { type: "string", maxBytes: 320, required: true }, password: { type: "string", maxBytes: 1024, required: true } };
+  for (const extra of [{ roles: ["admin"] }, { ownerId: "u2" }, { tenantId: "t2" }, { actorType: "staff" }]) {
+    const body = { email: "a@example.in", password: "correct horse battery", ...extra };
+    const error = (() => { try { validateInput(body, schema); return null; } catch (e) { return e; } })();
+    assert.equal(error?.status, 400, JSON.stringify(extra));
+    assert.deepEqual(error.details.problems.map((p) => p.reason), ["unknown_field"]);
+  }
+  assert.deepEqual(validateInput({ email: "a@example.in", password: "correct horse battery" }, schema), { email: "a@example.in", password: "correct horse battery" });
+});
+
 // ---- Roles -----------------------------------------------------------------------------------------------------
 
 test("T13 a non-admin cannot assign a role; a privileged role waits for a second approver", async () => {
@@ -381,6 +393,19 @@ test("T15 after a role is removed or a leaver is processed, the next request is 
   await d.roles.revoke("a1", "s2", "order-clerk", { requestId: "req-9", sourceAddress: "203.0.113.9" });
   assert.deepEqual(d.terminations.at(-1), { id: "s2", ctx: { actorId: "a1", actorType: "staff", requestId: "req-9", sourceAddress: "203.0.113.9" } });
   assert.deepEqual(d.terminations[1].ctx, { actorId: "a1", actorType: "staff" });     // revokeAll, no request context
+});
+
+test("T15 roleAdmin calls alertSink and sessionStore only after its transaction (one shared connection: no deadlock)", async () => {
+  const within = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("no answer within 2 s: deadlock?")), 2000).unref())]);
+  const d = setup();
+  const onConnection = () => d.roleStore.transaction(async () => {});                 // bindings that use the same connection
+  const roles = createRoleAdmin({ ...d, authorizationGuard: d.guard,
+    alertSink: { raise: async (name, details) => { await onConnection(); d.alerts.push({ name, ...details }); } },
+    sessionStore: { terminateAllFor: async (id) => { await onConnection(); d.terminated.push(id); } } });
+  const { requestId } = await within(roles.assign("a1", "s2", "analyst"));
+  await within(roles.approve("ap1", requestId));                                        // privileged: alerts
+  assert.deepEqual(await within(roles.revoke("a1", "s2", "analyst")), { revoked: true });   // ends sessions
+  assert.deepEqual([d.alerts.filter((a) => a.name === "privileged-role-change").length, d.terminated], [2, ["s2"]]);
 });
 
 test("T15 if ending sessions fails, the role is already gone and the error reaches the caller", async () => {

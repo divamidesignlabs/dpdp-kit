@@ -94,6 +94,22 @@ export interface PeekResult { count: number; distinct: number; retryAfterSeconds
 export type LimitField = "limit" | "windowSeconds" | "lockSeconds" | "captchaAfter" | "addressLimit" | "stuffingIdentifiers"
   | "codeLifetimeSeconds" | "concurrent";
 
+/** The closed eventType list (owner 13, conventions.md). 12's route table and 14's records both use it. */
+export type EventType =
+  | "auth.signin" | "auth.signout" | "auth.mfa" | "auth.stepup" | "auth.password.change" | "auth.recovery"
+  | "auth.factor.change" | "auth.lock" | "auth.unlock" | "auth.link"
+  | "session.expire" | "session.terminate" | "token.refresh" | "token.reuse" | "token.refused" | "token.revoke"
+  | "authz.denied"
+  | "data.create" | "data.read" | "data.list" | "data.update" | "data.delete" | "data.export" | "data.restrict"
+  | "data.erase" | "data.disclose"
+  | "consent.grant" | "consent.deny" | "consent.withdraw" | "notice.published" | "notice.shown" | "notice.sent"
+  | "purpose.denied" | "objection.received"
+  | "request.open" | "request.update" | "request.close"
+  | "guardian.verify"
+  | "breach.notice.sent"
+  | "role.assign" | "role.revoke" | "config.change"
+  | "log.pipeline.gap";
+
 /**
  * The one `rateLimiter` binding (owner 12; `createRateLimiter(...)` returns it). `consume(policyName, key)` is the
  * call every other control uses (18, 19, 31): they take `Pick<RateLimiter, "consume">`, so a host may pass the full
@@ -115,4 +131,6 @@ export interface RateLimiter {
   policies(): PolicyTable;
   /** Policy values running on a provisional number because the control has no default (`"TBD — owner"`). */
   readonly provisional: ProvisionalEntry[];
+  /** Settles once `policyStore.load()` has been applied (at once without a policyStore). Every call waits for it. */
+  readonly ready: Promise<void>;
 }

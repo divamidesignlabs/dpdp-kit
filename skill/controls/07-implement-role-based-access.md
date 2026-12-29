@@ -242,7 +242,7 @@ Cases marked "unit" are implemented in `../utilities/access/access.test.mjs`.
 | T08 | R12 | Call an action without its permission, naming an existing, an out-of-scope and a missing record | `403` each time, same body | T, unit |
 | T09 | R08 | As staff without a permitting role, act on another person's record; repeat with one; as staff, read your own record | Refused; then allowed and audited with both `actorId` and `subjectId`; own record treated as self, no on-behalf record | T, unit |
 | T10 | R10 | Run a search and an export with a filter naming another tenant | Only in-scope rows; the total count matches the in-scope rows | T unit and end to end |
-| T11 | R13 | Send an update body with `roles`, `ownerId` or `tenantId` (unknown-field handling: see 05) | Those fields are unchanged | T unit and end to end |
+| T11 | R13 | Send a sign-up or update body with `roles`, `ownerId` or `tenantId` (unknown-field handling: see 05) | On a route with a 10 schema, refused with `400` (10 R05) before any handler; otherwise those fields are unchanged | T unit and end to end |
 | T12 | R14 | As the app's database account, try to create a user, drop a table and read another schema | All refused | T, database |
 | T13 | R15 | As a non-admin, assign a role; as an admin, assign a privileged role; approve it as the requester, as the target, then as a second person; approve it twice at once; grant a role to yourself; check every other approval step in the product for self-approval | Refused; pending; refused twice, then assigned; one approval succeeds; refused; no approval step accepts self-approval | T unit, E |
 | T14 | R16 | List the holders of admin roles and their accounts | Each admin has a separate everyday account or role without admin rights | E, I |

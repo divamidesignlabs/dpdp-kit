@@ -106,7 +106,7 @@ E examine, I interview (NIST SP 800-53A).
 | R13 | Logout and timeout responses clear the cookie and send `Clear-Site-Data: "cache", "cookies", "storage"`; responses with personal data send `Cache-Control: no-store` | MUST | S3 | T11 |
 | R14 | Every authenticated page shows a logout control | MUST | P1 | T12 |
 | R15 | Disabling an account, changing its password or factors, or removing a role terminates all its sessions (`sessionStore.terminateAllFor`) | MUST | S1 | T13 |
-| R16 | Users can see their active sessions and end any of them; D4 limits apply | MUST | S1 | T14 |
+| R16 | Users can see their active sessions and end any of them, or all but the one in use ("log out everywhere else", `endReason` `user`); D4 limits apply | MUST | S1 | T14 |
 | R17 | Sign-out at the identity provider ends local sessions per D5 | MUST | S1 | T15 |
 
 ### 5.5 Warning and logging
@@ -114,7 +114,8 @@ E examine, I interview (NIST SP 800-53A).
 | ID | Requirement | Level | Basis | Verified by |
 |---|---|---|---|---|
 | R18 | A warning appears before idle timeout, allowing at least 20 seconds to extend with a simple action, and the extension is confirmed by the server | MUST | S5 | T03, T16 |
-| R19 | Session ends are recorded through `auditRecorder` with canonical fields (see 13) and no raw session IDs: `auth.signout` for logout, `session.expire` for idle or absolute timeout, `session.terminate` for an end by the user, an admin or an account change, each with `endReason`. Sign-in events: see 14; refresh events: see 11; retention: see 15 | MUST | L3 | T17 |
+| R19 | Session ends are recorded through `auditRecorder` with canonical fields (see 13) and no raw session IDs: `auth.signout` for logout, `session.expire` for idle or absolute timeout, `session.terminate` for an end by the user, an admin or an account change, each with `endReason`. Sign-in events: see 14 (one `auth.signin` per sign-in, written by 14 inside the session's creation; this control writes none); refresh events: see 11; retention: see 15 | MUST | L3 | T17 |
+| R20 | The session record keeps the session's CSRF token (10 R17) and returns it with every session check; a new session starts without one, so the token changes at every sign-in | MUST | P1 | T18 |
 
 ## 6. Session record specification
 
@@ -129,6 +130,7 @@ What `sessionStore` keeps per session. Machine-readable copy: `SessionRow` in `.
 | `absoluteExpiresAt` | Yes | Server | `createdAt` + the D1 absolute limit; never changed |
 | `lastActivityAt` | Yes | Server | Moved only by user-initiated requests and the server-confirmed extend (R04, R18) |
 | `endedAt`, `endReason` | When ended | Server | The terminated flag. `logout`, `idle`, `absolute`, `user`, `admin`, `account-change`, `idp-logout`, `replaced` |
+| `csrfToken` | When issued | 10's `csrfGuard.issue`, stored by `setCsrfToken` | Null for a new session; returned by every check (R20). Never in a log or audit record |
 
 ## 7. Session lifecycle
 
@@ -159,10 +161,15 @@ Nothing leaves `Expired` or `Ended`: a new sign-in creates a new session.
 5. **Cookie:** issue the `__Host-` cookie; remove any script-readable token storage (browser apps use a
    backend-for-frontend, see 11).
 6. **Refresh:** `tokenIssuer` calls `sessionStore` before every refresh, capped at `absoluteExpiresAt`.
-7. **Logout and termination:** logout, "end all sessions", `terminateAllFor` on account changes (07's role removal
-   calls it, naming the admin), the sessions list with `authorizationGuard` for staff ending another person's session, and D5 SSO logout.
+7. **Logout and termination:** logout, "log out everywhere else" (`terminateAllFor(actorId, { reason: "user",
+   exceptSessionRef })`), `terminateAllFor` on account changes (07's role removal calls it, naming the admin), the
+   sessions list with `authorizationGuard` for staff ending another person's session (asked before the session
+   transaction opens, never inside it), and D5 SSO logout. Wiring order: 07's guard, then this store, then 07's
+   `roleAdmin` (which takes `sessionStore`).
 8. **Warning and records:** the accessible client warning with a server-confirmed extend; session ends through
-   `auditRecorder`, with `requestId` and `sourceAddress` from `auditContext`.
+   `auditRecorder`, with `requestId` and `sourceAddress` from `auditContext`. The sign-in record is 14's, written
+   inside `sessionStore.create` (`onCreated`). 10's CSRF token is stored on the session (`setCsrfToken`), rotated at
+   sign-in (R20).
 9. **Tests:** turn each T-case in §9 into a test that keeps its T-ID. Report each R-ID as Met, Partly met or Not met.
 
 ### 8.2 Reference pattern
@@ -228,10 +235,11 @@ Cases marked "unit" are implemented in `../utilities/session/session.test.mjs`.
 | T11 | R13 | Read logout and timeout responses; read personal-data responses; press the back button after logout | `Clear-Site-Data` and a cleared cookie; `Cache-Control: no-store`; the back button shows no data | T unit, rendered UI |
 | T12 | R14 | Visit every authenticated page | A visible logout control on each | T, rendered UI |
 | T13 | R15 | Disable the account, change the password, change a factor and remove a role, each with sessions open | The next request from every existing session is refused | T, unit and end to end |
-| T14 | R16 | Open the "your sessions" page and end one session; sign in twice as staff | The list shows the live sessions and the ended one fails; the second staff sign-in follows D4 | T, unit and end to end |
+| T14 | R16 | Open the "your sessions" page and end one session; use "log out everywhere else"; have staff end another person's session; sign in twice as staff | The list shows the live sessions and the ended one fails; every other session ends and the one in use stays; the staff end is checked by `authorizationGuard` before the session's transaction opens; the second staff sign-in follows D4 | T, unit and end to end |
 | T15 | R17 | Send a back-channel logout from the provider (where D5 applies) | The local session ends | T, unit and end to end |
 | T16 | R18 | Let the warning appear; use it by keyboard and screen reader; press "continue" after the server has expired the session | Accessible; at least 20 s to act; "continue" after expiry is refused | T unit, rendered UI and I |
-| T17 | R19 | Log out, let a session time out and end one from the sessions list; read the audit records | `auth.signout`, `session.expire` and `session.terminate` with canonical fields, `endReason` and no raw session IDs | T, unit |
+| T17 | R19 | Log out, let a session time out and end one from the sessions list; read the audit records; sign in once | `auth.signout`, `session.expire` and `session.terminate` with canonical fields, `endReason` and no raw session IDs; one sign-in gives one `auth.signin` (14's), none from this control | T, unit |
+| T18 | R20 | Store a CSRF token on a session, check the session, check another session, store one on an ended session | The check returns the stored token; the other session has none; the ended session is refused | T, unit |
 
 ## 10. Audit evidence
 
@@ -241,7 +249,7 @@ Cases marked "unit" are implemented in `../utilities/session/session.test.mjs`.
 | Test run for idle, absolute, replay after logout and refresh after timeout, with captured headers | CI artefact | Period set in 15 |
 | Screenshot of the warning and of the sessions page | Captured per release | Period set in 15 |
 | Sample `auth.signout`, `session.expire` and `session.terminate` records | `auditRecorder` store | Period set in 15 |
-| Test report mapping T01–T17 to R01–R19 | CI artefact | Period set in 15 |
+| Test report mapping T01–T18 to R01–R20 | CI artefact | Period set in 15 |
 
 ## 11. Known limitations and decisions for counsel
 

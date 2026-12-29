@@ -152,14 +152,23 @@ export interface AuditWriter<E = CsrfDenialEvent> {
 /** The parts of a request csrfGuard reads: Node's `req` and most framework requests fit. */
 export interface CsrfRequest {
   method?: string;
+  /** Matched against `exempt` (or `url` without its query). */
+  path?: string;
+  url?: string;
   headers?: HeaderBag;
   body?: unknown;
 }
-/** The server session object; csrfGuard keeps its token in `csrfToken`. */
-export interface CsrfSession { csrfToken?: string }
+/**
+ * The server session; its token is `csrfToken`. 09's `sessionGuard.check` view fits (stored there with
+ * `sessionStore.setCsrfToken`). `null` or `undefined` = no session yet: see `noSession`.
+ */
+export interface CsrfSession { readonly csrfToken?: string | null }
+/** A signed server-to-server route that skips the CSRF check (its signature is checked by the host). */
+export interface CsrfExemption { method: string; path: string; reason: string }
 
 export interface CsrfGuard {
   readonly strategy: "synchronizer" | "origin-only";
+  /** Returns the session's token, or a new one; sets it on a session object that is not frozen. */
   issue(session: CsrfSession, options?: { rotate?: boolean }): string;
   verify(request: CsrfRequest, session: CsrfSession | null | undefined, ctx: RequestActor | null | undefined): Promise<void>;
 }
@@ -173,5 +182,9 @@ export declare function createCsrfGuard(
     strategy?: "synchronizer" | "origin-only";
     tokenHeader?: string;
     tokenField?: string;
+    /** No session yet (sign-in, sign-up): "origin" (default) checks the origin alone; "refuse" demands a token. */
+    noSession?: "origin" | "refuse";
+    /** Signed server-to-server routes; each is written to `eventLogger.warn` at start-up (needs eventLogger). */
+    exempt?: readonly CsrfExemption[];
   },
 ): CsrfGuard;

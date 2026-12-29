@@ -2,27 +2,16 @@
 // Keep in step with attempts.mjs. attempts.test.mjs does not check this file: run the command in README.md,
 // section "TypeScript", after changing either file.
 
-/** The closed eventType list (conventions.md, owner 13). A refusal is recorded under its route's type. */
-export type EventType =
-  | "auth.signin" | "auth.signout" | "auth.mfa" | "auth.stepup" | "auth.password.change" | "auth.recovery"
-  | "auth.factor.change" | "auth.lock" | "auth.unlock" | "auth.link"
-  | "session.expire" | "session.terminate" | "token.refresh" | "token.reuse" | "token.refused" | "token.revoke"
-  | "authz.denied"
-  | "data.create" | "data.read" | "data.list" | "data.update" | "data.delete" | "data.export" | "data.restrict"
-  | "data.erase" | "data.disclose"
-  | "consent.grant" | "consent.deny" | "consent.withdraw" | "notice.published" | "notice.shown" | "notice.sent"
-  | "purpose.denied" | "objection.received"
-  | "request.open" | "request.update" | "request.close"
-  | "guardian.verify"
-  | "breach.notice.sent"
-  | "role.assign" | "role.revoke" | "config.change"
-  | "log.pipeline.gap";
+import type { EventType } from "../shared-bindings.mjs";
+/** The closed eventType list (conventions.md, owner 13), declared once in ../shared-bindings.d.mts. */
+export type { EventType };
 export type ActorType = "user" | "staff" | "service" | "system";
-export type Flow = "signin" | "sso" | "mfa" | "stepup" | "recovery" | "refresh";
+export type Flow = "signin" | "sso" | "mfa" | "stepup" | "recovery" | "refresh" | "identity-check";
 /** The fixed list (owner 14). 12's sign-in `failureCategory` is always one of these. */
 export type FailureCategory =
   | "bad_credential" | "unknown_account" | "account_locked" | "captcha_required" | "bad_otp" | "expired_otp" | "bad_second_factor"
-  | "reset_refused" | "token_refused" | "sso_failed" | "forbidden" | "rate_limited" | "write_failed" | "invalid_input";
+  | "reset_refused" | "token_refused" | "sso_failed" | "forbidden" | "rate_limited" | "write_failed" | "invalid_input"
+  | "identity_unverified";
 export type RefusalCategory = "rate_limited" | "invalid_input";
 export type Scope = "identity" | "identity+refusals" | "all";
 export type Successes = "all" | "after-failures";
@@ -32,6 +21,7 @@ export type WriteStatus = "written" | "buffered" | "lost";
 
 export declare const FLOWS: Readonly<{
   signin: "auth.signin"; sso: "auth.signin"; mfa: "auth.mfa"; stepup: "auth.stepup"; recovery: "auth.recovery"; refresh: "token.refresh";
+  "identity-check": "request.update";
 }>;
 export declare const FAILURE_CATEGORIES: readonly FailureCategory[];
 export declare const REFUSAL_CATEGORIES: readonly RefusalCategory[];
@@ -41,6 +31,9 @@ export declare const IDENTIFIER_MODES: readonly IdentifierMode[];
 export declare const WRITE_FAILURE_MODES: readonly WriteFailureMode[];
 export declare const DEFAULT_CHANNELS: readonly string[];
 export declare const LIMITS: Readonly<{ identifier: number; userAgent: number; minKeyBytes: number }>;
+/** The outcome a category is recorded with: `denied` for account_locked, rate_limited, captcha_required; else `failure`. */
+export declare function outcomeFor(category: "account_locked" | "rate_limited" | "captcha_required"): "denied";
+export declare function outcomeFor(category: FailureCategory): "failure" | "denied";
 
 export declare class AttemptError extends Error {
   constructor(status: number, code: string, message: string);
@@ -75,6 +68,7 @@ export interface AttemptEvent {
   priorFailures?: number;
   identifierHash?: string;
   userAgent?: string;
+  rightsRequestId?: string;
 }
 
 /** Durable or in-memory buffer for events the store refused (D4). Never used inside a transaction. */
@@ -86,8 +80,11 @@ export interface EventBuffer {
 }
 export declare function createMemoryEventBuffer(): EventBuffer & { size(): number; peek(): AttemptEvent | undefined };
 
-/** `createAuditRecorder(...)` (13) fits as it is. */
-export interface AuditWriter { write(event: AttemptEvent): Promise<unknown> }
+/** `createAuditRecorder(...)` (13) fits as it is. `write(tx, event)` is used only when `record` gets a `tx`. */
+export interface AuditWriter {
+  write(event: AttemptEvent): Promise<unknown>;
+  write(tx: any, event: AttemptEvent): Promise<unknown>;
+}
 export interface AlertSink { raise(name: string, details?: Record<string, unknown>): unknown }
 export interface RedactionFilter { text(s: string): string }
 /** `auditContext.fromRequest(req, { publicRoute })` or `.forJob(...)` (13) fits as it is. */
@@ -100,12 +97,17 @@ export interface AttemptContext {
 
 export interface AttemptInput {
   flow: Flow;
+  /** For a failure or denial: `outcomeFor(category)`; any other is refused. */
   outcome: "success" | "failure" | "denied";
   /** Required for failure and denied, absent on success. Chosen in code, never from an error message. */
   category?: FailureCategory;
   channel: string;
-  /** The typed identifier. Hashed, never stored (D3). */
+  /** The typed identifier. Hashed, never stored (D3). Not with `tx`: pass `identifierHash` instead. */
   identifier?: string | null;
+  /** 12's result `identifierHash` (the hash it counted on), instead of hashing `identifier` again. */
+  identifierHash?: string;
+  /** `identity-check`: the 31 row the check serves. */
+  rightsRequestId?: string | null;
   /** Only when the account exists (12's result carries it). */
   accountId?: string | null;
   userAgent?: string | null;
@@ -121,7 +123,12 @@ export interface RecordResult {
 }
 
 export interface AttemptRecorder {
-  record(ctx: AttemptContext, attempt: AttemptInput): Promise<RecordResult>;
+  /**
+   * With `tx` (09's `sessionStore.create(..., { onCreated: (tx) => ... })`), the success is written inside that
+   * transaction through `auditRecorder.write(tx, event)`: a failed write throws (13 D2), so there is no session
+   * without its record. Without `tx`, a store outage follows D4.
+   */
+  record(ctx: AttemptContext, attempt: AttemptInput, options?: { tx?: unknown }): Promise<RecordResult>;
   recordRefusal(ctx: AttemptContext, input: {
     eventType: EventType; resourceType: string; resourceId?: string | null; subjectId?: string | null; category: RefusalCategory;
   }): Promise<{ status: WriteStatus | "skipped" }>;
@@ -145,5 +152,7 @@ export declare function createAttemptRecorder(
     onWriteFailure?: WriteFailureMode;
     maxBuffer?: number;
     channels?: readonly string[];
+    /** The actor of a signed-out `identity-check` failure: 31's serviceActorId. Default "rights-desk". */
+    deskActorId?: string;
   },
 ): AttemptRecorder;

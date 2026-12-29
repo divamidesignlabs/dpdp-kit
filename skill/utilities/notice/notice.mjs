@@ -278,12 +278,19 @@ export function createNoticeRegistry(deps, options) {
   }
 
   /** Check the pinned hash before anything is shown or cited (R18). A mismatch alerts and refuses. */
-  async function verified(stored, lang) {
+  /** Raise notice-tampered for an error from `verified(..., { alert: false })`, once its transaction has ended. */
+  async function alertTampered(error) {
+    if (error?.tampered) await alertSink.raise("notice-tampered", { ...error.tampered, at: clockSource.now().toISOString() });
+  }
+
+  async function verified(stored, lang, { alert = true } = {}) {
     const v = stored.variants?.[lang];
     const ok = v && v.document?.version === stored.version && v.document?.language === lang && hashDocument(v.document) === v.hash;
     if (!ok) {
-      await alertSink.raise("notice-tampered", { version: stored.version, language: lang, at: clockSource.now().toISOString() });
-      throw new NoticeError(500, "notice_integrity", "the stored privacy notice failed its integrity check");
+      const error = Object.assign(new NoticeError(500, "notice_integrity", "the stored privacy notice failed its integrity check"),
+        { tampered: { version: stored.version, language: lang } });
+      if (alert) await alertTampered(error);                                // inside a transaction: alert: false, raised after it
+      throw error;
     }
     return { version: stored.version, hash: v.hash, language: lang, publishedAt: stored.publishedAt, document: v.document,
       languages: Object.keys(stored.variants), provisional: stored.provisional === true, ...(stored.legacy ? { legacy: true } : {}) };
@@ -369,6 +376,8 @@ export function createNoticeRegistry(deps, options) {
     if (problems.length) throw new NoticeError(400, "notice_incomplete", "the notice is missing required items", uniq(problems));
 
     const provisional = facts.purposes.some((p) => p.data.some((d) => d.retention?.provisional));
+    // Inside the transaction only the adapter and auditRecorder.write(tx) run (rule 9): a tampered previous version
+    // is alerted after the transaction has rolled back, never from inside it.
     return adapter.transaction(async (tx) => {
       const prev = await adapter.latest(tx);
       const seq = (prev?.seq ?? 0) + 1;
@@ -379,7 +388,7 @@ export function createNoticeRegistry(deps, options) {
         const document = { version, language: l, publishedAt, fullNoticeHref: links.notice, ...r, contact };
         variants[l] = { document, hash: hashDocument(document) };
       }
-      const prevDoc = prev ? (await verified(prev, prev.variants[fallback] ? fallback : Object.keys(prev.variants)[0])).document : null;
+      const prevDoc = prev ? (await verified(prev, prev.variants[fallback] ? fallback : Object.keys(prev.variants)[0], { alert: false })).document : null;
       const material = !prevDoc || materialChange === "any" || prev.legacy === true ||
         canonicalJson(factKeys(prevDoc, { named })) !== canonicalJson(factKeys(variants[fallback].document, { named }));   // D5
       const missingSummary = Object.keys(variants).filter((l) => prevDoc && material && !variants[l].document.changeSummary);
@@ -393,7 +402,7 @@ export function createNoticeRegistry(deps, options) {
       });
       return { version, publishedAt, material, provisional,
         hashes: Object.fromEntries(Object.entries(variants).map(([l, v]) => [l, v.hash])) };
-    });
+    }).catch(async (error) => { await alertTampered(error); throw error; });
   }
 
   /**

@@ -49,6 +49,9 @@ they are set up too.
 | `html(nonce)` sends `script-src 'nonce-…' 'strict-dynamic'; object-src 'none'; base-uri 'none'; frame-ancestors …; report-uri …; report-to csp`; a malformed nonce is refused; `checkCsp` lists what a policy lacks (use it on captured headers) | R15 | T18 |
 | D3: report-only needs `reportOnlyUntil`; from then it enforces and raises `csp-report-only-expired` once. Report-only with no end **enforces**, sets `provisional: true` and raises `csp-report-only-without-end`: it never runs report-only indefinitely and never refuses to start | R16 | T20 |
 | `csrfGuard.verify` refuses (403) an unsafe method unless the `Origin` (else `Referer`) is in the exact allow list **and**, by default, the session's token is in `x-csrf-token` or `_csrf`, compared in constant time. No origin at all, `Origin: null`, a repeated header or a look-alike host fails. Unknown methods count as unsafe | R17 | T21 |
+| With no session yet (`session` null or undefined: sign-in, sign-up, a signed-out form) the synchroniser guard checks the origin alone (`noSession: "origin"`, default); `noSession: "refuse"` demands a token there too. A session object without a token is still refused (`csrf_no_session_token`) | R17 | T21 |
+| `exempt: [{ method, path, reason }]` lists signed server-to-server routes (`:name` matches one segment); each is written to `eventLogger.warn("csrf exemption", ...)` at start-up, and a request there skips the CSRF check. The route's own signature is still the host's to check. A malformed entry, or exemptions with no `eventLogger`, stop start-up | R17 | T21 |
+| `issue(session)` returns the session's token or a new one; it sets it on a session object that is not frozen, and leaves 09's frozen `check` view alone (store the returned token with `sessionStore.setCsrfToken`) | R17 | T21 |
 | Each refusal is an `authz.denied` record (outcome `denied`, `resourceType: "endpoint"`, `failureCategory: csrf_*`, `purposeId: securityPurposeId`) through `auditRecorder`, also for `anonymous` on a public route (13 accepts a `csrf_*` denial there and does not alert); with no actor at all (`system` / `unattributed`), or if the audit write fails, it goes to `eventLogger` instead and the request is still refused | R17, R20 | T21, T25 |
 | `createOriginPolicy(...).cors(origin)` never reflects an origin outside the list and never sends credentials for one; `*`, `null` and origins with a path are refused at start-up | R18 | T23 |
 | `toHttp` never copies an error's message, stack, SQL or driver text: unknown errors are a generic 500; a 4xx from any utility keeps its status and a safe code with a generic message; only schema field names are echoed | R19 | T24 |
@@ -76,8 +79,11 @@ const ALLOWED_ORIGINS = ["https://app.example.in"];
 export const securityHeaders = createSecurityHeaders({ alertSink, clockSource }, {
   reportUri: "/csp-reports", mode: "report-only", reportOnlyUntil: "2027-03-01T00:00:00Z",   // D3: the date is the team's
 });
-export const csrfGuard = createCsrfGuard({ auditRecorder, eventLogger },
-  { allowedOrigins: ALLOWED_ORIGINS, securityPurposeId: "security-monitoring" });           // D4; purpose in purposeRegister
+export const csrfGuard = createCsrfGuard({ auditRecorder, eventLogger }, {
+  allowedOrigins: ALLOWED_ORIGINS, securityPurposeId: "security-monitoring",                // D4; purpose in purposeRegister
+  // noSession: "origin" (default): sign-in and sign-up, with no session yet, need an allowed Origin only.
+  exempt: [{ method: "POST", path: "/api/consent-manager/consents", reason: "HMAC-signed by the Consent Manager (02 D7); no cookie" }],
+});                                                                                          // each exemption is logged at start-up
 export const corsPolicy = createOriginPolicy(ALLOWED_ORIGINS);
 await checkSanitizer({ htmlSanitizer, alertSink });                                           // refuses start-up if unsafe
 
@@ -90,9 +96,11 @@ export function webguard(app) {
     res.set(corsPolicy.cors(req.headers.origin, { credentials: true }));
     next();
   });
-  // after the session middleware and a body parser configured with the same limits:
+  // after 09's requireSession-style middleware (req.session = the sessionGuard.check view, or undefined when signed
+  // out) and a body parser configured with the same limits. Works as written for sign-in and sign-up: with no session
+  // the origin is checked alone; with one, the origin and the token 09 stored (session.csrfToken).
   app.use(async (req, res, next) => {
-    const ctx = auditContext.fromRequest(req);                      // actor from the server session, never the body
+    const ctx = auditContext.fromRequest(req, { publicRoute: !req.session });   // actor from the server session, never the body
     try { await csrfGuard.verify(req, req.session, ctx); next(); }
     catch (error) { const { status, body } = toHttp(error); res.status(status).set(securityHeaders.json()).json(body); }
   });
@@ -108,9 +116,15 @@ export async function onError(error, req, res, _next) {
 ```
 
 **HTML pages:** `res.set(securityHeaders.html(res.locals.nonce))` on every page, error page and redirect.
-**Sign-in and privilege change (06):** call `csrfGuard.issue(req.session, { rotate: true })` after the session ID is
-renewed. **Single-page apps:** a `GET /api/csrf` route returns `{ token: csrfGuard.issue(req.session) }`; the client
-sends it in `x-csrf-token`. **Forms:** render `csrfGuard.issue(req.session)` into a hidden `_csrf` field.
+
+**Where the token lives: 09's session row.** `sessionStore.setCsrfToken(sessionId, token, ctx?)` stores it and
+`sessionGuard.check` returns it as `csrfToken`, so `csrfGuard.verify(req, session)` reads it from the view.
+**Sign-in and privilege change (06): rotate** — a new session starts with no token, so issue and store a fresh one
+right after `sessionStore.create`: `await sessionStore.setCsrfToken(created.sessionId, csrfGuard.issue({}, { rotate:
+true }))` (`session/README.md`, `startSession`). **Single-page apps:** a `GET /api/csrf` route returns the stored token,
+or issues and stores one: `const token = csrfGuard.issue({ csrfToken: req.session.csrfToken }); if (token !==
+req.session.csrfToken) await sessionStore.setCsrfToken(sid, token)`; the client sends it in `x-csrf-token`.
+**Forms:** render the same token into a hidden `_csrf` field.
 
 ### Queries
 
@@ -145,7 +159,8 @@ scalar, so `{ "$ne": null }` never reaches the driver.
 | What | Where | Fields |
 |---|---|---|
 | CSRF refusal with a signed-in actor | `auditRecorder.write` | `authz.denied`, outcome `denied`, `resourceType: "endpoint"`, `failureCategory` one of `csrf_origin`, `csrf_origin_missing`, `csrf_no_session_token`, `csrf_token_missing`, `csrf_token_mismatch`, `purposeId`, `requestId`, `sourceAddress` |
-| CSRF refusal with no session, or audit store down | `eventLogger.warn` / `.error` | the same category, actor fields from `auditContext` |
+| CSRF refusal with no actor at all, or audit store down | `eventLogger.warn` / `.error` | the same category, actor fields from `auditContext` |
+| Each `exempt` entry, at start-up | `eventLogger.warn("csrf exemption", { method, path, reason })` | the exemptions register (D6) |
 | Rejected input (400) | `eventLogger.warn("request rejected", ...)` via `logRejection` | `outcome`, `failureCategory`, `status`, `actorId`, `actorType`, `requestId`, `sourceAddress`, `problems: [{ field, reason }]` |
 
 The closed event list has no type for rejected input, so rejections go to `eventLogger`, not the audit trail
@@ -155,8 +170,9 @@ The closed event list has no type for rejected input, so rejections go to `event
 
 ## No storage
 
-Nothing is stored: there are no tables, so no PostgreSQL or SQLite DDL. The CSRF token lives in the server session
-your session store (09) already keeps (`session.csrfToken`); the audit records go to 13's table.
+Nothing is stored here: there are no tables, so no PostgreSQL or SQLite DDL. The CSRF token is stored by 09 on its
+session row (`csrf_token`, `sessionStore.setCsrfToken`; `session/README.md`, "Table"); the audit records go to 13's
+table.
 
 ## TypeScript
 

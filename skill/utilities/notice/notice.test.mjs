@@ -83,11 +83,12 @@ const SCHEDULE = [
   { classId: "contact.phone", retainDays: null, owner: "DPO" },
 ];
 
-function setup({ files = registerFiles(), adapter = createMemoryAdapter(), options = {}, contact, schedule = SCHEDULE } = {}) {
+function setup({ files = registerFiles(), adapter = createMemoryAdapter(), options = {}, contact, schedule = SCHEDULE, sharedConnection = false } = {}) {
   const alerts = [];
   const sent = [];
   const clockSource = { now: () => new Date("2026-12-28T10:00:00.000Z") };
-  const alertSink = { raise: async (name, details) => { alerts.push({ name, ...details }); } };
+  // sharedConnection: an alert sink that writes to the app's single database connection (it queues there)
+  const alertSink = { raise: async (name, details) => { if (sharedConnection) await adapter.transaction(async () => {}); alerts.push({ name, ...details }); } };
   const registers = loadRegisters(files);
   const auditAdapter = createAuditAdapter();
   const auditRecorder = createAuditRecorder({ adapter: auditAdapter, clockSource, alertSink });     // defaults
@@ -363,6 +364,16 @@ test("T15 a published version cannot be changed; its pinned hash is checked on e
   assert.equal(a.alerts.at(-1).reason, "consent_hash_mismatch");
   assert.notEqual(canonicalJson({ b: 1, a: 2 }), JSON.stringify({ b: 1, a: 2 }));
   assert.equal(canonicalJson({ b: 1, a: 2 }), canonicalJson({ a: 2, b: 1 }));
+});
+
+test("T15 a tampered previous version stops a publish; the alert is raised after the transaction (one shared connection: no deadlock)", async () => {
+  const within = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("no answer within 2 s: deadlock?")), 2000).unref())]);
+  const a = setup({ sharedConnection: true });
+  await a.noticeRegistry.publish("ed1", both());
+  a.adapter._tamper("1", "en", (d) => { d.purposes[0].purpose = "edited in place"; });
+  await rejectsWith(within(a.noticeRegistry.publish("ed1", both())), 500, "notice_integrity");
+  assert.deepEqual(a.alerts.filter((x) => x.name === "notice-tampered").map((x) => [x.version, x.language]), [["1", "en"]]);
+  assert.equal(a.records("notice.published").length, 1, "nothing published over a tampered version");
 });
 
 test("T17 only the editor role publishes; a refusal is 403 with an authz.denied record, a publish writes notice.published", async () => {

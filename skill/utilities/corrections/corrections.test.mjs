@@ -65,7 +65,7 @@ const SEED = { main: { u1: { displayName: "Asha K", email: "asha@old.example", g
   "search-index": { u1: { displayName: "Asha K" } } };
 
 function app({ storeOptions = {}, options = {}, verifierOk = true, limitRefused = false, failRecipients = [], unconfirmed = [], disclosures,
-  realRegister = false } = {}) {
+  realRegister = false, sharedConnection = false } = {}) {
   const alerts = [], sent = [], register = [], erasures = [], verifications = [], corrected = [];
   const clockSource = { now: () => new Date("2026-12-28T10:00:00.000Z") };
   const alertSink = { raise: async (name, details) => { alerts.push({ name, ...details }); } };
@@ -116,7 +116,11 @@ function app({ storeOptions = {}, options = {}, verifierOk = true, limitRefused 
     requestRegister,
     notifier: { send: async (subjectId, templateId, data) => { sent.push({ subjectId, templateId, ...data }); } },
     contactSource,
-    secretStore: { read: async (name) => (name === KEY_ID ? "ab".repeat(32) : undefined) },
+    secretStore: { read: async (name) => {
+      // sharedConnection: a secret store whose own lookup uses the app's single database connection (it queues there)
+      if (sharedConnection) await correctionStore.transaction(async () => {});
+      return name === KEY_ID ? "ab".repeat(32) : undefined;
+    } },
     rateLimiter: { consume: async () => ({ allowed: !limitRefused, ...(limitRefused ? { retryAfterSeconds: 3600 } : {}) }) },
     recipientRegister: registers.recipientRegister,
     processorNotifier: { correct: async (recipientId, notice) => {          // { confirmed, ref? }; throws only for transport
@@ -290,6 +294,15 @@ test("T11 a history entry holds request, field, encrypted old and new values, ke
   const none = app({ options: { historyValues: "none" } });                     // D6 option: names and times only
   await none.submit(self(), change("displayName", "Asha"));
   assert.deepEqual((await none.correctionStore.history("u1")).map((e) => [e.oldValue, e.newValue, e.keyId]), [[null, null, null]]);
+});
+
+test("T12 secretStore is read before the store transaction opens, never inside it (one shared connection: no deadlock)", async () => {
+  const within = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("no answer within 2 s: deadlock?")), 2000).unref())]);
+  const a = app({ sharedConnection: true });
+  assert.equal((await within(a.submit(self(), change("displayName", "Asha Kumar")))).status, 200);   // direct: history keys
+  await within(a.submit(self(), change("email", "asha@new.example")));                               // review: sealed values
+  assert.equal((await within(a.review(reviewer("r1"), "rr-1", { decision: "approve" }))).body.outcome, "fulfilled");
+  assert.deepEqual([a.correctionStore.value("main", "u1", "displayName"), a.correctionStore.value("main", "u1", "email")], ["Asha Kumar", "asha@new.example"]);
 });
 
 test("T12 a failure leaves the value and the history unchanged: history write fails, audit write fails", async () => {

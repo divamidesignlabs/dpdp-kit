@@ -297,6 +297,22 @@ test("T14 each processor for the purpose is told with a notice id and its confir
   assert.equal(t.stops[0].noticeId, String(task.id));
 });
 
+test("T12 the guard, registers, processorNotifier, notifier and 31 run outside the consent transaction (one shared connection: no deadlock)", async () => {
+  const within = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("no answer within 2 s: deadlock?")), 2000).unref())]);
+  const t = setup();
+  await allGranted(t);
+  const onConnection = () => t.consentAdapter.transaction(async () => {});            // bindings that use the same connection
+  const guardRequire = t.authorizationGuard.require;
+  t.authorizationGuard.require = async (...args) => { await onConnection(); return guardRequire(...args); };
+  const stop = t.processorNotifier.stop;
+  t.processorNotifier.stop = async (...args) => { await onConnection(); return stop(...args); };
+  const send = t.notifier.send;
+  t.notifier.send = async (...args) => { await onConnection(); return send(...args); };
+  const res = await within(t.w.withdraw(me(), { purposeId: "product-analytics" }));
+  assert.deepEqual(res.body.processors, { told: 1, confirmed: 1, open: 0 });
+  assert.equal(await t.consentStore.hasConsent("u1", "product-analytics", "any"), false);
+});
+
 test("T15 a failed or unconfirmed processor notice alerts, stays open, is retried, and closes on confirmation", async () => {
   const t = setup({ processor: { mailer: "throw", "analytics-co": "unconfirmed" } });
   await allGranted(t);

@@ -278,14 +278,18 @@ export function createCorrections(deps, options = {}) {
   };
   const audit = (tx, e) => auditRecorder.write(tx, { purposeId, ...e });
 
+  /** History keys for `fields`, read from secretStore BEFORE a transaction opens (never inside it: rule 9). */
+  const historyKeys = (fields) => (historyValues === "encrypted" ? keys(fields.map((f) => rules.get(f).keyId)) : null);
+
   /**
    * Value, every inventory copy, history and the data.update event in the caller's transaction (R11, R12, R13). A field
    * the app cannot edit (D2, `editable: false`) is corrected at the source by its owner: it gets a history entry, and
-   * no write and no data.update field here. Returns the fields corrected at the source.
+   * no write and no data.update field here. Returns the fields corrected at the source. `k`: the history keys,
+   * already read (`historyKeys`), so nothing but the store and the recorder runs inside the transaction.
    */
-  async function writeChanges(tx, { subjectId, requestId, items, requesterId, requesterType, reviewerIds, reason, actorId, actorType, trace }) {
+  async function writeChanges(tx, { subjectId, requestId, items, requesterId, requesterType, reviewerIds, reason, actorId, actorType, trace, k }) {
     const at = now();
-    const k = historyValues === "encrypted" ? await keys(items.map((i) => rules.get(i.field).keyId)) : null;
+    if (historyValues === "encrypted" && items.some((i) => !k?.has(rules.get(i.field).keyId))) throw new Error("history keys must be read before the transaction");
     const atSource = [];
     for (const it of items) {
       const rule = rules.get(it.field);
@@ -395,7 +399,10 @@ export function createCorrections(deps, options = {}) {
     const who = { subjectId, requestId, requesterId: actorId, requesterType: actorType, reason, actorId, actorType, trace };
     const contact = await contactSource.current();
 
-    if (direct.length) await store.transaction((tx) => writeChanges(tx, { ...who, items: direct, reviewerIds: [] }));
+    if (direct.length) {
+      const k = await historyKeys(direct.map((c) => c.field));
+      await store.transaction((tx) => writeChanges(tx, { ...who, items: direct, reviewerIds: [], k }));
+    }
     if (review.length) {
       const k = await keys(review.map((c) => rules.get(c.field).keyId));
       await store.transaction((tx) => store.insertPending(tx, {
@@ -429,8 +436,14 @@ export function createCorrections(deps, options = {}) {
     const choice = parseDecision(body);
     const reviewerId = session.actorId;
 
+    // Keys come from secretStore, another binding: read them before the transaction (rule 9). A pending row's changes
+    // never change after it is stored, so the keys read here are the ones needed inside.
+    const seen = typeof requestId === "string" ? await store.getPending(requestId) : null;
+    if (!seen) throw refuse(404, "not_found", "no such correction request");
+    const sealedKeys = choice.approve ? await keys(seen.changes.map((c) => c.keyId)) : new Map();   // a decline opens nothing
+    const histKeys = choice.approve ? await historyKeys(seen.changes.map((c) => c.field)) : null;
     const result = await store.transaction(async (tx) => {
-      const p = typeof requestId === "string" ? await store.getPending(requestId, tx) : null;
+      const p = await store.getPending(requestId, tx);
       if (!p) throw refuse(404, "not_found", "no such correction request");
       if (p.status !== "pending") throw refuse(409, "already_decided", "this request has already been decided");
       if (reviewerId === p.requesterId || reviewerId === p.subjectId) throw refuse(403, "self_review", "a reviewer cannot decide their own request");   // R10
@@ -449,9 +462,9 @@ export function createCorrections(deps, options = {}) {
       const toApply = p.changes.filter((c) => !declined[c.field]);
       let atSource = [];
       if (toApply.length) {
-        const k = await keys(toApply.map((c) => c.keyId));
-        const items = toApply.map((c) => ({ field: c.field, kind: c.kind, value: open(k.get(c.keyId), c.value, aadOf(p.subjectId, c.field, requestId)) }));
-        atSource = await writeChanges(tx, { subjectId: p.subjectId, requestId, items, requesterId: p.requesterId, requesterType: p.requesterType,
+        if (toApply.some((c) => !sealedKeys.has(c.keyId))) throw new Error("the pending row changed its keys");
+        const items = toApply.map((c) => ({ field: c.field, kind: c.kind, value: open(sealedKeys.get(c.keyId), c.value, aadOf(p.subjectId, c.field, requestId)) }));
+        atSource = await writeChanges(tx, { k: histKeys, subjectId: p.subjectId, requestId, items, requesterId: p.requesterId, requesterType: p.requesterType,
           reviewerIds: approvers, reason: p.reason, actorId: reviewerId, actorType, trace });
       }
       const status = !toApply.length ? "declined" : toApply.length < fields.length ? "partly_applied" : "applied";

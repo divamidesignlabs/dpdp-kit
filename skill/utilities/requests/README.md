@@ -42,6 +42,10 @@ out submodules, copy the code files into the project instead, and record that in
 ```js
 // server/src/dpdp/requests.js (or .ts)
 import { createRequestRegister, toHttp } from "../../../dpdp-kit/skill/utilities/requests/requests.mjs";
+import { tooManyRequests } from "../../../dpdp-kit/skill/utilities/ratelimit/ratelimit.mjs";
+import { outcomeFor } from "../../../dpdp-kit/skill/utilities/attempts/attempts.mjs";
+import { authThrottle } from "./ratelimit.js";                // 12's flows (ratelimit/README.md)
+import { attempts } from "./attempts.js";                     // 14's recorder (attempts/README.md)
 // Bound helpers from .dpdp-kit/project-bindings.md:
 import { clockSource, auditRecorder, auditContext, alertSink, identityVerifier, contactSource, nominationStore,
          purposeRegister, rateLimiter, notifier } from "./bindings.js";
@@ -61,7 +65,11 @@ app.post("/api/rights-requests", async (req, res) => {
     const ctx = auditContext.fromRequest(req, { publicRoute: true });          // no session: actorId "anonymous"
     const subjectId = ctx.actorId === "anonymous" ? null : ctx.actorId;        // from the server session, never the body
     const limit = await rateLimiter.consume("rights-request", subjectId ?? ctx.sourceAddress);   // numbers: 12
-    if (limit.allowed === false) return res.status(429).json({ error: "too_many_requests", retryAfterSeconds: limit.retryAfterSeconds });
+    if (limit.allowed === false) {
+      await attempts.recordRefusal(ctx, { eventType: "request.open", resourceType: "request", category: "rate_limited" });   // 14
+      const t = tooManyRequests(limit.retryAfterSeconds ?? 1, clockSource.now());            // 12: Retry-After and retryAt
+      return res.status(t.status).set(t.headers).json(t.body);
+    }
     const requestId = await requestRegister.open(
       { type: req.body.type, subjectId, channel: subjectId ? "in-app" : "web-form", idempotencyKey: req.body.formToken }, ctx,
       { onVerified: routeVerified });                                          // a session-level request is verified now: route it
@@ -79,13 +87,12 @@ app.post("/api/rights-requests", async (req, res) => {
 `../shared-bindings.d.mts`). A signed-out request is counted by `ctx.sourceAddress` (an IPv6 address by its /64).
 When `clientAddressResolver` finds no usable address, `ctx.sourceAddress` is null and `consume` throws 400
 (`rate_key_missing`), which `toHttp` passes through: such a request is refused, never counted in one shared bucket.
-To record the 429 as well, call 14's `attempts.recordRefusal(ctx, { eventType: "request.open", resourceType:
-"request", category: "rate_limited" })`; 13 accepts it as `anonymous` on this public route.
+The 429 is recorded by 14's `attempts.recordRefusal` (above); 13 accepts it as `anonymous` on this public route.
 
 The other steps, in order:
 
 ```js
-// The person's proof (an OTP she typed) is from the body; the session only from the server. Neither is stored.
+// The identity check: see "Identity checks" below for the signed-out OTP route with 12 and 14.
 await requestRegister.verify(requestId, { otp: req.body.otp }, ctx, { session: req.session, onVerified: routeVerified });
 await requestRegister.update(requestId, { handlerId: staffId }, ctx);
 // 17, 18 and 19 then call, with their own context (a job: auditContext.forJob(...)):
@@ -94,6 +101,42 @@ await requestRegister.close(requestId, "partly_fulfilled", { reasonCode: "retent
 // Reply, with the contact and, for a grievance, the Board line:
 await notifier.send(subjectId, "request-reply", await requestRegister.reply(requestId));
 ```
+
+### Identity checks (R08, with 12 and 14)
+
+`identityVerifier` issues and checks the code; 31 never sees a code it could compare. 12 still limits the checks
+(12 R13: a code is void after 5 checks or 5 minutes, counted per identifier across codes and per code), and 14
+records the failures (14 R01). So the verify route calls 12's `otpVerify` **without** a `check` before 31's `verify`:
+
+```js
+// Signed-out verify of a rights request. The body gives the typed email and the code; the session only the server.
+app.post("/api/rights-requests/:id/verify", async (req, res) => {
+  const ctx = auditContext.fromRequest(req, { publicRoute: true });
+  const requestId = String(req.params.id);
+  try {
+    // 12: count this check per identifier (across codes) and per code (the row); a void code is refused before 31 runs
+    const t = await authThrottle.otpVerify(req, { identifier: String(req.body.email ?? ""), codeRef: requestId });
+    if (!t.ok) {                                                // 14: bad_otp (void) or expired_otp, as an identity-check
+      await attempts.record(ctx, { flow: "identity-check", channel: "web", identifierHash: t.identifierHash, rightsRequestId: requestId,
+        outcome: outcomeFor(t.failureCategory), category: t.failureCategory });
+      return res.status(t.status).set(t.headers).json(t.body);
+    }
+    // 31: identityVerifier checks the code at the D4 strength. A refusal is 403 identity_unverified, already recorded
+    // by 31 (request.update, failure): do not record it again through 14.
+    const row = await requestRegister.verify(requestId, { otp: req.body.code, email: req.body.email }, ctx,
+      { session: req.session, onVerified: routeVerified });
+    res.json({ requestId: row.requestId, verified: true });
+  } catch (error) {
+    const { status, body } = toHttp(error);
+    res.status(status).json(body);
+  }
+});
+```
+
+`otpVerify` without `check` returns `{ ok: true, checked: false }`: counted, now run the check. It does not reset the
+count on a pass (12 cannot see the verifier's answer); the 15-minute window does. When the verifier tells you the code
+has expired before 31 runs, record `expired_otp` the same way. A step-up with a password (signed in, no typed
+identifier) is not an OTP: 31's `verify` records its failure.
 
 ### Routing (R12)
 
