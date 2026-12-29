@@ -396,7 +396,8 @@ function app2({ breachSubjects = ["u1", "c1"] } = {}) {
   const purposeCheck = createPurposeCheck({ flowPurposeMap, purposeRegister: registers.purposeRegister,
     recipientRegister: registers.recipientRegister, consentStore, objectionRegister: objections, subjectProfile, authorizationGuard,
     auditRecorder, alertSink, clockSource, disclosureLog }, { securityPurposeId: SECURITY });   // 04, defaults
-  const withdrawal = createWithdrawal({ consentStore, auditRecorder, authorizationGuard, clockSource, recipientRegister: registers.recipientRegister,
+  // 03 takes the same wrapped guard as 02: a guardian withdraws for her ward with the permission she gave it under (R02, R07).
+  const withdrawal = createWithdrawal({ consentStore, auditRecorder, authorizationGuard: consentGuard, clockSource, recipientRegister: registers.recipientRegister,
     processorNotifier, erasureQueue, purposeRegister: registers.purposeRegister, alertSink, adapter: createWithdrawalAdapter(), requestRegister,
     notifier }, { confirmWithinHours: 72 });
   const correctionStore = createMemoryCorrectionStore({ primary: "postgres-main",
@@ -775,6 +776,31 @@ test("batch 4: a parent with no 07 role consents for her child c1 through 32's g
   assert.deepEqual([row.guardianSubjectId, row.verificationMethod, row.verificationRef, row.actorId, row.proxy], ["p1", "held_details", "kyc-p1", "p1", true]);
   assert.equal(await a.consentStore.latest("c2", "course-offers", "email"), null);
   assert.deepEqual(a.records("guardian.verify").map((r) => [r.actorId, r.subjectId, r.outcome, r.purposeId]), [["p1", "c1", "success", DUTIES], ["p1", "c2", "failure", DUTIES]]);
+  assert.deepEqual(a.alerts, []);
+});
+
+test("scan fix: the parent who consented for c1 withdraws it with 32's guardianVerifier result; not for c2; a plain proxy is refused", async () => {
+  const a = app2();
+  await a.noticeRegistry.publish("ed1", { en: NOTICE_TEXT }, { requestId: "req-ed1" });
+  const parent = a.ctxOf("p1", "user");
+  const notice = await a.noticeRegistry.current("en");
+  const shown = { ...asSession(parent, "c1"), language: "en" };
+  Object.assign(shown, await a.noticeRegistry.markShown(shown, { version: notice.version, hash: notice.hash }));
+  const verified = await a.guardian.guardianVerifier.verify(parent, { subjectId: "c1", method: "held_details" });
+  await a.consent.capture(shown, { choices: [{ purposeId: "course-offers", channel: "email", state: "granted" }] }, { guardian: verified });
+  const item = { purposeId: "course-offers", channel: "email" };
+  await assert.rejects(a.withdrawal.withdraw(asSession(parent, "c2"), item, { guardian: verified }), (e) => e.status === 404);   // not her ward: 07
+  const other = a.ctxOf("u1", "user");
+  await assert.rejects(a.withdrawal.withdraw(asSession(other, "c1"), item), (e) => e.status === 404);      // a plain proxy: 07 refuses, out of scope
+  await assert.rejects(a.withdrawal.withdraw(asSession(parent, "c1"), item, { guardian: { ...verified, subjectId: "c2" } }),
+    (e) => e.status === 403 && e.code === "guardian_mismatch");                                     // a result made for another child
+  const res = await a.withdrawal.withdraw(asSession(parent, "c1"), item, { guardian: verified });
+  assert.equal(res.status, 201);
+  const row = await a.consentStore.latest("c1", "course-offers", "email");
+  assert.deepEqual([row.state, row.actorId, row.proxy, row.guardianSubjectId, row.verificationMethod, row.verificationRef],
+    ["withdrawn", "p1", true, "p1", "held_details", "kyc-p1"]);
+  const rec = a.records("consent.withdraw").find((r) => r.resourceType === "consent");
+  assert.deepEqual([rec.actorId, rec.subjectId, rec.purposeId], ["p1", "c1", "course-offers"]);
   assert.deepEqual(a.alerts, []);
 });
 

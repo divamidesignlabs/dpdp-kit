@@ -197,8 +197,10 @@ test("T07 an access token lives at most 300 s, has typ at+jwt and only the fixed
   assert.throws(() => createTokenIssuer({ ...d, adapter: createMemoryAdapter(), auditRecorder: { write: async () => {} }, clockSource: { now: () => new Date() } },
     { issuer: ISS, signingKey: { name: "token-key", alg: "EdDSA" }, audiences: AUDIENCES, securityPurposeId: SECURITY, accessTokenSeconds: 301 }), /accessTokenSeconds/);
   // the token never outlives the session's absolute limit (09 R10): 8 h for a user
-  d.advance(480 * MIN - 120_000);
-  const late = await d.tokenIssuer.refresh(r.refresh_token, { clientId: "mobile-app", active: true });
+  let cur = r.refresh_token;
+  for (let i = 0; i < 95; i += 1) { d.advance(5 * MIN); cur = (await d.tokenIssuer.refresh(cur, { clientId: "mobile-app", active: true })).refresh_token; }
+  d.advance(3 * MIN);                                           // 478 minutes: two before the absolute limit
+  const late = await d.tokenIssuer.refresh(cur, { clientId: "mobile-app", active: true });
   const lc = parts(late.access_token).claims;
   assert.equal(lc.exp * 1000, T0 + 480 * MIN);
   assert.equal(late.expires_in, 120);
@@ -278,10 +280,11 @@ test("T10 after key rotation a token with the new kid validates on the first req
   const jwks = await rotated.jwks();
   assert.equal(jwks.keys.length, 2);
   assert.ok(jwks.keys.every((k) => !("d" in k)));
+  let n = 0, vt = T0;
   const v2 = createTokenValidator({ keySource: { fetchJwks: async () => { n += 1; return n === 1 ? d.tokenIssuer.jwks() : rotated.jwks(); } },
-    clockSource: { now: () => new Date(T0 + 2 * MIN) }, alertSink: { raise: () => {} } }, { issuer: ISS, audience: "orders-api", algorithms: ["EdDSA"] });
-  let n = 0;
+    clockSource: { now: () => new Date(vt) }, alertSink: { raise: () => {} } }, { issuer: ISS, audience: "orders-api", algorithms: ["EdDSA"] });
   await v2.load();                                              // cached before the rotation
+  vt = T0 + 2 * MIN;                                            // past the one-minute refresh window
   const s = await d.sessionStore.create({ actorId: "u1", actorType: "user" });
   const r2 = await rotated.issue(s.sessionId, { clientId: "mobile-app", audience: "orders-api", scope: "orders:read" });
   assert.notEqual(parts(r2.access_token).header.kid, parts(r1.access_token).header.kid);
@@ -372,8 +375,8 @@ test("T13 a refresh fails after 09's idle or absolute timeout, after logout and 
   const b = await signIn(d);
   cur = b.refresh_token;
   for (let i = 0; i < 95; i += 1) { d.advance(5 * MIN); cur = (await d.tokenIssuer.refresh(cur, { clientId: "mobile-app", active: true })).refresh_token; }
-  d.advance(5 * MIN);                                           // 480 minutes: the absolute limit
-  await refusedGrant(d.tokenIssuer.refresh(cur, { clientId: "mobile-app", active: true }), "session ended");
+  d.advance(5 * MIN);                                           // 480 minutes: the absolute limit, which is also the token's end
+  await refusedGrant(d.tokenIssuer.refresh(cur, { clientId: "mobile-app", active: true }), "expired");
   // logout through the token: 09's session ends (auth.signout) and the family is revoked
   const c = await signIn(d);
   const out = await d.tokenIssuer.revoke(c.refresh_token, ctx);
@@ -426,11 +429,12 @@ test("T15 audit records of sign-in, refresh, reuse and revoke hold no token, cod
   const r = await signIn(d);
   const r2 = await d.tokenIssuer.refresh(r.refresh_token, { clientId: "mobile-app" }, ctx);
   await d.tokenIssuer.refresh(r.refresh_token, { clientId: "mobile-app" }, ctx).catch(() => {});
-  await d.tokenIssuer.revoke(r2.refresh_token, ctx);
+  const r3 = await signIn(d);
+  await d.tokenIssuer.revoke(r3.refresh_token, ctx);
   const all = d.records();
   assert.ok(all.length >= 3);
   const text = JSON.stringify(all);
-  for (const secret of [r.access_token, r.refresh_token, r2.refresh_token, r2.access_token, r.session.sessionId, pem(ED1.privateKey)])
+  for (const secret of [r.access_token, r.refresh_token, r2.refresh_token, r2.access_token, r3.refresh_token, r.session.sessionId, r3.session.sessionId, pem(ED1.privateKey)])
     assert.equal(text.includes(secret), false);
   for (const rec of all) {
     assert.ok(EVENT_TYPES.includes(rec.eventType));

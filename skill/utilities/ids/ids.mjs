@@ -134,7 +134,8 @@ function textHits(text, where, known, scanText) {
   const lower = plain.toLowerCase();
   known.forEach((k, index) => {
     const d = digits(k);
-    if (lower.includes(k.toLowerCase()) || (d.length >= 8 && digits(plain).includes(d))) hits.push({ kind: "known-value", where, index });
+    const tail = d.length > 10 ? d.slice(-10) : d;                            // a phone without its country code
+    if (lower.includes(k.toLowerCase()) || (tail.length >= 8 && digits(plain).includes(tail))) hits.push({ kind: "known-value", where, index });
   });
   if (scanText) for (const h of scanText(plain)) hits.push({ kind: h.kind, where });
   return hits;
@@ -496,10 +497,10 @@ export function createIdentityMap(deps, options = {}) {
     return recipientIds === "same" ? "subject" : `recipient:${recipientId}`;
   }
   /** R18 (D6): the ID one recipient sees for a person; another recipient sees a different one. */
-  const recipientIdFor = (recipientId, subjectId) =>
+  const recipientIdFor = async (recipientId, subjectId) =>
     publicIdFor(recipientNamespace(recipientId), subjectId, { subjectId });
   /** A recipient's ID back to the person, for the owning service (a processor's callback). */
-  const subjectForRecipientId = (recipientId, id) => internalKeyFor(recipientNamespace(recipientId), id);
+  const subjectForRecipientId = async (recipientId, id) => internalKeyFor(recipientNamespace(recipientId), id);
 
   /** R19 (D7): who is behind an ID. 07's guard first; the lookup and its data.read record commit together, or neither. */
   async function whoIs(ctx, namespace, publicId) {

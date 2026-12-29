@@ -20,6 +20,8 @@ export const TASK_KINDS = Object.freeze(["processor", "erasure", "confirmation"]
 export const TASK_UPDATE_FIELDS = Object.freeze(["status", "attempts", "lastAttemptAt", "lastError", "doneAt", "ref"]);
 export const CONFIRMATION_TEMPLATE = "consent-withdrawn-confirmation";
 export const LINK_KEY_NAME = "withdraw-link-hmac-key";
+/** The four fields copied from 32's guardianVerifier result onto the withdrawal record, as 02 does on a grant. */
+export const GUARDIAN_FIELDS = Object.freeze(["guardianSubjectId", "verificationMethod", "verificationRef", "verifiedBy"]);
 export const ALERTS = Object.freeze({ processor: "processor-stop-unconfirmed", handover: "withdrawal-handover-failed" });
 
 // ---- 2. Errors ------------------------------------------------------------------------------------------------
@@ -53,6 +55,18 @@ const jobRef = (job) => {
     throw new Error("erasureQueue.request must return { jobIds, created }");
   return job.jobIds.join(",").slice(0, 512);
 };
+/**
+ * R07: copy only the four guardian fields of a guardianVerifier result (32), the rule of 02's `pickGuardian`: the
+ * verified guardian is the person acting in this session, and the check was made for the person whose consent it is.
+ */
+function pickGuardian(verified, actorId, subjectId) {
+  const out = Object.fromEntries(GUARDIAN_FIELDS.map((f) => [f, verified?.[f]]));
+  if (GUARDIAN_FIELDS.some((f) => typeof out[f] !== "string" || out[f] === ""))
+    throw new WithdrawalError(403, "guardian_unverified", "guardian verification is incomplete");
+  if (out.guardianSubjectId !== actorId || typeof subjectId !== "string" || verified.subjectId !== subjectId)
+    throw new WithdrawalError(403, "guardian_mismatch", "the verified guardian must be the person withdrawing, verified for this person");
+  return out;
+}
 const traceOf = (o) => Object.fromEntries(["requestId", "sourceAddress"].filter((f) => o?.[f] != null).map((f) => [f, o[f]]));
 
 /** Read only `purposeId` and `channel` from the body; everything else is ignored (R02, R09). */
@@ -218,9 +232,13 @@ export function createWithdrawal(deps, options) {
     return trace;
   }
 
-  /** Self; the guardian named on the grant (R07); or staff after an identity check, if D6 allows it (R06). */
-  function checkActor(session, grant, ctx) {
+  /**
+   * Self; a guardian verified now for this person by 32's guardianVerifier (`ctx.guardian`, already checked by
+   * pickGuardian) or named on the grant (R07); or staff after an identity check, if D6 allows it (R06).
+   */
+  function checkActor(session, grant, ctx, guardian) {
     if (session.actorId === session.subjectId) return;
+    if (guardian) return;
     if (grant.guardianSubjectId && grant.guardianSubjectId === session.actorId) return;
     const id = ctx.verifiedIdentity;
     if (allowAssisted && session.actorType === "staff" && id?.verified === true && (id.subjectId ?? session.subjectId) === session.subjectId) return;
@@ -259,7 +277,8 @@ export function createWithdrawal(deps, options) {
   }
 
   async function commit(session, trace, grants, ctx) {
-    grants.forEach((g) => checkActor(session, g, ctx));
+    const guardian = ctx.guardian ? pickGuardian(ctx.guardian, session.actorId, session.subjectId) : null;   // R07
+    grants.forEach((g) => checkActor(session, g, ctx, guardian));
     await checkRightsRequest(session, ctx);
     const at = clockSource.now().toISOString();
     const proxy = session.actorId !== session.subjectId;
@@ -269,7 +288,8 @@ export function createWithdrawal(deps, options) {
       subjectId: session.subjectId, purposeId: g.purposeId, channel: g.channel, state: "withdrawn",
       noticeVersion: g.noticeVersion, noticeHash: g.noticeHash, language: g.language,
       source: "direct", consentManagerId: null, proxy, actorId: session.actorId, actorType: session.actorType,
-      guardianSubjectId: null, verificationMethod: null, verificationRef: null, verifiedBy: null, at,
+      guardianSubjectId: guardian?.guardianSubjectId ?? null, verificationMethod: guardian?.verificationMethod ?? null,
+      verificationRef: guardian?.verificationRef ?? null, verifiedBy: guardian?.verifiedBy ?? null, at,
     }));
     const items = rows.map((r) => ({ purposeId: r.purposeId, channel: r.channel }));
     const batchId = String(idFactory());

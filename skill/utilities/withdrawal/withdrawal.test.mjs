@@ -213,6 +213,32 @@ test("T07 the guardian on the consent row can withdraw it and is recorded as act
   assert.deepEqual([w.state, w.actorId, w.proxy, w.guardianSubjectId], ["withdrawn", "g1", true, null]);
 });
 
+test("T07 a guardian verified by 32 for the person withdraws for her (proxy and guardian recorded); not for another; a plain proxy is refused", async () => {
+  const t = setup({ guard: { require: async () => {} } });                                          // who may act: 32's guard in the host
+  const grantFor = (subjectId) => t.consentStore.append({ subjectId, purposeId: "product-analytics", channel: "any", state: "granted",
+    noticeVersion: "3", noticeHash: "n3hash", language: "en", source: "direct", consentManagerId: null, proxy: false, actorId: subjectId,
+    actorType: "user", at: "2026-12-01T00:00:00.000Z" });                                             // given by the person herself
+  await grantFor("adultA");
+  await grantFor("adultB");
+  const verified = (subjectId) => ({ subjectId, guardianSubjectId: "g1", verificationMethod: "court-order", verificationRef: "ord-7",
+    verifiedBy: "guardianVerifier", extra: "ignored" });                                              // guardianVerifier.verify's result
+  const asG1 = (subjectId) => ({ subjectId, actorId: "g1", actorType: "user" });
+  await rejectsWith(t.w.withdraw(asG1("adultA"), { purposeId: "product-analytics" }), 403, "proxy_not_allowed");   // no verification
+  await rejectsWith(t.w.withdraw(asG1("adultB"), { purposeId: "product-analytics" }, { guardian: verified("adultA") }), 403, "guardian_mismatch");
+  await rejectsWith(t.w.withdraw({ subjectId: "adultA", actorId: "u2", actorType: "user" }, { purposeId: "product-analytics" },
+    { guardian: verified("adultA") }), 403, "guardian_mismatch");                                   // the result names g1, not u2
+  await rejectsWith(t.w.withdraw(asG1("adultA"), { purposeId: "product-analytics" }, { guardian: { ...verified("adultA"), verificationRef: "" } }),
+    403, "guardian_unverified");
+  assert.equal((await t.rows("adultB")).at(-1).state, "granted");
+  const res = await t.w.withdraw(asG1("adultA"), { purposeId: "product-analytics" }, { guardian: verified("adultA") });
+  assert.equal(res.status, 201);
+  const w = (await t.rows("adultA")).at(-1);
+  assert.deepEqual([w.state, w.actorId, w.proxy, w.guardianSubjectId, w.verificationMethod, w.verificationRef, w.verifiedBy],
+    ["withdrawn", "g1", true, "g1", "court-order", "ord-7", "guardianVerifier"]);
+  assert.equal(w.extra, undefined);
+  assert.equal((await t.consentStore.verifyChain()).ok, true);
+});
+
 test("T09 a new withdrawn row is appended with server-set fields; the granted row is unchanged and the chain verifies", async () => {
   const t = setup();
   await grant(t, [["course-offers", "email"]]);

@@ -165,7 +165,7 @@ test("T03 missing, expired and reused tokens are rejected, even when the provide
   assert.equal(await p.verifier.verify("never-minted", "signup"), false);
   const calls = p.fake.calls.length;
   assert.equal(await p.verifier.verify("a".repeat(2049), "signup"), false);                // over 2048 bytes
-  assert.equal(await p.verifier.verify("é".repeat(1100), "signup"), false);                // 1100 characters, 2200 bytes
+  assert.equal(await p.verifier.verify("é".repeat(1000), "signup"), false);                // non-ASCII: not a provider token
   assert.equal(p.fake.calls.length, calls);
 
   s.advance(301_000);                                                                      // records expire with the token

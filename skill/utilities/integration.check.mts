@@ -253,6 +253,12 @@ void (async () => {
   const verified: GuardianVerification = await guardian.guardianVerifier.verify(ctx, { subjectId: "c1", method: "held_details" });
   await consentForChildren.capture({ subjectId: verified.subjectId, actorId: ctx.actorId, actorType: "user", language: "en",
     requestId: ctx.requestId, sourceAddress: ctx.sourceAddress }, {}, { guardian: verified });
+  // 03 R07: the same guardian withdraws it, with the same wrapped guard and 32's result
+  const guardianWithdrawal = createWithdrawal({ consentStore, auditRecorder, authorizationGuard: consentGuard, clockSource,
+    recipientRegister: registers.recipientRegister, processorNotifier, erasureQueue, purposeRegister: registers.purposeRegister, alertSink,
+    adapter: withdrawalMemory(), requestRegister, notifier }, { confirmWithinHours: 72 });
+  await guardianWithdrawal.withdraw({ subjectId: verified.subjectId, actorId: ctx.actorId, actorType: "user", requestId: ctx.requestId,
+    sourceAddress: ctx.sourceAddress }, { purposeId: "course-offers" }, { guardian: verified });
 })();
 
 void createCorrections({

@@ -2,7 +2,8 @@
 // Keep in step with withdrawal.mjs. withdrawal.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
-import type { ProcessorNotifier as SharedProcessorNotifier, ProcessorReceipt, StopNotice } from "../shared-bindings.mjs";
+import type { GuardianFields, GuardianVerification, ProcessorNotifier as SharedProcessorNotifier, ProcessorReceipt, StopNotice } from "../shared-bindings.mjs";
+export type { GuardianFields, GuardianVerification };
 export type { ProcessorReceipt, StopNotice };
 
 export type ActorType = "user" | "staff" | "service";
@@ -17,6 +18,8 @@ export declare const TASK_KINDS: readonly TaskKind[];
 export declare const TASK_UPDATE_FIELDS: readonly (keyof TaskUpdate)[];
 export declare const CONFIRMATION_TEMPLATE: "consent-withdrawn-confirmation";
 export declare const LINK_KEY_NAME: "withdraw-link-hmac-key";
+/** Copied from `ctx.guardian` onto the withdrawal record (R07), as 02 does on a grant. */
+export declare const GUARDIAN_FIELDS: readonly (keyof GuardianFields)[];
 export declare const ALERTS: Readonly<{ processor: "processor-stop-unconfirmed"; handover: "withdrawal-handover-failed" }>;
 /** Erasure task refs that mean nothing was handed to 17; any other ref is 17's job ids, and 17 closes the 31 row. */
 export declare const ERASURE_SKIPPED: readonly ["still-granted", "no-classes"];
@@ -248,6 +251,12 @@ export interface WithdrawalSession {
 export interface WithdrawalContext {
   /** The identityVerifier result for an assisted (staff) withdrawal (D6). */
   verifiedIdentity?: { verified: boolean; subjectId?: string };
+  /**
+   * R07: 32's `guardianVerifier.verify(...)` result when a guardian withdraws for the person (`session.actorId` is the
+   * guardian). It must name the session's actor as `guardianSubjectId` and the session's person as `subjectId`
+   * (403 `guardian_mismatch`), as 02 requires; the record then carries proxy and the four guardian fields.
+   */
+  guardian?: GuardianVerification;
   /**
    * The requestRegister row when the withdrawal came through the rights desk (31). It must be this person's open
    * `withdrawal` row, or the call is refused (409 bad_rights_request); needs `requestRegister`.

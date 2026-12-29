@@ -146,7 +146,7 @@ const purposeCheck = createPurposeCheck({ flowPurposeMap, purposeRegister: regis
   recipientRegister: registers.recipientRegister, consentStore, objectionRegister: objections, subjectProfile,
   authorizationGuard, auditRecorder, alertSink, clockSource, disclosureLog },
   { securityPurposeId: "security-monitoring" });                                    // 04: before every use, writes its one data.read; disclose writes disclosureLog
-const withdrawal = createWithdrawal({ consentStore, auditRecorder, authorizationGuard, clockSource, alertSink,
+const withdrawal = createWithdrawal({ consentStore, auditRecorder, authorizationGuard: consentGuard, clockSource, alertSink,
   purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister, processorNotifier,
   erasureQueue, requestRegister, notifier, adapter: withdrawalAdapter }, { confirmWithinHours: D1_HOURS });   // 03
 const corrections = createCorrections({ correctionFieldRules, correctionStore, authorizationGuard, auditRecorder,
@@ -174,7 +174,8 @@ phone?, address?, isDpo }`. Type `processorNotifier` and `disclosureLog` once wi
 `DisclosureLog` from `shared-bindings.d.mts` and pass the same objects to 03, 04, 17, 18, 19 and 30 (`disclosureLog`
 is 04's `createDisclosureLog`, written by `purposeCheck.disclose`). Consent for a child or guarded adult: run 32's
 `guardianVerifier.verify(ctx, { subjectId, method, proof? })` first and pass its result as `capture(session, body, {
-guardian })`; 02 refuses one made for another person (`guardian_mismatch`). The parent needs no role in 07: 32's
+guardian })`; 02 refuses one made for another person (`guardian_mismatch`). Her withdrawal takes the same result:
+03's `withdraw(session, body, { guardian })`, with 03 given the same wrapped guard. The parent needs no role in 07: 32's
 `guardianConsentGuard` grants `consent:write` on her own ward only. Give every 04 flow permission `event: null`:
 `purposeCheck.check` writes the one `data.read` per use, and a `findInScope` with that permission then adds none. Run
 10's `validateInput` (schema from `fieldAllowList.schemaKeys(name)`) before 05's `bind`. A request opened by any
@@ -213,7 +214,9 @@ the HTTP request ID, and `rightsRequestId` names the 31 row an action serves.
   writes nothing; 10's schema is
   built from 05's API names and runs before 05's `bind`; a breach is opened, approved and sent through the notifier,
   the child's guardian included, and a guardian affected herself gets both notices; and 28's guard refuses a
-  production endpoint.
+  production endpoint. After the full scan: 17 replays an erasure from its `erasureLedger` after the data and the
+  queue tables are restored from before it, through 13's recorder; and a parent withdraws her child's consent with 32's
+  real `guardianVerifier` result, and is refused for another child.
 - `integration.check.mts` is the same wiring in strict TypeScript, with no cast. After changing any `.d.mts`, run:
 
 ```bash

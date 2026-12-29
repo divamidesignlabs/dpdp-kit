@@ -20,12 +20,17 @@ Run the tests: `node --test skill/utilities/withdrawal/withdrawal.test.mjs`
 2. Reads only `purposeId` and `channel` from the body. No channel: every channel of that purpose. No reason field.
 3. Reads the newest record per item from `consentStore.latest`. Nothing granted: **409 `nothing_to_withdraw`**,
    nothing written (R10).
-4. Checks who is acting: the person; the guardian named on the grant (`guardianSubjectId`, R07); or staff with an
-   `identityVerifier` result for this person, if D6 allows it (R06). Anyone else: 403.
+4. Checks who is acting: the person; a guardian with 32's `guardianVerifier.verify(...)` result for this person in
+   `ctx.guardian` (R07; the result must name the session's actor as `guardianSubjectId` and the session's person as
+   `subjectId`, as 02's `pickGuardian` requires, or 403 `guardian_mismatch`); the guardian named on the grant
+   (`guardianSubjectId`); or staff with an `identityVerifier` result for this person, if D6 allows it (R06). Anyone
+   else: 403.
 5. Builds each `withdrawn` record field by field. Identity and time come from the session and `clockSource`
    (`at` is an ISO string). From the grant it copies only the item and the notice that consent was given under
    (`noticeVersion`, `noticeHash`, `language`). Never its `id`, hashes, proxy or guardian fields, and never anything
-   from the body (R09).
+   from the body (R09). `proxy` is `true` when the actor is not the person; a withdrawal with `ctx.guardian` carries
+   its four guardian fields (`guardianSubjectId`, `verificationMethod`, `verificationRef`, `verifiedBy`), as 02's
+   grant does; otherwise they are null.
 6. One transaction through `consentStore.appendAll(rows, { onAppended })`: the records, a `consent.withdraw` audit
    event per record (`auditRecorder.write(tx, event)`), and the propagation tasks. If any part fails, nothing is
    stored (R12).
@@ -63,7 +68,10 @@ import { consentStore } from "./consent.js";
 import { clockSource, secretStore, alertSink, auditRecorder, auditContext, authorizationGuard, purposeRegister,
          recipientRegister, processorNotifier, erasureQueue, notifier, requestRegister, identityVerifier } from "./bindings.js";
 import { withdrawalTaskAdapter } from "./withdrawal-adapter.js";    // your database, see "Adapter" below
+import { guardianVerifier } from "./guardian.js";                    // 32's guardian.guardianVerifier, once 32 is built
 
+// authorizationGuard: the guard 02 takes. With 32 built, that is guardianConsentGuard(guard, ...), so a parent or
+// guardian withdraws for her ward with the permission she gave it under (R02, R07).
 const withdrawal = createWithdrawal({
   consentStore, auditRecorder, authorizationGuard, clockSource, alertSink, purposeRegister, recipientRegister,
   processorNotifier, erasureQueue, notifier, requestRegister, adapter: withdrawalTaskAdapter,
@@ -91,6 +99,12 @@ app.post("/api/staff/subjects/:subjectId/consents/withdraw", (req, res) => send(
   const proof = { ...req.body.verification, checkedBy: session.actorId };
   const verifiedIdentity = await identityVerifier.verify({ subjectId: session.subjectId, strength: "assisted", proof });
   return withdrawal.withdraw(session, req.body, { verifiedIdentity });       // the proof is never stored
+}));
+// A parent or guardian, for her ward (R07; 32 built). Same screen as her consent route; 32 verifies her first.
+app.post("/api/guardian/subjects/:subjectId/consents/withdraw", (req, res) => send(res, async () => {
+  const session = { ...sessionOf(req), subjectId: req.params.subjectId };   // she acts; the ward is the subject
+  const guardian = await guardianVerifier.verify(auditContext.fromRequest(req), { subjectId: session.subjectId, method: req.body.method });
+  return withdrawal.withdraw(session, req.body, { guardian });             // 403 guardian_mismatch for another person
 }));
 // Through the rights desk (31): pass the row. It must be this person's open "withdrawal" row (409 otherwise).
 //   withdrawal.withdrawAll(session, { rightsRequestId: row.requestId })     -- see ../requests/README.md "Routing"

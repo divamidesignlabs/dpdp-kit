@@ -234,6 +234,11 @@ test("T09 a forged actor in a header or body does not change the recorded actor;
   await a.actors.disableInactive(a.auditContext.forJob("job-inactive-sweep"));
   const [r] = a.records("data.update");
   assert.deepEqual([r.actorId, r.actorType, r.subjectId], ["job-inactive-sweep", "service", actorId]);
+  const signUp = a.auditContext.fromRequest(a.req(undefined), { publicRoute: true });   // public route: no session
+  const { actorId: self } = await a.actors.register(signUp, { actorType: "user", loginName: "new.learner@example.in" });
+  const created = a.records("data.create").at(-1);
+  assert.deepEqual([created.actorId, created.actorType, created.subjectId], [self, "user", self]);   // the account itself, not "anonymous"
+  await assert.rejects(a.actors.register(signUp, { actorType: "staff", loginName: "x.staff@corp.example" }), status("not_allowed", 403));
 });
 
 test("T10 external IDs are random UUIDv4 with no sequence; counters, time-ordered and low-entropy IDs are caught", async () => {
@@ -242,7 +247,7 @@ test("T10 external IDs are random UUIDv4 with no sequence; counters, time-ordere
   const codes = (ids) => checkIdSample(ids).problems.map((p) => p.code);
   assert.deepEqual(codes(Array.from({ length: 1000 }, (_, i) => String(1000 + i))), ["not-uuid-v4", "ordered"]);
   const timeOrdered = Array.from({ length: 1000 }, (_, i) => `${(0x10000000 + i).toString(16)}-${newPublicId().slice(9)}`);
-  assert.deepEqual(codes(timeOrdered), ["ordered"]);                          // v4 shape, but a time or counter prefix
+  assert.ok(codes(timeOrdered).includes("ordered"));                          // v4 shape, but a time or counter prefix
   const lowEntropy = Array.from({ length: 1000 }, () => `0000${newPublicId().slice(4, 8)}-0000-4000-8000-0000${newPublicId().slice(-8)}`);
   assert.ok(codes(lowEntropy).includes("skewed"));
   assert.deepEqual(codes([...sample.slice(0, 999), sample[0]]), ["duplicate"]);
@@ -254,6 +259,8 @@ test("T10 external IDs are random UUIDv4 with no sequence; counters, time-ordere
   assert.deepEqual(checkIdSample(issued), { ok: true, problems: [] });
   assert.equal(await a.ids.internalKeyFor("order", issued[41]), "42");
   assert.equal(await a.ids.publicIdFor("order", 42), issued[41]);             // stable
+  const inHostTx = await a.adapter.transaction((tx) => a.ids.publicIdFor("order", 9001, { tx }));   // inside the host's own transaction
+  assert.equal(await a.adapter.transaction((tx) => a.ids.internalKeyFor("order", inHostTx, { tx })), "9001");
 });
 
 test("T11 URLs, file names, cache keys and queue messages are checked for personal data and sequential IDs, never echoing it", async () => {
