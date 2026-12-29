@@ -1,140 +1,268 @@
 # Control 12: Enable Rate Limits (stop one client from guessing, scraping or flooding the service)
 
-**DPDP:** s.8(4), s.8(5); r.6(1)(b), r.6(1)(g). A breach that results is notified under s.8(6) and r.7 (see 30).
-**Also:** NIST SP 800-63B-4 (throttling); OWASP ASVS 5.0 V6; OWASP API Security Top 10 2023 (API4); OWASP Credential Stuffing and GraphQL Cheat Sheets; RFC 6585, RFC 9110
-**Type:** Feature
-**Applies when:** Always
-**Bindings:** `rateLimiter`, `clientAddressResolver`, `identifierHasher`, `captchaVerifier`, `notifier`, `eventLogger`, `alertSink`, `clockSource`
-**Related controls:** 06 SSO and MFA, 10 Injection, XSS and CSRF, 11 Token protection, 14 Failed attempts, 15 Log retention, 16 SIEM, 29 CAPTCHA, 31 Rights desk
+## 0. Control card
 
-## Requirement
+| Field | Value |
+|---|---|
+| Control ID | 12 |
+| Format | v2 (see `_TEMPLATE-v2.md`) |
+| Type | Feature |
+| Category | Security safeguards, abuse limits |
+| DPDP | Act s.8(4), s.8(5); Rules r.6(1)(b), r.6(1)(c), r.6(1)(g). A breach that results is notified under s.8(6) and r.7 (see 30) |
+| Also | NIST SP 800-63B-4 (throttling); OWASP ASVS 5.0 V6; OWASP API Security Top 10 2023 (API4); OWASP Credential Stuffing, Forgot Password and GraphQL Cheat Sheets; RFC 6585; RFC 9110 |
+| Commencement | r.6 security safeguards: 13 May 2027. Act sections: per the MeitY commencement notification. Build to both now (`../reference/dpdp-law.md`) |
+| Applies when | Always |
+| Not applicable when | Never: every product that processes personal data has routes to protect |
+| Owner (control) | Security lead |
+| Owner (implementation) | Engineering lead of the product |
+| Bindings | `rateLimiter`, `clientAddressResolver`, `identifierHasher`, `captchaVerifier`, `notifier`, `authorizationGuard`, `auditRecorder`, `auditContext`, `alertSink`, `clockSource` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`) |
+| Reference utility | `../utilities/ratelimit/` (`ratelimit.mjs`, types in `ratelimit.d.mts`, tests in `ratelimit.test.mjs` named by T-ID) |
+| Related controls | 06 SSO and MFA, 10 Injection, XSS and CSRF, 11 Token protection, 13 CRUD Logs, 14 Failed attempts, 15 Log retention, 16 SIEM, 29 CAPTCHA, 31 Rights desk |
 
-What the law asks: "appropriate technical and organisational measures" (s.8(4)) and "reasonable security safeguards to prevent personal data breach" (s.8(5)), including measures "to control access to the computer resources" (r.6(1)(b)) and technical and organisational measures to make them work (r.6(1)(g)). The law sets no numbers; every number below is kit policy that the team may change.
-What the control means in the app: this control owns every number for attempts, lockout, throttling and OTP, and when CAPTCHA is asked for (which endpoints, triggers, degraded mode, reply). Counters cannot be dodged by changing address, identifier spelling or request shape, and the answers never reveal whether an account exists.
+## 1. Objective
 
-## Decide before building
+No client can guess credentials or codes, scrape data or flood the service by sending more requests, changing its
+address, the spelling of an identifier or the shape of a request; and no answer reveals whether an account exists.
+This is part of the "reasonable security safeguards" of s.8(5) and r.6(1)(b).
 
-Ask the user; do not guess. Record the answers in `.dpdp-kit/project-bindings.md` under "Decisions".
-- **D1 Throttling numbers** — options: the kit defaults below / the team's own values. Default: the kit defaults in the Rules below, because they follow NIST SP 800-63B-4 and need no tuning data.
-- **D2 Counting algorithm** — options: sliding-window counter / token bucket / fixed window. Default: sliding-window counter for sign-in, OTP and rights requests, token bucket for general API traffic, because a fixed window allows double bursts at the boundary.
-- **D3 General API limits** — options: kit default / values from load data. Default: 300 requests per minute per signed-in user and 60 per minute per address for anonymous routes, tuned after a month of load data, because unlimited routes invite scraping. (policy)
-- **D4 Limiter store failure** — options: fail closed everywhere / fail open with an alert / fail closed on sign-in, OTP, reset and data export, open with an alert elsewhere. Default: the third, because it protects the guarded flows without taking the whole service down.
-- **D5 Machine clients** — options: their own limits per validated API key / treated like users. Default: their own limits, keyed only after the key is validated.
-- **D6 Paid message providers** — options: a hard spend cap / a billing alert. Default: both where the provider allows, because SMS pumping is billed to the product.
-- **D7 CAPTCHA provider down** — options: fail closed / degraded mode. Default: fail closed, because an outage must not switch the control off; degraded mode halves the sign-in and OTP limits and alerts.
+## 2. Scope
 
-## Rules
+**In scope:** every route, API, GraphQL operation and service path that reaches the product, including those that
+bypass the gateway. This control owns every number for attempts, lockout, throttling and OTP, and when CAPTCHA is
+asked for (which endpoints, triggers, degraded mode, reply).
 
-**Counting**
-- Every route MUST belong to one policy, applied through `rateLimiter.consume(policyName, key)` with a documented key, limit, window and algorithm. Policy names: `signin`, `otp-send`, `otp-verify`, `signup`, `password-reset`, `rights-request`, `public-form`, `export`, `api-user`, `api-anon`; a route with no named policy falls under `api-user` or `api-anon`. (policy; see D2, D3)
-- Sign-in failures MUST be counted per identifier, keyed on `identifierHasher.hash()` (see 14) whether or not the account exists, and per source address. Only failures count; a success resets the identifier counter. (policy)
-- IPv6 addresses MUST be bucketed by /64, never per single address. (policy)
-- The client address MUST come only from a trusted proxy hop or the socket peer; a request without a usable address MUST NOT fall into one shared bucket. (ASVS 5.0 V6)
-- A counter key MUST NOT be built from an unvalidated caller value such as an unchecked API key. (OWASP; see D5)
-- Route matching MUST normalise case, duplicate or trailing slashes and percent-encoding the same way as the service behind it. (OWASP)
-- In GraphQL, each batched operation and each alias of a sign-in, OTP or reset mutation MUST count as one attempt, and query depth and cost MUST be capped. (OWASP)
+**Owned elsewhere:** passwords, MFA and account recovery (see 06); body and parser limits (see 10); the record of
+each failed attempt and `identifierHasher` (see 14); CAPTCHA mechanics (see 29); alert thresholds (see 16); log
+retention (see 15); rights-request intake (see 31).
 
-**Default numbers (D1)**
-- CAPTCHA (checked by `captchaVerifier`, mechanics: see 29) MUST always be required on `signup`, `otp-send`, `password-reset` and `public-form`, and on sign-in after 3 failures in 15 minutes for one identifier. It MUST NOT be asked for on OTP verification. CAPTCHA adds to the limits and never replaces them. (policy)
-- One address or /64 failing sign-in on 50 or more distinct identifiers in 15 minutes is credential stuffing: CAPTCHA MUST be required on every sign-in attempt from it. (policy)
-- If the CAPTCHA provider cannot be reached, CAPTCHA-guarded requests MUST be refused, unless D7 picks degraded mode: sign-in and OTP limits halved and an alert to `alertSink`. (policy; see D7)
-- After 10 failures in 15 minutes for one identifier, sign-in for it MUST be locked for 15 minutes, then release by itself. (policy; NIST 800-63B)
-- An address or IPv6 /64 MUST be refused after 100 sign-in failures in 15 minutes. (policy)
-- An OTP MUST be void after 5 checks or 5 minutes; at most 3 sends per identifier in 15 minutes, and `otp-send` is also counted per source address with the limit documented in the route inventory; a new code MUST NOT reset the failure count. (policy; NIST 800-63B)
-- Rights requests MUST be limited to 5 per person per day (intake: see 31). (policy)
+## 3. Legal and standards basis
 
-**Answers and notices**
-- Wrong password, unknown identifier, locked identifier and CAPTCHA-required MUST give the same status, body and timing for existing and non-existing accounts. (ASVS 5.0 V6)
-- A CAPTCHA-required reply MUST use the endpoint's normal failure status with `captchaRequired: true`. (policy)
-- An address-level refusal MUST return `429` with `Retry-After` set to the true remaining wait and `Cache-Control: no-store`. (RFC 6585; RFC 9110)
-- A forgotten-password request MUST NOT lock the account. (OWASP)
-- When an existing account is locked or a staff member unlocks it, the owner MUST be told through `notifier` on a registered channel, with a recovery path; the sign-in response stays unchanged. The event itself: see 14. (policy)
+| Ref | Source | What it requires | Kind |
+|---|---|---|---|
+| L1 | s.8(4) | "Appropriate technical and organisational measures" | Law |
+| L2 | s.8(5) | "Reasonable security safeguards to prevent personal data breach" | Law |
+| L3 | r.6(1)(b), r.6(1)(g) | Measures "to control access to the computer resources", and the measures that make them work | Rule |
+| L4 | r.6(1)(c) | Logs and monitoring of access to detect and investigate unauthorised access | Rule |
+| S1 | NIST SP 800-63B-4 | Throttle failed authentication; at most 100 consecutive failures; short-lived OTPs | Standard |
+| S2 | OWASP ASVS 5.0 V6 | Anti-automation; no account enumeration; real client address | Standard |
+| S3 | OWASP API Security Top 10 2023 (API4); Credential Stuffing, Forgot Password and GraphQL Cheat Sheets | Resource limits, stuffing defences, alias and batch counting, normalised routes | Standard |
+| S4 | RFC 6585 §4; RFC 9110 §10.2.3 | `429 Too Many Requests` with `Retry-After` | Standard |
+| P1 | policy | Kit default or team decision; not law. The law sets no numbers: every number here is kit policy | Policy |
+| P2 | see 14, 16, 29 | Rule owned by another control; restated here only to wire it | Policy |
 
-**Abuse signals and resources**
-- Other stuffing signals (a high failure ratio, one identifier from many addresses, breached-password hits) MUST alert to `alertSink`; thresholds: see 16. (OWASP)
-- Page size, concurrent exports per user, and request time MUST be capped. Body and parser limits: see 10. (OWASP)
-- Each paid message provider MUST have a spend cap or billing alert. (OWASP; see D6)
+## 4. Decisions required before building
 
-**Operation**
-- All instances MUST share one counter store, with a bounded wait; on store failure the D4 behaviour applies and an alert fires. Limits MUST also apply on every path that reaches a service without the gateway, and no caller-supplied header can switch a limit or timeout off. (policy; see D4)
-- Limit values MUST live in configuration, be changed only by authorised staff with each change logged as `config.change`, and be checked against a documented minimum and maximum. An exemption (default: health checks only) names the caller and reason and keeps its own limit. (policy)
-- Locks and unlocks MUST be logged as `auth.lock` and `auth.unlock`, and refusals as the endpoint's base event with `outcome: failure` (fields and categories: see 14), through `eventLogger` with no identifier in clear and times from `clockSource`. Alert thresholds: see 16. Retention: see 15. (r.6(1)(c))
+Ask the user; do not guess. Record each answer in `.dpdp-kit/project-bindings.md` under "Decisions", with who decided
+and the date.
 
-## Implementation steps
+| ID | Question | Options | Default and reason | Decided by |
+|---|---|---|---|---|
+| D1 | Throttling numbers | Kit defaults (R08–R14) / the team's own values | Kit defaults: they follow NIST SP 800-63B-4 and need no tuning data. Limits for `signup`, `password-reset`, `public-form`, `export` and per-address `otp-send`: `TBD — owner` (run on the `api-anon` / `api-user` rate, flagged provisional, until set) | Security lead |
+| D2 | Counting algorithm | Sliding-window counter / token bucket / fixed window | Sliding window for sign-in, OTP and rights requests, token bucket for general API traffic: a fixed window allows double bursts at the boundary | Engineering lead |
+| D3 | General API limits | Kit default / values from load data | 300 per minute per signed-in user, 60 per minute per address on anonymous routes, tuned after a month of load data: unlimited routes invite scraping | Engineering lead |
+| D4 | Limiter store failure | Fail closed everywhere / fail open with an alert / closed on sign-in, OTP, reset and export, open with an alert elsewhere | The third: it protects the guarded flows without taking the whole service down | Security lead |
+| D5 | Machine clients | Own limits per validated API key / treated like users | Own limits, keyed only after the key is validated | Engineering lead |
+| D6 | Paid message providers | Hard spend cap / billing alert | Both where the provider allows: SMS pumping is billed to the product | Product owner |
+| D7 | CAPTCHA provider down | Fail closed / degraded mode | Fail closed: an outage must not switch the control off. Degraded mode halves the sign-in and OTP limits and alerts | Security lead |
 
-1. Inspect the project and report: proxy chain, existing limiters, counter store, how the client address is found, sign-in, OTP and reset flows, GraphQL use, paid message providers. Resolve bindings in `.dpdp-kit/project-bindings.md`, then ask D1–D7.
-2. Build the route inventory and assign every route a named policy (D2, D3).
-3. Build `clientAddressResolver` (trusted hops, IPv6 /64) and make `rateLimiter` use one shared store with route normalisation and the D4 failure mode.
-4. Rework sign-in, OTP, signup, reset and public forms as in the pattern: hashed identifier key, failures only, CAPTCHA per the Rules, lock at 10, identical answers.
-5. Add GraphQL batch and alias counting, depth and cost caps, page and concurrency caps, and provider spend caps.
-6. Wire lock and unlock notices through `notifier`, events through `eventLogger` (see 14), and spike and stuffing alerts to `alertSink`.
+## 5. Requirements
 
-## Correct pattern
+**Level:** MUST is required by law or by a safety-critical default; SHOULD is strong practice. **Method:** T test,
+E examine, I interview (NIST SP 800-53A).
 
-```typescript
-// Illustrative TypeScript: adapt to the host stack using the bindings.
-declare function verifyCredentials(id: string, pw: string): Promise<{ id: string } | null>; // same timing for unknown ids
-declare function findAccountId(id: string): Promise<string | null>;
-type SignInReq = { body: { identifier: string; password: string; captchaToken?: string }; peer: string; headers: Record<string, string> };
-const fail = (captchaRequired: boolean) => ({ status: 401, body: { error: "Sign-in failed.", captchaRequired } });
-async function signIn(req: SignInReq) {
-  const idHash = await identifierHasher.hash(req.body.identifier), idKey = `id:${idHash}`; // account or not
-  const addrKey = `addr:${clientAddressResolver.bucket(req)}`;                  // IPv4 address or IPv6 /64
-  const addr = await rateLimiter.peek("signin", addrKey);
-  if (addr.count >= 100) return { status: 429, headers: { "Retry-After": String(addr.secondsLeft), "Cache-Control": "no-store" } };
-  if (await rateLimiter.isLocked("signin", idKey)) return fail(true);           // locked looks like a wrong password
-  const fails = await rateLimiter.peek("signin", idKey);
-  const needCaptcha = fails.count >= 3 || addr.distinctIdentifiers >= 50;       // stuffing: every attempt
-  if (needCaptcha && !(await captchaVerifier.verify(req.body.captchaToken ?? "", "signin"))) return fail(true);
-  const account = await verifyCredentials(req.body.identifier, req.body.password);
-  if (account) { await rateLimiter.reset("signin", idKey); return { status: 200, accountId: account.id }; }
-  const after = await rateLimiter.hit("signin", idKey);                         // failures only
-  await rateLimiter.hit("signin", addrKey);
-  if (after.count >= 10) {
-    await rateLimiter.lock("signin", idKey);                                    // releases by itself
-    const ownerId = await findAccountId(req.body.identifier);
-    if (ownerId) await notifier.send(ownerId, "account-locked", {});            // out of band only
-    eventLogger.write({ eventType: "auth.lock", outcome: "success", actorType: "service",
-                      subjectId: ownerId ?? undefined, identifierHash: idHash });
+### 5.1 Counting
+
+| ID | Requirement | Level | Basis | Verified by |
+|---|---|---|---|---|
+| R01 | Every route belongs to one named policy (`signin`, `otp-send`, `otp-verify`, `signup`, `password-reset`, `rights-request`, `public-form`, `export`, `api-user`, `api-anon`), applied through `rateLimiter.consume(policyName, key)` with a documented key, limit, window and algorithm (D2, D3); a route with no named policy falls under `api-user` or `api-anon` | MUST | P1 | T01 |
+| R02 | Sign-in failures are counted per identifier, keyed on `identifierHasher.hash()` (see 14) whether or not the account exists, and per source address. Only failures count; a success resets the identifier counter | MUST | P1 | T02, T05 |
+| R03 | IPv6 addresses are bucketed by /64, never per single address | MUST | P1 | T06 |
+| R04 | The client address comes only from a trusted proxy hop or the socket peer; a request without a usable address never falls into one shared bucket | MUST | S2 | T07 |
+| R05 | No counter key is built from an unvalidated caller value such as an unchecked API key (D5) | MUST | S3 | T08 |
+| R06 | Route matching normalises case, duplicate or trailing slashes and percent-encoding the same way as the service behind it | MUST | S3 | T08 |
+| R07 | In GraphQL, each batched operation and each alias of a sign-in, OTP or reset mutation counts as one attempt, and query depth and cost are capped | MUST | S3 | T09 |
+
+### 5.2 Default numbers (D1)
+
+| ID | Requirement | Level | Basis | Verified by |
+|---|---|---|---|---|
+| R08 | CAPTCHA (`captchaVerifier`, mechanics: see 29) is always required on `signup`, `otp-send`, `password-reset` and `public-form`, and on sign-in after 3 failures in 15 minutes for one identifier; never on OTP verification. CAPTCHA adds to the limits and never replaces them | MUST | P1, P2 | T02, T15 |
+| R09 | One address or /64 failing sign-in on 50 or more distinct identifiers in 15 minutes is credential stuffing: CAPTCHA is required on every sign-in attempt from it | MUST | P1 | T14 |
+| R10 | If the CAPTCHA provider cannot be reached, CAPTCHA-guarded requests are refused, unless D7 picks degraded mode: sign-in and OTP limits halved and an alert to `alertSink` | MUST | P1 | T16 |
+| R11 | After 10 failures in 15 minutes for one identifier, sign-in for it is locked for 15 minutes, then releases by itself | MUST | P1, S1 | T03 |
+| R12 | An address or IPv6 /64 is refused after 100 sign-in failures in 15 minutes | MUST | P1 | T06 |
+| R13 | An OTP is void after 5 checks or 5 minutes; at most 3 sends per identifier in 15 minutes; `otp-send` is also counted per source address with the limit documented in the route inventory; a new code does not reset the failure count | MUST | P1, S1 | T10 |
+| R14 | Rights requests are limited to 5 per person per day (intake: see 31) | MUST | P1 | T11 |
+
+### 5.3 Answers and notices
+
+| ID | Requirement | Level | Basis | Verified by |
+|---|---|---|---|---|
+| R15 | Wrong password, unknown identifier, locked identifier and CAPTCHA-required give the same status, body and timing for existing and non-existing accounts | MUST | S2 | T02, T04 |
+| R16 | A CAPTCHA-required reply uses the endpoint's normal failure status with `captchaRequired: true` | MUST | P1 | T15 |
+| R17 | An address-level refusal returns `429` with `Retry-After` set to the true remaining wait and `Cache-Control: no-store` | MUST | S4 | T06 |
+| R18 | A forgotten-password request never locks the account | MUST | S3 | T13 |
+| R19 | When an existing account is locked or a staff member unlocks it, the owner is told through `notifier` on a registered channel, with a recovery path; the sign-in response stays unchanged. The event itself: see 14 | MUST | P1 | T12 |
+
+### 5.4 Abuse signals and resources
+
+| ID | Requirement | Level | Basis | Verified by |
+|---|---|---|---|---|
+| R20 | Other stuffing signals (a high failure ratio, one identifier from many addresses, breached-password hits) alert to `alertSink`; thresholds: see 16 | MUST | S3, P2 | T23 |
+| R21 | Page size, concurrent exports per user and request time are capped. Body and parser limits: see 10 | MUST | S3 | T17 |
+| R22 | Each paid message provider has a spend cap or billing alert (D6) | MUST | S3 | T18 |
+
+### 5.5 Operation
+
+| ID | Requirement | Level | Basis | Verified by |
+|---|---|---|---|---|
+| R23 | All instances share one counter store, with a bounded wait; on store failure the D4 behaviour applies and an alert fires | MUST | P1 | T19 |
+| R24 | Limits also apply on every path that reaches a service without the gateway, and no caller-supplied header can switch a limit or timeout off | MUST | P1 | T07 |
+| R25 | Limit values live in configuration, are changed only by authorised staff with each change logged as `config.change`, and are checked against a documented minimum and maximum | MUST | P1, L4 | T21 |
+| R26 | An exemption (default: health checks only) names the caller and reason and keeps its own limit | MUST | P1 | T22 |
+| R27 | Locks and unlocks are logged as `auth.lock` and `auth.unlock` through `auditRecorder`, and refusals as the endpoint's base event with `outcome: failure` (fields and categories: see 14), with no identifier in clear and times from `clockSource`. Alert thresholds: see 16. Retention: see 15 | MUST | L4 | T20 |
+
+## 6. Configuration baseline
+
+The kit defaults, machine-readable in `POLICIES` and `BOUNDS` of `../utilities/ratelimit/ratelimit.mjs`. Changes go
+through configuration and R25; bounds are 1 to 10 times the default, the sign-in lock 3 to 100 failures (S1).
+
+| Policy | Key | Limit and window | Algorithm | CAPTCHA | Store down (D4) |
+|---|---|---|---|---|---|
+| `signin` | Identifier hash; address or /64 | CAPTCHA at 3, lock 15 min at 10 per identifier; 100 per address; 50 identifiers = stuffing; per 15 min; failures only | Sliding window | After 3, or stuffing | Closed |
+| `otp-send` | Identifier hash; address or /64 | 3 per identifier per 15 min; per address `TBD — owner` | Sliding window | Always | Closed |
+| `otp-verify` | Identifier hash, across codes | 5 checks per 15 min; code lives 5 min | Sliding window | Never | Closed |
+| `signup`, `public-form` | Address or /64 | `TBD — owner` | Token bucket | Always | Open, alert |
+| `password-reset` | Address or /64 | `TBD — owner`; never touches sign-in counters | Token bucket | Always | Closed |
+| `rights-request` | `subjectId`; address or /64 signed out | 5 per day | Sliding window | Never | Open, alert |
+| `export` | `actorId` | `TBD — owner`; 1 at a time | Token bucket | Never | Closed |
+| `api-user` | `subjectId` or validated client id | 300 per minute | Token bucket | Never | Open, alert |
+| `api-anon` | Address or /64 | 60 per minute | Token bucket | Never | Open, alert |
+
+## 7. Sign-in flow
+
+```mermaid
+flowchart TD
+    A[Attempt] --> B{Address or /64 at 100 failures?}
+    B -- yes --> R[429, Retry-After, no-store]
+    B -- no --> C{Identifier locked?}
+    C -- yes --> F[Same 401 failure answer]
+    C -- no --> D{3 failures, or stuffing address?}
+    D -- yes --> E{CAPTCHA passes?}
+    E -- no --> F
+    E -- provider down --> X[Refuse, or D7 degraded: halve limits, alert]
+    D -- no --> V{Credentials valid?}
+    E -- yes --> V
+    V -- yes --> S[Reset identifier counter, sign in]
+    V -- no --> G[Count failure for identifier and address]
+    G --> H{10th failure?}
+    H -- yes --> L[Lock 15 min, notify owner, auth.lock] --> F
+    H -- no --> F
+```
+
+## 8. Implementation guidance
+
+### 8.1 Steps
+
+1. **Inspect** the project and report: proxy chain, existing limiters, counter store, how the client address is
+   found, sign-in, OTP and reset flows, GraphQL use, paid message providers. Resolve the bindings, then ask D1–D7.
+2. **Route inventory:** assign every route a named policy (D2, D3) in a `createRouteTable` list.
+3. **Address and store:** build `clientAddressResolver` (trusted hops, IPv6 /64) and `rateLimiter` on one shared
+   store with the D4 failure mode. Adapter SQL: `../utilities/ratelimit/README.md`.
+4. **Flows:** route sign-in, OTP, signup, reset and public forms through the utility's `authThrottle`: hashed
+   identifier key, failures only, CAPTCHA per §6, lock at 10, identical answers.
+5. **Caps:** GraphQL alias and batch counting with depth and cost caps, page and concurrency caps, request timeouts,
+   provider spend caps (D6).
+6. **Notices and records:** lock and unlock notices through `notifier`, `auth.lock` / `auth.unlock` / `config.change`
+   through `auditRecorder`, each attempt recorded by 14, spike and stuffing alerts to `alertSink` (see 16).
+7. **Tests:** turn each T-case in §9 into a test that keeps its T-ID. Report each R-ID as Met, Partly met or Not met.
+
+### 8.2 Reference pattern
+
+```js
+// Illustrative: wiring the reference utility. From server/src/dpdp/ the kit is at ../../../ (see its README).
+import { createRateLimiter, createClientAddressResolver, createAuthThrottle, toHttp }
+  from "../../../dpdp-kit/skill/utilities/ratelimit/ratelimit.mjs";
+
+export const clientAddressResolver = createClientAddressResolver({ trustedProxies: ["10.0.0.0/8"] });  // your proxies
+export const rateLimiter = createRateLimiter({ store: counterStore, clockSource, alertSink, authorizationGuard, auditRecorder },
+  { policies: rateLimitPolicies, securityPurposeId: "security-monitoring" });                         // D1-D4 answers
+const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier, notifier,
+  auditRecorder, alertSink, clockSource, authorizationGuard }, { securityPurposeId: "security-monitoring", captchaDown: "closed" });
+
+export async function postLogin(req, res) {
+  try {
+    const ctx = auditContext.fromRequest(req, { publicRoute: true });
+    const out = await authThrottle.signin(req, { identifier: req.body.identifier, captchaToken: req.body.captchaToken },
+      () => verifyCredentials(req.body.identifier, req.body.password), ctx);  // { ok, accountId }; same timing if unknown
+    await recordAttempt(req, out.failureCategory);                            // 14; never put the category in the reply
+    if (out.status === 200) return startSession(req, res, out.accountId);
+    res.status(out.status).set(out.headers ?? {}).json(out.body);            // one 401 shape, or 429 with Retry-After
+  } catch (error) {
+    const { status, headers, body } = toHttp(error);                          // 503 when the store or CAPTCHA is down
+    res.status(status).set(headers).json(body);
   }
-  return fail(after.count >= 3);
 }
+// 18, 19 and 31 take the same rateLimiter and call consume("rights-request", subjectId).
 ```
 
-## Bad pattern
+### 8.3 Anti-patterns
 
-```typescript
-// Illustrative TypeScript: adapt to the host stack using the bindings.
-// BAD: only known accounts get counted and a 429, so the 429 reveals which accounts exist.
-const account = await findAccount(email);
-if (account && (await rateLimiter.consume("signin", `acct:${account.id}`)).allowed === false) return res.status(429).end();
-// BAD: the caller picks their own address, and missing addresses share one "unknown" bucket.
-const ip = req.headers["x-forwarded-for"]?.split(",")[0] ?? "unknown";
-// BAD: the limiter fails open silently.
-try { count = await store.incr(key); } catch { return next(); }
-// BAD: one GraphQL request with 500 aliased login mutations counts as one attempt.
-await rateLimiter.consume("api-anon", `gql:${ip}`);
-```
+| BAD: anti-pattern | Why it fails | Breaks |
+|---|---|---|
+| `if (account && !(await rateLimiter.consume("signin", "acct:" + account.id)).allowed) return res.status(429).end()` | Only known accounts get counted and a 429, so the 429 reveals which accounts exist | R02, R15 |
+| `const ip = req.headers["x-forwarded-for"]?.split(",")[0] ?? "unknown"` | The caller picks its own address, and missing addresses share one "unknown" bucket | R04 |
+| `try { count = await store.incr(key) } catch { return next() }` | The limiter fails open silently on sign-in, with no alert | R23 |
+| `await rateLimiter.consume("api-anon", "gql:" + ip)` for one request with 500 aliased login mutations | 500 attempts count as one | R07 |
+| `key = "api:" + req.headers["x-api-key"]` before the key is checked | A new random key per request gets a fresh allowance | R05 |
+| Resetting the OTP failure count when a new code is sent | Unlimited guesses, 5 at a time | R13 |
 
-## Verify
+## 9. Verification procedures
 
-- [ ] The route inventory maps every route to a named policy; an unnamed route falls under `api-user` or `api-anon`. 3 wrong passwords for an existing and a non-existing identifier both lead to the same CAPTCHA-required answer.
-- [ ] 10 failures lock an existing identifier for 15 minutes; the correct password is refused during the lock and accepted after it, with no admin action.
-- [ ] Responses for wrong password, unknown identifier and locked identifier are identical in status and body, and median timing differs by under 10 ms over 100 tries.
-- [ ] `User@Example.com `, `user@example.com` and a full-width variant share one counter; successful sign-ins do not add to it.
-- [ ] 101 failures from one address, or from addresses in one IPv6 /64, get `429` with a correct `Retry-After` and `no-store`.
-- [ ] A forged `X-Forwarded-For` per request gets no fresh allowance; requests without a usable address are not pooled with others. The sign-in limit holds when the service is called directly, bypassing the gateway, and with CAPTCHA switched off.
-- [ ] A new random API key per request gets no fresh allowance; `/LOGIN`, `//login/` and `/log%69n` share one counter.
-- [ ] A GraphQL request with 20 aliased login mutations counts as 20 attempts; a query deeper than the cap is refused.
-- [ ] An OTP fails after 5 wrong checks even when the 6th is right; a 4th send in 15 minutes is refused; a new code does not reset failures; OTP sends to many identifiers from one address stop at the documented per-address limit.
-- [ ] A 6th rights request from one person in a day is refused with a message giving the next allowed time.
-- [ ] A lock and a staff unlock each send the owner a notice; a lock on a non-existing identifier sends nothing and looks the same. A forgotten-password request never locks the account.
-- [ ] 50 identifiers failing from one address in 15 minutes make every further sign-in from it require CAPTCHA. Signup, OTP send, password reset and a public form require CAPTCHA on the first try; OTP verification never does; the reply has the endpoint's normal failure status and `captchaRequired: true`.
-- [ ] With the CAPTCHA provider blocked, guarded requests are refused, or under D7 degraded mode the sign-in and OTP limits halve and an alert fires.
-- [ ] Page size above the cap is clamped; a second concurrent export is queued or refused; each paid provider has a spend cap or alert. With the counter store stopped, sign-in follows D4 and an alert fires; two instances share counters.
-- [ ] A lock and an unlock log `auth.lock` and `auth.unlock`; refusal lines use base types with `outcome: failure`; none holds an identifier in clear. A non-admin cannot change a limit; an admin change outside min/max is refused and a valid one logs `config.change`.
+Each case states its procedure and expected result exactly, so a test cannot pass without proving the requirement.
+Cases marked "unit" are implemented in `../utilities/ratelimit/ratelimit.test.mjs`.
 
-## Evidence for audit
+| ID | Covers | Procedure | Expected result | Method |
+|---|---|---|---|---|
+| T01 | R01 | Match a listed route, an unlisted route signed in and signed out, and a route naming an unknown policy; start with no D1 answer for the TBD limits; compare the inventory with the app's routes | Named policy; `api-user`; `api-anon`; refused at load; provisional values listed and one alert; every route listed | T unit, E |
+| T02 | R02, R08, R15 | 3 wrong passwords for an existing and a non-existing identifier, then a 4th try without CAPTCHA | The same CAPTCHA-required answer for both, each time | T, unit |
+| T03 | R11 | 10 failures for an existing identifier; the correct password at 14:59 and at 15:01 | Refused during the lock; accepted after it, with no admin action | T, unit |
+| T04 | R15 | Compare wrong password, unknown identifier and locked identifier at the same failure count; time 100 tries of each | Identical status and body; median timing differs by under 10 ms | T, unit (status, body) and end to end (timing) |
+| T05 | R02 | Fail with `User@Example.com `, `user@example.com` and a full-width variant; then sign in successfully 5 times | One counter of 3; successes do not add to it, and a success resets it | T, unit |
+| T06 | R03, R12, R17 | 101 failures from one address; again 5 minutes later; 101 from addresses in one IPv6 /64, then one from another /64 | `429` with `Retry-After` 900 then 600 and `no-store`; the /64 refused; the other /64 not | T, unit |
+| T07 | R04, R24 | Forge a new `X-Forwarded-For` per request; send a bypass header; call without a usable address; call the service directly, bypassing the gateway; switch CAPTCHA off | No fresh allowance; no header changes a limit; refused, not pooled; the sign-in limit holds directly and without CAPTCHA | T, unit and end to end (gateway) |
+| T08 | R05, R06 | A new random API key per request; `/LOGIN`, `//login/` and `/log%69n` | No fresh allowance; one counter | T, unit |
+| T09 | R07 | One GraphQL request with 20 aliased login mutations; a batch of two; a query deeper than the cap | 20 attempts; 2 attempts; refused | T, unit |
+| T10 | R13 | 5 wrong OTP checks, then the right code; a new code; a check after 5 minutes; a 4th send in 15 minutes; sends to many identifiers from one address | Refused even when right; still refused; expired; refused; stopped at the documented per-address limit | T, unit |
+| T11 | R14 | Send a 6th `rights-request` from one person in a day through the 31 intake | Refused with `429`, the wait and the next allowed time | T, unit (with the real 31 register) |
+| T12 | R19 | Lock an existing and a non-existing identifier; unlock as staff, then as a non-staff user; make `notifier` fail | Owner told of lock and unlock; nothing sent for the non-existing one, same answer; non-staff refused; reply unchanged, alert raised | T, unit |
+| T13 | R18 | 20 forgotten-password requests for one account, then sign in | No lock, sign-in counter at 0; sign-in succeeds | T, unit |
+| T14 | R09 | 50 identifiers fail from one address in 15 minutes; then sign in from it, and from another address, without CAPTCHA | CAPTCHA required from that address even with the right password; not from the other; one stuffing alert | T, unit |
+| T15 | R08, R16 | Signup, OTP send, password reset and a public form without a CAPTCHA token; OTP verification | Refused on the first try with the endpoint's normal failure status and `captchaRequired: true`; verification never calls the verifier | T, unit |
+| T16 | R10 | Block the CAPTCHA provider with D7 closed; repeat in degraded mode | Guarded requests refused; then sign-in locks at 5, address and OTP limits halve, and `captcha-degraded` fires | T, unit |
+| T17 | R21 | Ask for a page above the cap; start a second export while one runs; send a request that runs past the time cap | Clamped; refused until the first ends; the request is cut off | T unit, E (time cap) |
+| T18 | R22 | List each paid message provider and its account settings | Each has a spend cap or a billing alert | E |
+| T19 | R23 | Stop the counter store; make it slower than the bounded wait; count through two instances | Guarded policies refused and others allowed per D4, one alert; refused within the bound; counters shared | T, unit |
+| T20 | R27 | Lock and unlock an account; make the audit write fail at a lock; read the records and 14's refusal lines | `auth.lock` and `auth.unlock` with the security purpose, `identifierHash` and `at` from `clockSource`; the lock holds and an alert fires; refusal lines use base types with `outcome: failure`; no identifier in clear | T, unit and end to end (14's lines) |
+| T21 | R25 | Change a limit as a non-admin; as an admin outside min/max, and with an unknown field; then a valid change | 403; 400 twice; applied and logged as `config.change` | T, unit |
+| T22 | R26 | Configure an exemption without caller and reason, and without a limit; then a health-check exemption | Refused twice; it keeps its own limit | T, unit |
+| T23 | R20 | Fail one identifier from 10 addresses; raise the failure ratio; sign in with a breached password | Each raises the alert 16 defines | T, end to end |
 
-- The route inventory, the limit per named policy, and decisions D1–D7 from `.dpdp-kit/project-bindings.md`, with test output for every Verify item including the enumeration and bypass tests.
-- Limiter configuration export, the proxy chain description, a `429` capture, sample lock notices, refusal log lines, a stuffing alert, and provider spend caps.
+## 10. Audit evidence
+
+| Evidence | Where it comes from | Kept for |
+|---|---|---|
+| D1–D7 answers, with who decided and when; the route inventory with the policy of each route | `.dpdp-kit/project-bindings.md`, route table | Life of the product |
+| Limiter configuration export and `rateLimiter.provisional` | `rateLimiter.policies()` per release | Life of the product |
+| Proxy chain description and `trustedProxies` | Infrastructure docs | Life of the product |
+| A `429` capture, sample lock notices, `auth.lock` / `auth.unlock` / `config.change` records, a stuffing alert | Test fixtures, audit trail | See 15 |
+| Provider spend caps or billing alerts | Provider account settings | Life of the product |
+| Test report mapping T01–T23 to R01–R27, including the enumeration and bypass tests | CI artefact | See 15 |
+
+## 11. Known limitations and decisions for counsel
+
+1. **No legal numbers.** DPDP sets none; every number is kit policy (P1) that the security lead may change (D1).
+2. **Limits the control does not give** (`signup`, `password-reset`, `public-form`, `export`, per-address
+   `otp-send`) are `TBD — owner`; until set they run on the `api-anon` or `api-user` rate and are flagged provisional.
+3. **Timing equality** depends on the host's credential check; the utility cannot prove it (T04 end to end).
+4. **Degraded mode (D7)** needs a `captchaVerifier` that throws when the provider cannot be reached (see 29).

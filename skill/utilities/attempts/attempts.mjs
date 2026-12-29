@@ -1,0 +1,325 @@
+// Reference utility for DPDP control 14 Track Failed Attempts (../../controls/14-track-failed-attempts.md).
+// Plain JavaScript, no dependencies, Node 18+. Every external helper is a binding passed in by its conventions name
+// (auditRecorder, identifierHasher, secretStore, rateLimiter, eventBuffer, redactionFilter, alertSink). Comments cite
+// the control's R-IDs. This file owns `identifierHasher` (08 and 12 use it) and the `failureCategory` list. It keeps
+// no counters: every count and limit is 12's `rateLimiter`, and every record is 13's `auditRecorder`.
+
+import { createHmac } from "node:crypto";
+
+// ---- 1. Fixed lists (owner 14) ----------------------------------------------------------------------------------
+
+/** Each identity flow and the base eventType it records under (closed list, conventions.md). SSO is a sign-in. */
+export const FLOWS = Object.freeze({
+  signin: "auth.signin", sso: "auth.signin", mfa: "auth.mfa", stepup: "auth.stepup", recovery: "auth.recovery",
+  refresh: "token.refresh",
+});
+/**
+ * The fixed failureCategory list (R08). Chosen in code by the caller, never read from an error message. Authorisation
+ * refusals are recorded by 07's guard with its own finer categories (`no_permission`, `out_of_scope`, ...).
+ */
+export const FAILURE_CATEGORIES = Object.freeze([
+  "bad_credential", "unknown_account", "account_locked", "bad_otp", "expired_otp", "bad_second_factor",
+  "reset_refused", "token_refused", "sso_failed", "forbidden", "rate_limited", "write_failed", "invalid_input",
+]);
+/** Categories `recordRefusal` takes. `invalid_input` only when D1 is "all". */
+export const REFUSAL_CATEGORIES = Object.freeze(["rate_limited", "invalid_input"]);
+/** D1 options: identity proofs only / plus authorisation and rate-limit refusals (default) / plus validation rejections. */
+export const SCOPES = Object.freeze(["identity", "identity+refusals", "all"]);
+/** D2 options: every success (default) / only a success that follows failures (R03 holds either way). */
+export const SUCCESSES = Object.freeze(["all", "after-failures"]);
+/** D3 options. "clear" is not offered: 13 R09 refuses an identifier in clear in any record. */
+export const IDENTIFIER_MODES = Object.freeze(["hash", "none"]);
+/** D4 options: buffer, alert and let the sign-in go on (default) / refuse the sign-in. */
+export const WRITE_FAILURE_MODES = Object.freeze(["open", "closed"]);
+/** 12's policy names fed by a failure in each flow (R14). `policies: {}` when lockout is off; recording stays on (R05). */
+export const DEFAULT_POLICIES = Object.freeze({ signin: "signin", mfa: "otp-verify", stepup: "otp-verify", recovery: "password-reset" });
+/** Every channel uses this one recorder (R06); `resourceId` names the channel. */
+export const DEFAULT_CHANNELS = Object.freeze(["web", "mobile-api", "admin", "sso"]);
+/** UTF-8 byte limits (R12). The identifier is cut before hashing; the user agent before 13 encodes and cuts it again. */
+export const LIMITS = Object.freeze({ identifier: 320, userAgent: 512, minKeyBytes: 32 });
+/** The flows 13 lets an `anonymous` actor fail on; any other failure with no session is system / unattributed. */
+const ANONYMOUS_EVENTS = ["auth.signin", "auth.recovery"];
+const OPAQUE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+const TOKEN = /^[a-z][a-z0-9_.-]{0,63}$/;
+const isId = (v) => typeof v === "string" && OPAQUE_ID.test(v);
+
+// ---- 2. Errors ---------------------------------------------------------------------------------------------------
+
+export class AttemptError extends Error {
+  /** @param {number} status HTTP status @param {string} code stable code @param {string} message safe to show */
+  constructor(status, code, message) {
+    super(message);
+    this.name = "AttemptError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** Map any error to `{ status, body }`. A 503 (event store down under D4 "closed") keeps its status. */
+export function toHttp(error) {
+  const status = Number.isInteger(error?.status) ? error.status : 500;
+  if (status >= 400 && status < 500) return { status, body: { error: error.code ?? "request_refused", message: error.message } };
+  if (status === 503) return { status, body: { error: "unavailable", message: "Please try again shortly." } };
+  return { status: 500, body: { error: "internal_error", message: "Please try again." } };
+}
+
+const bug = (message) => new AttemptError(500, "invalid_attempt", message);
+
+// ---- 3. identifierHasher (R09, R10, R12) -------------------------------------------------------------------------
+
+/** Cut a string to at most `maxBytes` UTF-8 bytes on a character boundary. */
+export function cutBytes(value, maxBytes) {
+  const s = String(value);
+  if (Buffer.byteLength(s, "utf8") <= maxBytes) return s;
+  let out = "";
+  let bytes = 0;
+  for (const ch of s) {
+    const b = Buffer.byteLength(ch, "utf8");
+    if (bytes + b > maxBytes) break;
+    out += ch;
+    bytes += b;
+  }
+  return out;
+}
+
+/** NFKC, trim, lowercase (R10), then cut to LIMITS.identifier bytes (R12): "Ａlice@Example.com " -> "alice@example.com". */
+export function normaliseIdentifier(typed) {
+  return cutBytes(String(typed ?? "").normalize("NFKC").trim().toLowerCase(), LIMITS.identifier);
+}
+
+/** Key strength in bytes: a Uint8Array's length, a hex string's decoded length, else the UTF-8 length. */
+export function keyBytes(key) {
+  if (key instanceof Uint8Array) return key.length;
+  if (typeof key !== "string") return 0;
+  return /^(?:[0-9a-fA-F]{2})+$/.test(key) ? key.length / 2 : Buffer.byteLength(key, "utf8");
+}
+
+/**
+ * The `identifierHasher` binding: a keyed HMAC-SHA256 of the normalised identifier, base64url (43 characters), so
+ * the same person typing "Alice@Example.com" or "alice@example.com" gives one counter key (12) and one hash in the
+ * record (D3). The key is read from `secretStore` on every call, so a rotation takes effect without a restart.
+ */
+export function createIdentifierHasher({ secretStore }, { keyName = "identifier-hmac-key" } = {}) {
+  if (!secretStore?.read) throw new Error("identifierHasher needs secretStore");
+  return {
+    async hash(typed) {
+      const normal = normaliseIdentifier(typed);
+      if (!normal) throw bug("an empty identifier has nothing to hash");
+      const key = await secretStore.read(keyName);
+      if (keyBytes(key) < LIMITS.minKeyBytes) throw new AttemptError(500, "weak_key", `${keyName} must be at least ${LIMITS.minKeyBytes} bytes`);
+      return createHmac("sha256", key).update(normal, "utf8").digest("base64url");
+    },
+  };
+}
+
+// ---- 4. eventBuffer (D4, R13) ------------------------------------------------------------------------------------
+
+/**
+ * In-memory `eventBuffer`: the readable reference for a durable one (a local spool, see README). Never used inside a
+ * database transaction: it exists for when the event store is down. Every method may also return a Promise.
+ */
+export function createMemoryEventBuffer() {
+  const items = [];
+  return {
+    push(event) { items.push(Object.freeze({ ...event })); },
+    peek() { return items[0]; },
+    shift() { items.shift(); },
+    size() { return items.length; },
+  };
+}
+
+// ---- 5. Attempt recorder (R01–R09, R11–R14) ----------------------------------------------------------------------
+
+/** Copy the four actor fields of an auditContext; nothing else from the caller reaches the actor or address (R11). */
+function contextOf(ctx) {
+  if (!ctx || !isId(ctx.actorId) || typeof ctx.actorType !== "string")
+    throw bug("pass auditContext.fromRequest(req, { publicRoute }) or .forJob(...) as ctx");
+  return { actorId: ctx.actorId, actorType: ctx.actorType, requestId: ctx.requestId ?? null, sourceAddress: ctx.sourceAddress ?? null };
+}
+
+/** No session where 13 does not allow `anonymous`: the honest record is system / unattributed (13 R14, alerted). */
+function failingActor(c, eventType) {
+  if (c.actorId === "anonymous" && !ANONYMOUS_EVENTS.includes(eventType)) return { actorId: "unattributed", actorType: "system" };
+  return { actorId: c.actorId, actorType: c.actorType };
+}
+
+/**
+ * @param {object} deps  auditRecorder, identifierHasher, alertSink; rateLimiter unless `policies` is empty;
+ *   eventBuffer and redactionFilter optional.
+ * @param {object} options  purposeId (required); serviceActorId; scope (D1); successes (D2); identifiers (D3);
+ *   onWriteFailure (D4); maxBuffer; policies; channels.
+ */
+export function createAttemptRecorder(deps, options = {}) {
+  const { auditRecorder, identifierHasher, alertSink, rateLimiter, redactionFilter } = deps ?? {};
+  const eventBuffer = deps?.eventBuffer ?? createMemoryEventBuffer();
+  const {
+    purposeId, serviceActorId = "account-lockout", scope = "identity+refusals", successes = "all", identifiers = "hash",
+    onWriteFailure = "open", maxBuffer = 1000, policies = DEFAULT_POLICIES, channels = DEFAULT_CHANNELS,
+  } = options;
+  if (!auditRecorder?.write || !identifierHasher?.hash || !alertSink?.raise)
+    throw new Error("attempt recorder needs auditRecorder, identifierHasher and alertSink");
+  if (!isId(purposeId)) throw new Error("attempt recorder needs purposeId: the purposeRegister id for security monitoring");
+  if (!isId(serviceActorId)) throw new Error("serviceActorId must be an opaque service ID (see 08)");
+  if (!SCOPES.includes(scope)) throw new Error(`scope (D1) must be one of ${SCOPES.join(", ")}`);
+  if (!SUCCESSES.includes(successes)) throw new Error(`successes (D2) must be one of ${SUCCESSES.join(", ")}`);
+  if (!IDENTIFIER_MODES.includes(identifiers))
+    throw new Error("identifiers (D3) must be hash or none: an identifier in clear is refused by 13 (R09)");
+  if (!WRITE_FAILURE_MODES.includes(onWriteFailure)) throw new Error("onWriteFailure (D4) must be open or closed");
+  if (!Number.isInteger(maxBuffer) || maxBuffer < 1) throw new Error("maxBuffer must be a positive whole number");
+  for (const m of ["push", "peek", "shift", "size"]) if (typeof eventBuffer[m] !== "function") throw new Error(`eventBuffer needs ${m}()`);
+  if (Object.keys(policies).length && !rateLimiter?.consume)
+    throw new Error("pass rateLimiter (12), or policies: {} if lockout is off; recording does not depend on it (R05)");
+  const channelSet = new Set(channels);
+  const alert = async (name, details) => { try { await alertSink.raise(name, details); } catch { /* never hide the cause */ } };
+
+  /** R13: write through 13; on a store outage follow D4. A bad event is a bug and always throws. */
+  async function write(event) {
+    try {
+      const r = await auditRecorder.write(event);
+      return r?.status === "buffered" || r?.status === "lost" ? r.status : "written";
+    } catch (error) {
+      if (error?.status !== 503 || onWriteFailure === "closed") throw error;      // D4 closed: 13 alerted; caller answers 503
+      const base = { eventType: event.eventType, requestId: event.requestId };
+      if ((await eventBuffer.size()) >= maxBuffer) {
+        await alert("attempt-event-lost", { ...base, reason: "buffer_full" });   // never dropped silently
+        return "lost";
+      }
+      await eventBuffer.push(event);
+      await alert("attempt-event-buffered", { ...base, pending: await eventBuffer.size() });
+      return "buffered";
+    }
+  }
+
+  async function hashOf(identifier, requestId) {
+    if (identifier === undefined || identifier === null || String(identifier).trim() === "") return undefined;
+    try { return await identifierHasher.hash(String(identifier)); }
+    catch { await alert("attempt-identifier-unhashed", { requestId }); return null; }   // null: unknown, see feed()
+  }
+
+  /** R14: feed 12's counter on a failure. Counter unknown (no key, store down) counts as limited: fail closed. */
+  async function feed(flow, key, requestId) {
+    const policy = policies[flow];
+    if (!policy) return { limited: false };
+    if (!key) return { limited: true };
+    try {
+      const r = await rateLimiter.consume(policy, key);
+      return r?.allowed === false ? { limited: true, retryAfterSeconds: r.retryAfterSeconds } : { limited: false };
+    } catch (error) {
+      if (error?.status === 429) return { limited: true, retryAfterSeconds: error.retryAfterSeconds };
+      await alert("attempt-counter-unavailable", { policy, requestId });
+      return { limited: true };
+    }
+  }
+
+  /** R03: the count 12 holds for this key, or the caller's; undefined when nobody knows. */
+  async function priorFailuresFor(flow, key, given, requestId) {
+    if (given !== undefined) {
+      if (!Number.isInteger(given) || given < 0) throw bug("priorFailures must be a whole number");
+      return given;
+    }
+    const policy = policies[flow];
+    if (!policy || !key || typeof rateLimiter?.failures !== "function") return undefined;
+    try {
+      const n = await rateLimiter.failures(policy, key);
+      return Number.isInteger(n) && n >= 0 ? n : undefined;
+    } catch { await alert("attempt-counter-unavailable", { policy, requestId }); return undefined; }
+  }
+
+  function channelOf(channel) {
+    if (!channelSet.has(channel)) throw bug(`channel must be one of ${[...channelSet].join(", ")}`);
+    return channel;
+  }
+
+  /** R09, R12: typed text, so only through redactionFilter; with none bound, the user agent is not recorded. */
+  function userAgentOf(ua) {
+    if (!redactionFilter || ua === undefined || ua === null || ua === "") return undefined;
+    return String(redactionFilter.text(cutBytes(String(ua), LIMITS.userAgent)));       // 13 encodes and cuts again
+  }
+
+  return {
+    /**
+     * One identity proof (R01). `attempt` comes from server code: flow, outcome, category, channel, and the typed
+     * identifier, accountId (only when the account exists), userAgent, priorFailures, actorType for a success.
+     * Only these keys are read (no spread). Returns the write status, 12's verdict and the identifierHash.
+     */
+    async record(ctx, attempt) {
+      const c = contextOf(ctx);
+      const a = attempt ?? {};
+      const eventType = FLOWS[a.flow];
+      if (!eventType) throw bug(`flow must be one of ${Object.keys(FLOWS).join(", ")}`);
+      if (!["success", "failure", "denied"].includes(a.outcome)) throw bug("outcome must be success, failure or denied");
+      if (a.outcome === "success" ? a.category !== undefined : !FAILURE_CATEGORIES.includes(a.category))   // R07, R08
+        throw bug("a failure or denial needs a category from FAILURE_CATEGORIES, chosen in code; a success has none");
+      if (a.accountId !== undefined && a.accountId !== null && !isId(a.accountId)) throw bug("accountId must be an opaque ID");
+      const accountId = a.accountId ?? null;
+      const channel = channelOf(a.channel);
+      const identifierHash = await hashOf(a.identifier, c.requestId);                  // never the typed value (R09)
+      const key = identifierHash === undefined ? accountId : identifierHash;           // null: hashing failed, key unknown
+
+      let actor;
+      let priorFailures;
+      if (a.outcome === "success") {
+        if (!accountId) throw bug("a success names the account that signed in");
+        actor = { actorId: accountId, actorType: a.actorType === "staff" ? "staff" : "user" };
+        priorFailures = await priorFailuresFor(a.flow, key, a.priorFailures, c.requestId);
+        if (successes === "after-failures" && priorFailures === 0)                      // D2; unknown counts are recorded
+          return { status: "skipped", limited: false, identifierHash: identifierHash ?? undefined };
+      } else {
+        actor = failingActor(c, eventType);                                            // not the account: unproven
+      }
+      const event = {
+        eventType, outcome: a.outcome, ...actor, subjectId: accountId,
+        resourceType: "auth", resourceId: channel, purposeId, requestId: c.requestId, sourceAddress: c.sourceAddress,
+        ...(a.outcome === "success" ? {} : { failureCategory: a.category }),
+        ...(priorFailures === undefined ? {} : { priorFailures }),
+        ...(identifiers === "hash" && identifierHash ? { identifierHash } : {}),
+        ...(userAgentOf(a.userAgent) === undefined ? {} : { userAgent: userAgentOf(a.userAgent) }),
+      };
+      const status = await write(event);
+      const verdict = a.outcome === "failure" ? await feed(a.flow, key, c.requestId) : { limited: false };
+      return { status, ...verdict, identifierHash: identifierHash ?? undefined };
+    },
+
+    /** R02: a rate-limit refusal (or, with D1 "all", a validation rejection) on any route, under the route's eventType. */
+    async recordRefusal(ctx, { eventType, resourceType, resourceId = null, subjectId = null, category } = {}) {
+      const c = contextOf(ctx);
+      if (!REFUSAL_CATEGORIES.includes(category)) throw bug("category must be rate_limited or invalid_input; authorisation refusals go to 07's guard");
+      if (typeof eventType !== "string" || typeof resourceType !== "string" || !TOKEN.test(resourceType)) throw bug("eventType and resourceType are required");
+      if (scope === "identity" || (category === "invalid_input" && scope !== "all")) return { status: "skipped" };
+      return { status: await write({
+        eventType, outcome: "denied", ...failingActor(c, eventType), subjectId, resourceType, resourceId, purposeId,
+        requestId: c.requestId, sourceAddress: c.sourceAddress, failureCategory: category,
+      }) };
+    },
+
+    /** R04: lock, with the cause as the actor: the lockout service (automatic) or the staff member from the session. */
+    recordLock: (ctx, input) => lockEvent("auth.lock", ctx, input),
+    /** R04: unlock: by staff, or automatic when the lock expires. */
+    recordUnlock: (ctx, input) => lockEvent("auth.unlock", ctx, input),
+
+    /** R13: write buffered events in order, each once; stops at the first failure. Run on a timer and at start-up. */
+    async replay() {
+      let written = 0;
+      while ((await eventBuffer.size()) > 0) {
+        const event = await eventBuffer.peek();
+        try { await auditRecorder.write(event); } catch { break; }
+        await eventBuffer.shift();
+        written += 1;
+      }
+      return { written, pending: await eventBuffer.size() };
+    },
+    pending: () => eventBuffer.size(),
+  };
+
+  async function lockEvent(eventType, ctx, { accountId, by } = {}) {
+    const c = contextOf(ctx);
+    if (!isId(accountId)) throw bug("accountId must be an opaque ID");
+    if (by !== "automatic" && by !== "staff") throw bug('by must be "automatic" or "staff"');
+    if (by === "staff" && c.actorType !== "staff") throw new AttemptError(403, "staff_only", "Only staff can lock or unlock an account.");
+    const actor = by === "automatic" ? { actorId: serviceActorId, actorType: "service" } : { actorId: c.actorId, actorType: "staff" };
+    return { status: await write({
+      eventType, outcome: "success", ...actor, subjectId: accountId, resourceType: "account", resourceId: accountId,
+      purposeId, requestId: c.requestId, sourceAddress: c.sourceAddress,
+    }) };
+  }
+}
