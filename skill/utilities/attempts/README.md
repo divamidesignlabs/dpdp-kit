@@ -206,7 +206,9 @@ CREATE TABLE attempt_spool (seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NO
 import Database from "better-sqlite3";
 const db = new Database(process.env.ATTEMPT_SPOOL_PATH ?? "var/attempt-spool.db");
 db.pragma("journal_mode = WAL"); db.pragma("synchronous = FULL");               // a pushed event survives a crash
-db.exec("CREATE TABLE IF NOT EXISTS attempt_spool (seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL)");
+// the table comes from a migration (the CREATE TABLE above), never from start-up code (SKILL.md "Database safety")
+if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attempt_spool'").get())
+  throw new Error("attempt_spool missing: run the migrations first");
 export const attemptSpool = {
   durable: true,
   push: (event) => { db.prepare("INSERT INTO attempt_spool (event) VALUES (?)").run(JSON.stringify(event)); },

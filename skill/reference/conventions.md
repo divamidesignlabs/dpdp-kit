@@ -578,6 +578,23 @@ and the team's answer goes into `.dpdp-kit/project-bindings.md`. Rules state the
 | Response period for access, correction and erasure requests | Not set by law. Default: the same as the grievance period, `TBD — owner`. | 31 |
 | TLS | TLS 1.2 or later, Mozilla "Intermediate" cipher suites, HSTS for 2 years | 25 |
 
+## Database safety (summary; the rule is in SKILL.md)
+
+`SKILL.md` "Database safety" applies to every control in both modes. In short:
+- Write migrations and data scripts freely; **run** a migration, schema change, data change, import or restore only
+  after the user approves that operation, on that database, in that environment. A change to any of the three needs
+  a new approval.
+- The only exception: an isolated database created in the current session for testing, with no real or shared data.
+- Production and shared databases change only through the authorised deployment process (DB-24 `migrationPipeline`);
+  Claude prepares the migration and pull request.
+- Schema changes are versioned migrations in the project's migration tool (DB-24 `migrationTool`), never in
+  application start-up code.
+- Destructive operations state their impact and the verified backup before approval; personal data is erased
+  through 17 and DB-12.
+- Assess mode does not change databases.
+
+Controls and utility READMEs that show DDL (PostgreSQL and SQLite tables) give migration content, not start-up code.
+
 ## Source tags
 
 Every Rule ends with the source that makes it a rule:

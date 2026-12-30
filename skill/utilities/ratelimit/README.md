@@ -208,7 +208,10 @@ has its own lock and its own queue:
 import Database from "better-sqlite3";
 const counterDb = new Database(process.env.RATELIMIT_DB ?? "ratelimit.db");   // NOT the app's database file
 counterDb.pragma("journal_mode = WAL");
-counterDb.exec("CREATE TABLE IF NOT EXISTS rate_limit_state (key TEXT PRIMARY KEY, state TEXT NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID");
+// migration for this file (never start-up code, SKILL.md "Database safety"):
+//   CREATE TABLE rate_limit_state (key TEXT PRIMARY KEY, state TEXT NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;
+if (!counterDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rate_limit_state'").get())
+  throw new Error("rate_limit_state missing: run the migrations first");
 // counterStore below, with db = counterDb and a queue of its own
 ```
 
