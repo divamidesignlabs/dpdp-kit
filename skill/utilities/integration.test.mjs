@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAuditContext, createAuditRecorder, createMemoryAdapter as createAuditAdapter } from "./audit/audit.mjs";
-import { createAuthorizationGuard, createMemoryRoleStore, createRoleAdmin, createScopeResolver, loadCatalogue } from "./access/access.mjs";
+import { createAuthorizationGuard, createMemoryRoleStore, createRoleAdmin, createScopeResolver, loadCatalogue, toHttp as accessToHttp } from "./access/access.mjs";
 import { createConsentCapture, createConsentStore, createMemoryAdapter as createConsentAdapter } from "./consent/consent.mjs";
 import { loadRegisters } from "./registers/registers.mjs";
 import { createMemoryProvider, createSecretStore } from "./secrets/secrets.mjs";
@@ -38,9 +38,9 @@ import { createBreachNotices, createMemoryAdapter as createBreachAdapter } from 
 import { createGuardian, createMemoryOrderAdapter, guardianConsentGuard } from "./guardian/guardian.mjs";
 import { createContactSource, createMemoryAdapter as createContactAdapter, validateContact } from "./contact/contact.mjs";
 import { createCaptchaVerifier, createMemoryAdapter as createCaptchaStore } from "./captcha/captcha.mjs";
-import { base32Decode, createMemoryAdapter as createMfaAdapter, createMfa, loadAuthPolicy, totpCode } from "./mfa/mfa.mjs";
+import { base32Decode, createMemoryAdapter as createMfaAdapter, createMfa, hashPassword, loadAuthPolicy, totpCode, verifyPassword } from "./mfa/mfa.mjs";
 import { createMemoryAdapter as createTokenAdapter, createTokenIssuer, createTokenValidator } from "./tokens/tokens.mjs";
-import { createActorRegistry, createIdentityEraser, createMemoryAdapter as createIdsAdapter, createRedactionFilter } from "./ids/ids.mjs";
+import { createActorRegistry, createIdentityEraser, createIdentityMap, createMemoryAdapter as createIdsAdapter, createRedactionFilter, toHttp as idsToHttp } from "./ids/ids.mjs";
 import { createLogExpiryJob, createLogIntegrity, createMemoryLogAdapter, createMemoryLogStore, loadLogPlan } from "./logretention/logretention.mjs";
 import { createAlertForwarder, createCollector, createMemoryOutbox, createSiemShipper } from "./siem/siem.mjs";
 import { HSM_PROTECTION, createAadhaarHandling, createMemoryVaultAdapter, verhoeffValid } from "./aadhaar/aadhaar.mjs";
@@ -1232,6 +1232,8 @@ const LOG_INVENTORY = { reviewedAt: "2026-12-01", stores: [{ store: "audit-db", 
   location: { country: "IN", region: "ap-south-1" }, kind: "live", periodDays: 366, disposal: "row-delete" }] };
 const LOGIN_5 = { method: "POST", path: "/api/login" };
 const ACCOUNTS_5 = { "asha@example.in": { id: "u1", password: "a long pass phrase" }, "sam@example.in": { id: "s1", password: "staff pass phrase" } };
+/** 06's credentialStore reads the stored hash for the password step-up of accounts with no factor. */
+const HASHES_5 = (async () => Object.fromEntries(await Promise.all(Object.values(ACCOUNTS_5).map(async (a) => [a.id, await hashPassword(a.password)]))))();
 const SIEM_KEY = "siem-sender-key";
 const AADHAAR = (() => { for (let d = 0; d < 10; d++) if (verhoeffValid(`23456789012${d}`)) return `23456789012${d}`; throw new Error("none"); })();
 const ed = generateKeyPairSync("ed25519");
@@ -1275,14 +1277,15 @@ function app5() {
   const captchaVerifier = realCaptchaVerifier({ secretStore, clockSource, alertSink, auditRecorder, recipientRegister: registers.recipientRegister });   // 29
   const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier, notifier, auditRecorder,
     alertSink, clockSource, authorizationGuard }, { securityPurposeId: SECURITY });
-  const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink, eventBuffer: { ...createMemoryEventBuffer(), durable: true } },
-    { purposeId: SECURITY });                                                                  // 14
+  const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink, eventBuffer: { ...createMemoryEventBuffer(), durable: true },
+    redactionFilter }, { purposeId: SECURITY });                                               // 14, with 08's filter for the User-Agent
   // 06 after 14. Host bindings: the password list, the passkey library and the IdP keys (none used here).
   const hostIdentityVerifier = { verify: async ({ subjectId, strength, proof }) => ({ verified: proof === "id-checked", subjectId, method: strength, ref: `${strength}-1` }) };
   const mfa = createMfa({ adapter: createMfaAdapter(), authPolicy: loadAuthPolicy({ routes: [{ ...LOGIN_5, kind: "password", factors: ["password"] },
     { method: "POST", path: "/api/login/second", kind: "second-factor", factors: ["passkey", "totp", "recovery"] }] }),
   sessionStore, rateLimiter, attempts, auditRecorder, authorizationGuard, roleStore, secretStore, notifier, alertSink, clockSource,
-  credentialStore: { isBreached: async () => false, setPasswordHash: async () => {} }, identityVerifier: hostIdentityVerifier,
+  credentialStore: { isBreached: async () => false, setPasswordHash: async (id, h) => { (await HASHES_5)[id] = h; },
+    passwordHash: async (id) => (await HASHES_5)[id] ?? null }, identityVerifier: hostIdentityVerifier,
   webauthnVerifier: { verifyAssertion: async () => ({ verified: false }), verifyRegistration: async () => ({ verified: false }) },
   identityProviderClient: { jwks: async () => ({ keys: [] }) } },
   { securityPurposeId: SECURITY, origin: "https://app.example.in", rpId: "example.in" });     // resetLinkMinutes TBD: mfa-provisional
@@ -1308,6 +1311,8 @@ function app5() {
   const actorRegistry = createActorRegistry({ adapter: idsAdapter, identifierHasher, auditRecorder, clockSource, alertSink, sessionStore,
     purposeRegister: registers.purposeRegister }, { purposeId: ACCOUNT });                     // 08 after 14's hasher
   const identityEraser = createIdentityEraser({ adapter: idsAdapter }, { classIds: ["account.identifiers"] });
+  const identityMappingStore = createIdentityMap({ adapter: idsAdapter, auditRecorder, clockSource, alertSink, authorizationGuard,
+    recipientRegister: registers.recipientRegister }, { purposeId: ACCOUNT });                 // 08's public IDs, same store
   const erasureLedger = createMemoryErasureLedger();
   const erasureQueue = createErasureQueue({ adapter: createMemoryQueueAdapter(), dataInventory: registers.dataInventory,
     recipientRegister: registers.recipientRegister, purposeRegister: registers.purposeRegister, legalHoldRegister, retentionSchedule,
@@ -1358,7 +1363,7 @@ function app5() {
   const code = (secret) => totpCode(base32Decode(secret), Math.floor(now.getTime() / 30000));
   const records = (type) => auditAdapter.records().filter((r) => !type || r.eventType === type);
   return { alerts, sent, shipped, records, auditContext, sessionStore, sessionGuard, mfa, tokenIssuer, tokenValidator, contactSource,
-    requestRegister, exporter, actorRegistry, identityEraser, erasureQueue, erasureLedger, legalHoldRegister, aadhaar, fieldCipher,
+    requestRegister, exporter, actorRegistry, identityEraser, identityMappingStore, authorizationGuard, erasureQueue, erasureLedger, legalHoldRegister, aadhaar, fieldCipher,
     logStores, logExpiryJob, logIntegrity, shipper, alertSink, redactionFilter, password, publicCtx, ctxOf, code, auditAdapter, auditRecorder,
     advance: (ms) => { now = new Date(now.getTime() + ms); } };
 }
@@ -1519,4 +1524,58 @@ test("batch 5: 37's gate over the kit's own tests (20 and 29) maps every result 
   assert.deepEqual(report.problems.filter((p) => p.severity === "error"), []);
   assert.equal(report.ok, true);
   for (const id of ["20", "29"]) assert.ok(report.controls.find((c) => c.id === id).tests.some((t) => t.status === "pass"), id);
+});
+
+test("batch 5: 08's 404 for an unknown or restricted public ID is 07's out-of-scope answer, byte for byte; output shows \"restricted\"", async () => {
+  const a = app5();
+  const outOfScope = await a.authorizationGuard.require("u1", "personal-data:export", "s1").then(() => "allowed", (e) => JSON.stringify(accessToHttp(e)));
+  const admin = a.auditContext.fromRequest({ session: { actorId: "s2", actorType: "staff" }, requestId: "req-s2", socket: { remoteAddress: "203.0.113.9" }, headers: {} });
+  const { actorId } = await a.actorRegistry.register(admin, { actorType: "user", loginName: "priya.sharma@example.in" });
+  const pub = await a.identityMappingStore.publicIdFor("account", actorId, { subjectId: actorId });
+  const unknown = await a.identityMappingStore.internalKeyFor("account", "7c9e6679-7425-40de-944b-e07fc1f90ae7").catch((e) => JSON.stringify(idsToHttp(e)));
+  await a.erasureQueue.request({ subjectId: actorId, classIds: ["account.identifiers"], trigger: "request" });
+  await a.erasureQueue.runErasure({ subjectId: actorId, classIds: ["account.identifiers"], trigger: "request" });   // 17 restricts now
+  const restricted = await a.identityMappingStore.internalKeyFor("account", pub).catch((e) => JSON.stringify(idsToHttp(e)));
+  assert.deepEqual([unknown, restricted], [outOfScope, outOfScope]);
+  assert.equal(await a.identityMappingStore.displayIdFor("account", actorId), "restricted");         // a CSV line, never the internal key
+  await assert.rejects(a.identityMappingStore.publicIdFor("account", actorId), (e) => e.status === 409);
+});
+
+test("batch 5: a learner with no second factor steps up with her password (06 D1) for 19's download and changes her password; 14 records the User-Agent", async () => {
+  const a = app5();
+  const UA = "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0";
+  const user = await a.mfa.afterPassword({ ...a.publicCtx(), userAgent: UA }, { route: LOGIN_5, accountId: "u1", identifierHash: "h".repeat(43), priorFailures: 0 });
+  assert.equal(user.status, 200);
+  assert.equal(a.records("auth.signin").at(-1).userAgent, UA);                                          // 06 -> 14 -> 13
+  const ctx = a.ctxOf(user.session);
+  const session = { actorId: "u1", actorType: "user", requestId: ctx.requestId, sourceAddress: ctx.sourceAddress };
+  await assert.rejects(a.exporter.exportMine(session, { proof: { method: "password", password: "wrong pass phrase" } }), (e) => e.status === 401);
+  const res = await a.exporter.exportMine(session, { proof: { method: "password", password: ACCOUNTS_5["asha@example.in"].password } });
+  assert.equal(res.status, 200);
+  const row = await a.requestRegister.get(a.records("data.export").at(-1).rightsRequestId);
+  assert.deepEqual([row.subjectId, row.status, row.verificationMethod], ["u1", "closed", "step-up"]);    // 31 keeps the strength asked
+  assert.deepEqual(a.records("auth.stepup").map((r) => [r.subjectId, r.outcome]), [["u1", "failure"], ["u1", "success"]]);
+  // Staff (D1 requires a factor) cannot use the password route, even with the right password.
+  assert.deepEqual(await a.mfa.identityVerifier.verify({ subjectId: "s1", strength: "step-up", proof: { method: "password", password: ACCOUNTS_5["sam@example.in"].password } }),
+    { verified: false });
+  assert.deepEqual(await a.mfa.changePassword(user.session, ctx, { newPassword: "a brand new long phrase", currentPassword: ACCOUNTS_5["asha@example.in"].password }), { changed: true });
+  assert.ok(await verifyPassword((await HASHES_5).u1, "a brand new long phrase"));
+});
+
+test("batch 5: 37 runs a suite through its own command (node --import ... --test) and counts a T-case marked N/A as met, listed in the evidence", async () => {
+  const here = fileURLToPath(new URL(".", import.meta.url));
+  const controls = await loadControls(fileURLToPath(new URL("../controls", import.meta.url)));
+  const [suite] = kitSuites(controls, here).filter((x) => x.control === "20");
+  const results = await runSuites([{ ...suite, args: ["--import", "data:text/javascript,globalThis.__viaImport = 1", "--test"] }]);
+  assert.ok(results.length > 5 && results.every((r) => r.status === "pass"), JSON.stringify(results.filter((r) => r.status !== "pass")));
+  const first = evaluate({ controls, results }, { clockSource: { now: () => new Date("2026-12-30T10:00:00.000Z") }, gate: ["20"] });
+  const open = first.controls.find((c) => c.id === "20").tests.find((t) => t.status === "missing" || t.status === "manual");
+  assert.ok(open, "20 has a case the kit's tests do not prove");
+  const reason = "the host proves it in its own browser suite";
+  const report = evaluate({ controls, results }, { clockSource: { now: () => new Date("2026-12-30T10:00:00.000Z") }, gate: ["20"],
+    notApplicable: [{ control: "20", test: open.id, reason }] });
+  const t = report.controls.find((c) => c.id === "20").tests.find((x) => x.id === open.id);
+  assert.deepEqual([t.status, t.naReason], ["n/a", reason]);
+  assert.deepEqual(report.notApplicable, [{ control: "20", test: open.id, reason }]);
+  assert.ok(!report.problems.some((p) => p.id === open.id));
 });

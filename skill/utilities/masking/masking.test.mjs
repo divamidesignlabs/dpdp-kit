@@ -533,6 +533,28 @@ test("T12 a refresh publishes only after a clean scan of the staged output; a pl
   assert.deepEqual([broken.calls.at(-1), broken.staging.size, broken.target.size], ["discard", 0, 0]);
 });
 
+test("T12 postLoad (13's and 16's triggers) runs once after publish, never on a discarded refresh; its failure is alerted", async () => {
+  const a = setup();
+  const users = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, full_name: `P${i}`, email: `p${i}@gmail.com`, customer_ref: `C-${i}` }));
+  const job = refreshJob(a, { users });
+  const outbox = [];
+  let triggers = false;
+  job.steps.publish = async () => { job.calls.push("publish"); for (const [t, rows] of job.staging) { job.target.set(t, rows); if (triggers) outbox.push(...rows); } };
+  const ok = await runRefresh({ ...job.steps, postLoad: async (staged) => { job.calls.push(`postLoad:${staged.location}`); triggers = true; } });
+  assert.equal(ok.published, true);
+  assert.deepEqual(job.calls, ["mask", "sample:users", "publish", "postLoad:staging/run-1"]);
+  assert.equal(outbox.length, 0);                                            // the load ran before the outbox trigger existed
+  const leaky = refreshJob(a, { users });
+  leaky.steps.mask = async () => { leaky.staging.set("users", [{ id: 1, email: "asha.9876543210@gmail.com" }]); return { location: "staging/run-1", tables: { users: 1 } }; };
+  let ran = false;
+  assert.equal((await runRefresh({ ...leaky.steps, postLoad: () => { ran = true; } })).published, false);
+  assert.equal(ran, false);
+  const broken = refreshJob(a, { users });
+  await assert.rejects(runRefresh({ ...broken.steps, postLoad: () => { throw new Error("trigger DDL failed"); } }), /trigger DDL failed/);
+  assert.deepEqual(a.alerts.filter((x) => x.name === "nonprod-refresh-postload-failed").map((x) => x.tables), [["users"]]);
+  await assert.rejects(runRefresh({ ...broken.steps, postLoad: "x" }), /postLoad must be a function/);
+});
+
 test("T13 a complete refresh record is stored with its data.create audit record; approver, sample and permission are enforced", async () => {
   const a = setup();
   const r = await a.refreshLog.record({ id: "ops1", type: "staff" }, { ...entry(), id: "client-id", doneBy: "owner1", at: "1999-01-01T00:00:00.000Z" },

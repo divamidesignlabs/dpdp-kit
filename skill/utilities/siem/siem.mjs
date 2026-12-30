@@ -195,9 +195,9 @@ function alertFields(p) {
  * that cannot be forwarded safely (the shipper dead-letters it and alerts; it is never dropped silently).
  * @returns {{ record: object, line: string, redactionHit: boolean }}
  */
-export function toSiemRecord(entry, { source, redactionFilter, requestIdPattern = REQUEST_ID_PATTERN, idFactory = randomUUID }) {
+export function toSiemRecord(entry, { source, redactionFilter, requestIdPattern = REQUEST_ID_PATTERN, idFactory = randomUUID, outboxPrefix = "" }) {
   if (!entry || !["audit", "alert"].includes(entry.kind)) throw invalid("kind must be audit or alert");
-  const head = { schema: SCHEMA, kind: entry.kind, source, outboxId: String(entry.id) };
+  const head = { schema: SCHEMA, kind: entry.kind, source, outboxId: `${outboxPrefix}${entry.id}` };
   const body = entry.kind === "audit" ? auditFields(entry.payload, requestIdPattern, () => String(idFactory())) : alertFields(entry.payload);
   const { record, hit } = redactRecord({ ...head, ...body }, redactionFilter);                         // R07, at the source
   const line = toLine(record);
@@ -254,14 +254,22 @@ export function verifyBatch(batch, key) {
 // ---- 4. Shipper (R10, R11, R12, R20) --------------------------------------------------------------------------------
 
 /**
- * The library form of `logShipper`. Reads the durable outbox (13's records arrive there in the same transaction, by a
- * trigger; alerts by createAlertForwarder), sends signed batches through `siemStore.send`, and deletes entries only
- * once the SIEM acknowledged them: at least once, never dropped. Opens no transaction around another binding (rule 9).
+ * The library form of `logShipper`. Reads the durable outboxes (13's records arrive in one in the same transaction, by
+ * a trigger; alerts in another by createAlertForwarder), sends signed batches through `siemStore.send`, and deletes
+ * entries only once the SIEM acknowledged them: at least once, never dropped. `outboxes: [audit, alert]` ships several
+ * in one shipper (each in its own order; with more than one, a record's `outboxId` is `<index>:<id>` so ids from
+ * different outboxes never collide); `outbox` is the one-outbox form. Opens no transaction around another binding (rule 9).
  */
 export function createSiemShipper(deps, options) {
-  const { outbox, siemStore, secretStore, redactionFilter, alertSink, clockSource, auditRecorder, idFactory = randomUUID } = deps ?? {};
-  for (const [k, v] of Object.entries({ outbox, siemStore, secretStore, redactionFilter, alertSink, clockSource, auditRecorder }))
+  const { outbox, outboxes: many, siemStore, secretStore, redactionFilter, alertSink, clockSource, auditRecorder, idFactory = randomUUID } = deps ?? {};
+  if (outbox && many) throw new Error("createSiemShipper takes outbox or outboxes, not both");
+  const outboxes = many ?? (outbox ? [outbox] : []);
+  if (!Array.isArray(outboxes) || !outboxes.length || !outboxes.every((o) => typeof o?.transaction === "function"))
+    throw new Error("createSiemShipper needs outbox (or outboxes: a non-empty list)");
+  if (new Set(outboxes).size !== outboxes.length) throw new Error("outboxes lists the same outbox twice");
+  for (const [k, v] of Object.entries({ siemStore, secretStore, redactionFilter, alertSink, clockSource, auditRecorder }))
     if (!v) throw new Error(`createSiemShipper needs ${k}`);
+  const prefixOf = (i) => (outboxes.length > 1 ? `${i}:` : "");
   const { source, keyName, capacity, securityPurposeId, batchSize = 500, serviceActorId = "siem-shipper",
     store = "siem", gapSeconds = DEFAULT_GAP_SECONDS, failAlertAfter = 3, leaseSeconds = 60, maxBackoffSeconds = 300,
     highWaterFraction = 0.8, failClosedActions = [], requestIdPattern = REQUEST_ID_PATTERN } = options ?? {};
@@ -275,7 +283,6 @@ export function createSiemShipper(deps, options) {
   const state = { failures: 0, failingSince: null, gapRecorded: false, lastDeliveryAt: null, deadLetters: 0,
     stopped: false, high: false, full: false, stats: { pending: 0, dead: 0 } };
   const now = () => clockSource.now();
-  const tx = (work) => outbox.transaction(work);
 
   async function recordGap(at) {                                              // R20: the outage leaves a local record
     try {
@@ -286,9 +293,9 @@ export function createSiemShipper(deps, options) {
     } catch { /* 13 has already alerted audit-write-failed; try again on the next failure */ }
   }
 
-  async function failed(entries, error) {                                    // R10: keep, back off, retry
+  async function failed(ob, entries, error) {                                // R10: keep, back off, retry
     const t = now();
-    await tx((t2) => outbox.retry(t2, entries.map((e) => ({
+    await ob.transaction((t2) => ob.retry(t2, entries.map((e) => ({
       id: e.id, nextAttemptAt: iso(new Date(t.getTime() + 1000 * Math.min(maxBackoffSeconds, 2 ** Math.min(e.attempts ?? 0, 20)))),
     }))));
     state.failures += 1;
@@ -301,7 +308,9 @@ export function createSiemShipper(deps, options) {
   }
 
   async function check() {                                                    // R20: buffer over its threshold
-    state.stats = await tx((t) => outbox.stats(t));
+    const all = [];
+    for (const ob of outboxes) all.push(await ob.transaction((t) => ob.stats(t)));
+    state.stats = { pending: all.reduce((n, x) => n + x.pending, 0), dead: all.reduce((n, x) => n + x.dead, 0) };
     const fill = (state.stats.pending + state.stats.dead) / capacity;
     if (fill >= highWaterFraction && !state.high) await safeRaise(alertSink, ALERTS.bufferHigh, { source, fill: Math.round(fill * 100), capacity });
     if (fill >= 1 && !state.full) await safeRaise(alertSink, ALERTS.bufferFull, { source, capacity });
@@ -320,26 +329,43 @@ export function createSiemShipper(deps, options) {
 
   async function ship() {
     if (state.stopped) return { sent: 0, stopped: true };
+    const out = { sent: 0, batchIds: [], deadLettered: 0 };
+    let delivered = false;
+    for (let i = 0; i < outboxes.length; i += 1) {                            // each outbox in its own order, none skipped
+      const r = await shipFrom(outboxes[i], prefixOf(i));
+      out.sent += r.sent;
+      out.batchIds.push(...(r.batchIds ?? []));
+      out.deadLettered += r.deadLettered ?? 0;
+      if (r.failed) { out.failed = (out.failed ?? 0) + r.failed; out.reason ??= r.reason; }
+      delivered ||= r.delivered === true;
+    }
+    if (delivered && !out.failed) Object.assign(state, { failures: 0, failingSince: null, gapRecorded: false, lastDeliveryAt: iso(now()) });
+    await check();
+    return out;
+  }
+
+  async function shipFrom(ob, outboxPrefix) {
     const t = now();
-    const entries = await tx((t2) => outbox.claim(t2, { limit: batchSize, now: iso(t), leaseUntil: iso(new Date(t.getTime() + leaseSeconds * 1000)) }));
-    if (!entries.length) { await check(); return { sent: 0 }; }
+    const tx = (work) => ob.transaction(work);
+    const entries = await tx((t2) => ob.claim(t2, { limit: batchSize, now: iso(t), leaseUntil: iso(new Date(t.getTime() + leaseSeconds * 1000)) }));
+    if (!entries.length) return { sent: 0 };
     const good = [];
     const bad = [];
     let hits = 0;
     for (const e of entries) {
       try {
-        const out = toSiemRecord(e, { source, redactionFilter, requestIdPattern, idFactory });
+        const out = toSiemRecord(e, { source, redactionFilter, requestIdPattern, idFactory, outboxPrefix });
         if (out.redactionHit) hits += 1;
         good.push({ e, record: out.record });
       } catch (err) { bad.push({ e, reason: err?.code === "record_invalid" ? "record_invalid" : "format_failed" }); }
     }
     if (hits) await safeRaise(alertSink, ALERTS.redactionHit, { source, side: "source", count: hits });
     if (bad.length) {                                                         // R11: kept and alerted, not dropped
-      await tx((t2) => outbox.deadLetter(t2, bad.map((b) => b.e.id), bad[0].reason));
+      await tx((t2) => ob.deadLetter(t2, bad.map((b) => b.e.id), bad[0].reason));
       state.deadLetters += bad.length;
       await safeRaise(alertSink, ALERTS.deadLettered, { source, count: bad.length, reason: bad[0].reason });
     }
-    if (!good.length) { await check(); return { sent: 0, deadLettered: bad.length }; }
+    if (!good.length) return { sent: 0, deadLettered: bad.length };
     const groups = new Map();
     for (const g of good) groups.set(g.e.kind, [...(groups.get(g.e.kind) ?? []), g]);
     let sent = 0;
@@ -353,16 +379,14 @@ export function createSiemShipper(deps, options) {
         const receipt = await siemStore.send(batch);
         if (!receipt || receipt.acknowledged !== true) throw new SiemError(502, "not_acknowledged", "the SIEM did not acknowledge the batch");
       } catch (error) {
-        failure = await failed(items.map((g) => g.e), error);
+        failure = await failed(ob, items.map((g) => g.e), error);
         continue;
       }
-      await tx((t2) => outbox.ack(t2, items.map((g) => g.e.id)));           // only now: at least once
+      await tx((t2) => ob.ack(t2, items.map((g) => g.e.id)));               // only now: at least once
       sent += items.length;
       batchIds.push(batch.batchId);
     }
-    if (!failure) Object.assign(state, { failures: 0, failingSince: null, gapRecorded: false, lastDeliveryAt: iso(now()) });
-    await check();
-    return { sent, batchIds, deadLettered: bad.length, ...(failure ? { failed: failure.failed, reason: failure.reason } : {}) };
+    return { sent, batchIds, deadLettered: bad.length, delivered: !failure, ...(failure ? { failed: failure.failed, reason: failure.reason } : {}) };
   }
 
   /** D6: refuse a listed admin action while logs cannot leave (buffer full, outage past the D8 time, stopped). */

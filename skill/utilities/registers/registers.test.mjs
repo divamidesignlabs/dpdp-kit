@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  CHILD_RESTRICTED_KINDS, DEFAULT_RESTRICTED_COUNTRIES, RegisterError, checkRegisters, loadRegisters, toHttp,
+  CHILD_RESTRICTED_KINDS, DEFAULT_RESTRICTED_COUNTRIES, RegisterError, checkRegisters, loadRegisters, storeForTable, toHttp,
 } from "./registers.mjs";
 
 const CHECK = { date: "2026-12-01", s16_1: "clear", s16_2: "none", r15: "none", by: "privacy owner" };
@@ -334,4 +334,21 @@ test("toHttp hides register details behind a 500 and passes 4xx through", () => 
   assert.equal(error.code, "registers_invalid");
   assert.deepEqual(toHttp(error), { status: 500, body: { error: "internal_error", message: "The request could not be completed." } });
   assert.equal(toHttp(new RegisterError(404, "unknown_purpose", "x")).status, 404);
+});
+
+test("storeForTable maps a table to the one store whose fields (table.column) name it, and refuses a table in two stores", () => {
+  const f = fixture();
+  inv(f)[0].fields.push("users.email", "public_ids.public_id");               // two tables of one database: one store
+  inv(f)[1].fields.push("users.last_ip");
+  inv(f)[3].fields.push("log_lines.email");
+  const { dataInventory } = loadRegisters(f);
+  assert.equal(storeForTable(dataInventory, "public_ids"), "postgres-main");
+  assert.equal(storeForTable(dataInventory, "users"), "postgres-main");
+  assert.equal(storeForTable(dataInventory, "log_lines"), "app-logs");
+  assert.equal(storeForTable(dataInventory, "orders"), undefined);
+  assert.equal(storeForTable(dataInventory, "email"), undefined);                // a bare field names no table
+  const g = fixture();
+  inv(g)[0].fields.push("users.email");
+  inv(g)[3].fields.push("users.email_copy");
+  assert.throws(() => storeForTable(loadRegisters(g).dataInventory, "users"), (e) => e instanceof RegisterError && e.code === "table_in_two_stores");
 });

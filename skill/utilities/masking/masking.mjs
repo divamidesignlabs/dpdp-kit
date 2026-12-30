@@ -445,11 +445,17 @@ export function createNonProdGuard({ clockSource, alertSink }, options = {}) {
  * and nothing is published. A step that throws discards too, then rethrows (`staged` is undefined when `mask` itself
  * threw: `discard` then empties the staging location it writes to). The result's `tables` and `scan` feed
  * `createRefreshLog().record`. No database transaction is opened here.
+ *
+ * `postLoad(staged)`, optional, runs once after `publish` succeeded: create the target's triggers there (13's
+ * append-only triggers, 16's audit-to-outbox trigger), never before the load, so loading masked rows neither ships them
+ * to the SIEM nor trips an append-only trigger. If it throws, `nonprod-refresh-postload-failed` is raised and the error
+ * is rethrown (the data is already published: fix the triggers before the environment is used).
  */
 export async function runRefresh(steps, options = {}) {
-  const { mask, sample, publish, discard, scan = scanRows, alertSink, clockSource } = steps ?? {};
+  const { mask, sample, publish, discard, scan = scanRows, postLoad, alertSink, clockSource } = steps ?? {};
   for (const [name, fn] of Object.entries({ mask, sample, publish, discard, scan }))
     if (typeof fn !== "function") throw new Error(`runRefresh needs ${name}()`);
+  if (postLoad !== undefined && typeof postLoad !== "function") throw new Error("runRefresh postLoad must be a function");
   if (!alertSink?.raise || !clockSource?.now) throw new Error("runRefresh needs alertSink and clockSource");
   const { sampleSize = 20 } = options;
   if (!Number.isInteger(sampleSize) || sampleSize < 1) throw new Error("sampleSize (D4) must be a positive integer");
@@ -493,6 +499,12 @@ export async function runRefresh(steps, options = {}) {
     return { published: false, tables, scan: { at, hits: hitCount }, problems: problems.map((p) => `${p.table}: ${p.problem}`) };
   }
   await publish(staged);
+  if (postLoad) {
+    try { await postLoad(staged); } catch (error) {
+      await alert("nonprod-refresh-postload-failed", { tables: Object.keys(tables) });
+      throw error;
+    }
+  }
   return { published: true, tables, scan: { at, hits: 0 }, problems: [] };
 }
 

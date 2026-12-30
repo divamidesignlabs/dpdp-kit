@@ -70,6 +70,8 @@ import { clockSource, secretStore, alertSink, auditRecorder, auditContext, autho
          recipientRegister, processorNotifier, erasureQueue, notifier, requestRegister, identityVerifier } from "./bindings.js";
 import { withdrawalTaskAdapter } from "./withdrawal-adapter.js";    // your database, see "Adapter" below
 import { guardianVerifier } from "./guardian.js";                    // 32's guardian.guardianVerifier (createGuardian in ../guardian/)
+import { GUARDIAN_METHOD } from "../../../dpdp-kit/skill/utilities/guardian/guardian.mjs";
+const PARENT_CHECK = "virtual_token";                                  // 32 D2: the one parent check this host offers
 
 // authorizationGuard: the guard 02 takes. With 32 built, that is guardianConsentGuard(guard, ...), so a parent or
 // guardian withdraws for her ward with the permission she gave it under (R02, R07).
@@ -101,12 +103,16 @@ app.post("/api/staff/subjects/:subjectId/consents/withdraw", (req, res) => send(
   const verifiedIdentity = await identityVerifier.verify({ subjectId: session.subjectId, strength: "assisted", proof });
   return withdrawal.withdraw(session, req.body, { verifiedIdentity });       // the proof is never stored
 }));
-// A parent or guardian, for her ward (R07; 32 built). Same screen as her consent route; 32 verifies her first.
-app.post("/api/guardian/subjects/:subjectId/consents/withdraw", (req, res) => send(res, async () => {
+// A parent or guardian, for her ward (R07; 32 built). Same screens as her consent routes; 32 verifies her first.
+// The verification method is fixed by the route, never read from the body; 32 checks it against the ward (a child
+// needs a parent check, a guarded adult a reviewed order) and the record takes the method from 32's result only.
+const guardianRoute = (method) => (req, res) => send(res, async () => {
   const session = { ...sessionOf(req), subjectId: req.params.subjectId };   // she acts; the ward is the subject
-  const guardian = await guardianVerifier.verify(auditContext.fromRequest(req), { subjectId: session.subjectId, method: req.body.method });
+  const guardian = await guardianVerifier.verify(auditContext.fromRequest(req), { subjectId: session.subjectId, method, proof: req.body.proof });
   return withdrawal.withdraw(session, req.body, { guardian });             // 403 guardian_mismatch for another person
-}));
+});
+app.post("/api/parent/subjects/:subjectId/consents/withdraw", guardianRoute(PARENT_CHECK));      // a child (r.10)
+app.post("/api/guardian/subjects/:subjectId/consents/withdraw", guardianRoute(GUARDIAN_METHOD)); // a guarded adult (r.11)
 // Through the rights desk (31): pass the row. It must be this person's open "withdrawal" row (409 otherwise).
 //   withdrawal.withdrawAll(session, { rightsRequestId: row.requestId })     -- see ../requests/README.md "Routing"
 

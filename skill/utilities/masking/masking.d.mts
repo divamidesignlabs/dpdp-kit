@@ -152,6 +152,11 @@ export interface RefreshSteps<S extends StagedOutput = StagedOutput> {
   discard(staged: S | undefined): Promise<unknown> | unknown;
   /** Default `scanRows`. */
   scan?(rows: readonly Row[]): readonly { kind: string }[] | Promise<readonly { kind: string }[]>;
+  /**
+   * After `publish` only: create the target's triggers here (13's append-only triggers, 16's audit-to-outbox trigger),
+   * so the load neither ships masked rows to the SIEM nor trips them. A throw raises `nonprod-refresh-postload-failed`.
+   */
+  postLoad?(staged: S): Promise<unknown> | unknown;
   alertSink: AlertSink;
   clockSource: ClockSource;
 }

@@ -21,6 +21,7 @@ import { createMemoryAdapter as createSessionAdapter, createSessions } from "../
 import { createAuthThrottle, createClientAddressResolver, createMemoryStore, createRateLimiter } from "../ratelimit/ratelimit.mjs";
 import { createAttemptRecorder, createIdentifierHasher } from "../attempts/attempts.mjs";
 import { createMemoryProvider, createSecretStore } from "../secrets/secrets.mjs";
+import { createRedactionFilter } from "../ids/ids.mjs";
 
 const SECURITY = "security-monitoring";
 const ORIGIN = "https://app.example.in";
@@ -82,11 +83,12 @@ function app({ policy = {}, mfaOptions = {}, bindingsOpenTx = false, breachDown 
   const notifier = { send: async (subjectId, templateId, data, opts) => { await touch(); sent.push({ subjectId, templateId, data, opts }); return { ok: true }; } };
   const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier: { verify: async (t) => t === "human" },
     notifier, auditRecorder, alertSink, clockSource, authorizationGuard }, { securityPurposeId: SECURITY });
-  const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink }, { purposeId: SECURITY });
+  const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink, redactionFilter: createRedactionFilter() }, { purposeId: SECURITY });
   const authPolicy = loadAuthPolicy({ routes: ROUTES, identityProviders: { [ISSUER]: { clientId: "app-client" }, [ISSUER2]: { clientId: "app-client", enforced: false } }, ...policy });
   const credentialStore = {
     isBreached: async (pw) => { await touch(); if (breachDown) throw new Error("list down"); return ["correcthorsebatterystaple", "password1234"].includes(pw); },
     setPasswordHash: async (id, h) => { await touch(); hashes.set(id, h); },
+    passwordHash: async (id) => { await touch(); return hashes.get(id) ?? null; },
   };
   const identityVerifier = { verify: async (input) => { await touch(); verifierCalls.push(input); return input.proof?.document === "checked" ? { verified: true, subjectId: input.subjectId, method: "assisted", ref: "id-1" } : { verified: false }; } };
   const webauthnVerifier = {
@@ -361,9 +363,65 @@ test("T11 factor, password and D7 actions need a fresh second factor; factor cha
   const proof = { challenge: su2.challenge, method: "totp", code: a.code(secret) };
   assert.deepEqual(await a.mfa.identityVerifier.verify({ subjectId: "u1", strength: "step-up", proof }), { verified: false });
   const v = await a.mfa.identityVerifier.verify({ subjectId: "u2", strength: "step-up", proof });
-  assert.deepEqual([v.verified, v.subjectId, v.method], [true, "u2", "step-up"]);
+  assert.deepEqual([v.verified, v.subjectId, v.method, v.assurance], [true, "u2", "step-up", "multi"]);
   assert.equal((await a.mfa.identityVerifier.verify({ subjectId: "u2", strength: "step-up", proof })).verified, false);
   assert.equal((await a.mfa.identityVerifier.verify({ subjectId: "u2", strength: "assisted", proof: { document: "checked" } })).verified, true);   // host's
+});
+
+test("T11 step-up without a second factor: the password again where D1 needs none (single assurance); refused where D1 needs one", async () => {
+  const a = app();
+  const PW = "learner pass phrase one";
+  for (const id of ["u1", "s1", "u2"]) a.hashes.set(id, await hashPassword(PW));
+  const verify = (subjectId, password) => a.mfa.identityVerifier.verify({ subjectId, strength: "step-up", proof: { method: "password", password } });
+  assert.deepEqual(await verify("u1", "wrong pass phrase here"), { verified: false });
+  const v = await verify("u1", PW);
+  assert.deepEqual([v.verified, v.subjectId, v.method, v.assurance, typeof v.ref], [true, "u1", "password", "single", "string"]);
+  const stepups = a.records("auth.stepup").filter((r) => r.subjectId === "u1");
+  assert.deepEqual(stepups.map((r) => [r.outcome, r.failureCategory ?? null]), [["failure", "bad_credential"], ["success", null]]);
+  assert.deepEqual(await verify("s1", PW), { verified: false });            // staff: D1 requires a factor, holds none (fail closed)
+  await a.enrolTotp("u2");
+  assert.deepEqual(await verify("u2", PW), { verified: false });            // holds a factor: must use it
+  assert.deepEqual(await a.mfa.identityVerifier.verify({ subjectId: "u1", strength: "step-up", proof: { method: "password", password: PW },
+    session: { actorId: "u2" } }), { verified: false });                    // another person's session
+  for (let i = 0; i < 5; i++) await verify("u1", "wrong pass phrase here");
+  assert.deepEqual(await verify("u1", PW), { verified: false });            // 12's otp-verify count: locked out for the window
+  assert.equal(a.records("auth.stepup").at(-1).failureCategory, "rate_limited");
+});
+
+test("T11 password change: the current password for an account with no factor; step-up for one with a factor; refused where D1 needs one", async () => {
+  const a = app();
+  const PW = "learner pass phrase one", NEW = "another long pass phrase";
+  a.hashes.set("u1", await hashPassword(PW));
+  a.hashes.set("s1", await hashPassword(PW));
+  const { session } = await a.password("u1");
+  assert.ok(session);
+  const before = a.hashes.get("u1");
+  await rejectsWith(a.mfa.changePassword(session, a.ctxOf(session), { newPassword: NEW }), 401, "reauth_failed");
+  await rejectsWith(a.mfa.changePassword(session, a.ctxOf(session), { newPassword: NEW, currentPassword: "wrong pass phrase here" }), 401, "reauth_failed");
+  assert.equal(a.hashes.get("u1"), before);
+  assert.deepEqual(await a.mfa.changePassword(session, a.ctxOf(session), { newPassword: NEW, currentPassword: PW }), { changed: true });
+  assert.ok(await verifyPassword(a.hashes.get("u1"), NEW));
+  assert.equal(a.records("auth.password.change").length, 1);
+  const staff = await a.sessionStore.create({ actorId: "s1", actorType: "staff" }, a.anon());   // D1 requires a factor; none held
+  await rejectsWith(a.mfa.changePassword(staff, a.ctxOf(staff), { newPassword: NEW, currentPassword: PW }), 409, "no_second_factor");
+  const { session: s2 } = await a.enrolTotp("u2");
+  a.hashes.set("u2", await hashPassword(PW));
+  a.advance(16 * 60_000);
+  await rejectsWith(a.mfa.changePassword(s2, a.ctxOf(s2), { newPassword: NEW, currentPassword: PW }), 401, "step_up_required");   // the factor, not the password
+});
+
+test("T16 the User-Agent from ctx reaches 14's sign-in records, on success and on failure", async () => {
+  const a = app();
+  const UA = "Mozilla/5.0 (X11; Linux x86_64) TestBrowser/1.0";
+  const ok = await a.mfa.afterPassword({ ...a.anon(), userAgent: UA }, { route: LOGIN, accountId: "u1", identifierHash: await a.hashOf("u1@example.in"), priorFailures: 0 });
+  assert.equal(ok.status, 200);
+  assert.equal(a.records("auth.signin").at(-1).userAgent, UA);
+  const ch = await a.password("s1");                                       // staff: a challenge
+  await failed(a.mfa.complete({ ...a.anon(), userAgent: UA }, { challenge: ch.challenge, method: "totp", code: "000000" }));
+  const fail = a.records().filter((r) => r.outcome !== "success").at(-1);
+  assert.deepEqual([fail.eventType, fail.userAgent], ["auth.mfa", UA]);
+  await a.password("u1");                                                  // no userAgent in ctx: none recorded
+  assert.equal(a.records("auth.signin").at(-1).userAgent, undefined);
 });
 
 test("T12 unknown account, wrong password and wrong code give the same status and body", async () => {

@@ -328,7 +328,8 @@ export function createMfa(deps, options = {}) {
 
   const ctxOf = (ctx) => {
     if (!ctx || !isId(ctx.actorId) || typeof ctx.actorType !== "string") throw bug("pass auditContext.fromRequest(req, { publicRoute }) as ctx");
-    return { actorId: ctx.actorId, actorType: ctx.actorType, requestId: ctx.requestId ?? null, sourceAddress: ctx.sourceAddress ?? null };
+    return { actorId: ctx.actorId, actorType: ctx.actorType, requestId: ctx.requestId ?? null, sourceAddress: ctx.sourceAddress ?? null,
+      ...(typeof ctx.userAgent === "string" ? { userAgent: ctx.userAgent } : {}) };   // 13 encodes and cuts it (14 R09)
   };
   const sessionOf = (s) => {
     if (!s || !isId(s.sessionRef) || !isId(s.actorId) || !["user", "staff"].includes(s.actorType)) throw new MfaError(401, "session_required", "Please sign in.");
@@ -342,7 +343,8 @@ export function createMfa(deps, options = {}) {
     catch { await alert(ALERTS.noticeFailed, { templateId }); }
   };
   /** 14 records every attempt (R19); its 503 under D4 "closed" reaches the caller. */
-  const record = (c, a, t) => attempts.record(c, { channel: "web", ...a }, t === undefined ? {} : { tx: t });
+  const record = (c, a, t) => attempts.record(c, { channel: "web", ...a, ...(c.userAgent === undefined ? {} : { userAgent: c.userAgent }) },
+    t === undefined ? {} : { tx: t });
   const outcomeOf = (category) => (["rate_limited", "account_locked", "captcha_required"].includes(category) ? "denied" : "failure");
   const sealKey = async () => deriveKey(await secretStore.read(sealKeyName), sealKeyName);
 
@@ -507,6 +509,36 @@ export function createMfa(deps, options = {}) {
     if (breached !== false) throw new MfaError(400, "password_rejected", "That password appears in a list of breached passwords. Choose another.");
     return hashPassword(password);
   }
+  /**
+   * Step-up for an account with no second factor whose role D1 does not require one for (R14 on single-factor
+   * accounts): the current password again, counted on 12's `otp-verify` and recorded by 14 as `stepup`. An account
+   * that holds a factor must use it; an account whose role requires one and holds none is refused (fail closed).
+   * Returns `{ ok: true, ref }` or `{ ok: false, error }` (an MfaError for the caller to throw or map).
+   */
+  async function passwordStepUp(c, accountId, password) {
+    const req = await requirementFor(accountId);
+    if (!req) return { ok: false, error: new MfaError(401, "session_required", "Please sign in.") };
+    const active = await tx(async (t) => (await adapter.factorsFor(t, accountId)).filter((f) => f.status === "active"));
+    if (active.length) return { ok: false, error: new MfaError(401, "step_up_required", "Confirm it is you to continue.") };
+    if (req.mfa) return { ok: false, error: new MfaError(409, "no_second_factor", "Add a second factor first.") };
+    if (typeof credentialStore.passwordHash !== "function") return { ok: false, error: new MfaError(409, "password_check_unavailable", "Confirm it is you another way.") };
+    const actor = { ...c, actorId: accountId, actorType: req.actorType };
+    if (typeof password !== "string" || !password) return { ok: false, error: new MfaError(401, "reauth_failed", "Your current password is needed.") };
+    if (!(await rateLimiter.consume("otp-verify", `mfa:${accountId}`)).allowed) {
+      await record(actor, { flow: "stepup", outcome: "denied", category: "rate_limited", accountId });
+      return { ok: false, error: new MfaError(429, "rate_limited", "Too many tries. Try again later.") };
+    }
+    let stored;
+    try { stored = await credentialStore.passwordHash(accountId); } catch { throw new MfaError(503, "credential_store_unavailable", "Please try again shortly."); }
+    if (!(await verifyPassword(stored ?? null, password))) {
+      await record(actor, { flow: "stepup", outcome: "failure", category: "bad_credential", accountId });
+      return { ok: false, error: new MfaError(401, "reauth_failed", "That password is not right.") };
+    }
+    const ref = String(idFactory());
+    await record(actor, { flow: "stepup", outcome: "success", accountId, actorType: req.actorType });
+    return { ok: true, ref };
+  }
+
   async function verifiedClaims(issuer, idToken, nonce) {
     const p = authPolicy.provider(issuer);
     if (!p || !identityProviderClient) throw new MfaError(401, "sso_failed", "ID token refused: issuer");
@@ -612,19 +644,28 @@ export function createMfa(deps, options = {}) {
     needsStepUp: (action) => authPolicy.stepUp.actions.includes(action),
 
     /**
-     * The `identityVerifier` 19 and 31 call: `strength: "step-up"` checks a step-up proof (`{ challenge, method, code? ... }`
-     * from `beginStepUp`) for `subjectId`; every other strength goes to the host's identityVerifier.
+     * The `identityVerifier` 18, 19 and 31 call: `strength: "step-up"` checks a step-up proof (`{ challenge, method, code? ... }`
+     * from `beginStepUp`) for `subjectId` (`assurance: "multi"`). An account with no second factor whose role D1 does
+     * not require one proves step-up with `{ method: "password", password }` (`method: "password"`, `assurance:
+     * "single"`); an account whose role requires a factor and holds none is refused. Every other strength goes to the
+     * host's identityVerifier.
      */
     identityVerifier: Object.freeze({
       async verify({ subjectId, strength, proof, session } = {}) {
         if (strength !== "step-up") return identityVerifier ? identityVerifier.verify({ subjectId, strength, proof, session }) : { verified: false };
         if (!isId(subjectId) || (session?.actorId !== undefined && session.actorId !== subjectId)) return { verified: false };
+        if (proof?.method === "password") {
+          const who = await requirementFor(subjectId);
+          if (!who) return { verified: false };
+          const r = await passwordStepUp({ actorId: subjectId, actorType: who.actorType, requestId: null, sourceAddress: null }, subjectId, proof.password);
+          return r.ok ? { verified: true, subjectId, method: "password", assurance: "single", ref: r.ref } : { verified: false };
+        }
         const pending = await loadChallenge(proof?.challenge, "stepup");
         if (!pending || pending.accountId !== subjectId) return { verified: false };
         try {
           const { ch } = await prove({ actorId: subjectId, actorType: pending.data.actorType, requestId: null, sourceAddress: null }, proof.challenge, "stepup", proof,
             { onConsumed: (t, row, actor) => record(actor, { flow: "stepup", outcome: "success", accountId: row.accountId, actorType: row.data.actorType }, t) });
-          return { verified: true, subjectId, method: "step-up", ref: ch.data.ref };
+          return { verified: true, subjectId, method: "step-up", assurance: "multi", ref: ch.data.ref };
         } catch (e) { if (e?.code === "sign_in_failed") return { verified: false }; throw e; }
       },
     }),
@@ -748,10 +789,19 @@ export function createMfa(deps, options = {}) {
       return { revoked: n };
     },
 
-    /** Signed-in password change: fresh step-up, length and breached checks, other sessions ended, a notice (R08-R10, R14). */
-    async changePassword(session, ctx, { newPassword } = {}) {
+    /**
+     * Signed-in password change: fresh step-up (an account with a factor) or the current password again (an account
+     * with none whose role D1 does not require one; refused when D1 requires one), length and breached checks, other
+     * sessions ended, a notice (R08-R10, R14).
+     */
+    async changePassword(session, ctx, { newPassword, currentPassword } = {}) {
       const s = sessionOf(session), c = ctxOf(ctx);
-      await api.requireStepUp(s, "password.change");
+      const active = await tx(async (t) => (await adapter.factorsFor(t, s.actorId)).filter((f) => f.status === "active"));
+      if (active.length) await api.requireStepUp(s, "password.change");
+      else {
+        const r = await passwordStepUp(c, s.actorId, currentPassword);
+        if (!r.ok) throw r.error;
+      }
       await credentialStore.setPasswordHash(s.actorId, await preparePassword(s.actorId, newPassword));
       try { await auditRecorder.write(event("auth.password.change", c, s.actorId, "account", s.actorId)); }
       catch { await alert(ALERTS.auditFailed, { eventType: "auth.password.change", requestId: c.requestId }); }

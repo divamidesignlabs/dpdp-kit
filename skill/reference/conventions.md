@@ -95,7 +95,7 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `erasureLedger` | Append-only record of each erasure per store, kept outside the backed-up database, at least as long as the longest backup; 17 writes it and replays from it after a restore (owner 17; DB-15's `erasureReplayLog` is this ledger) |
 | `requestRegister` | Runtime: one row per rights request or grievance (owner 31) |
 | `nominationStore` | Runtime: nominees per person and the reviewed proof of death or incapacity (owner 31, s.14) |
-| `contactSource` | The one source of the DPO or contact details, per language (owner 20). Its read side is typed once as `ContactSource` (and `Contact`) in `utilities/shared-bindings.d.mts` |
+| `contactSource` | The one source of the DPO or contact details, per language (owner 20). Its read side is typed once as `ContactReader` (and `Contact`) in `utilities/shared-bindings.d.mts`; 20's full object (with `update`, `history`) is `ContactSource` in `contact.d.mts` |
 | `contactDisplayPages` | The pages that show the contact block beside the rights-desk link, signed in or not (owner 20) |
 | `rightsResponseTemplates` | The templates of every rights and grievance reply; each renders `contactSource.current()` when the reply is built (owner 20) |
 | `identityVerifier` | Re-checks who is asking before a rights action or sensitive change, at a named strength (owner 31 for the levels) |
@@ -262,7 +262,7 @@ Use these exact signatures so the same call reads the same everywhere:
   `reasonCode` and `basis`; `in_progress`, `fulfilled` and `partly_fulfilled` need a verified requester. Every caller
   passes `ctx` (`auditContext` output, or the job's) on every call. Also `.acknowledgement(requestId)`,
   `.reply(requestId)`, `.checkDeadlines()` (owner 31).
-- `identityVerifier.verify({ subjectId, strength, proof?, session? })` returns `{ verified, subjectId?, method?, ref? }`.
+- `identityVerifier.verify({ subjectId, strength, proof?, session? })` returns `{ verified, subjectId?, method?, ref?, assurance? }`.
   `strength` is `session`, `step-up`, `otp` or `assisted` (31 D4) or `contact-change` (18 D3). The caller acts only on
   `verified: true` for the same `subjectId`; the proof and session are never stored, only `method` and `ref`.
 - `erasureQueue.request({ subjectId, classIds, trigger, requestId? })` returns `{ jobIds, created }`. `trigger` is one
@@ -333,7 +333,9 @@ Use these exact signatures so the same call reads the same everywhere:
   `.complete(ctx, { challenge, method, code? | credentialId?, assertion? })` creates the 09 session;
   `.requireStepUp(session, action)` throws 401 `step_up_required` unless the session passed a second factor within
   D7's minutes (`.beginStepUp` / `.completeStepUp`). `mfa.identityVerifier` is the conventions `identityVerifier` for
-  strength `step-up` (pass it to 19 and 31); other strengths go to the host's own. A second-factor or step-up failure
+  strength `step-up` (pass it to 18, 19 and 31): a second factor (`assurance: "multi"`), or for an account with no factor
+  that D1 does not require one for `{ method: "password", password }` (`method: "password"`, `assurance: "single"`);
+  other strengths go to the host's own. A second-factor or step-up failure
   after a correct password is recorded with the account the password proved as the actor (owner 06).
 - `tokenIssuer.issue(sessionId, { clientId, audience, scope }, ctx)`, `.refresh(refreshToken, { clientId, active? },
   ctx)` (09's `forRefresh` before every rotation; a used token presented again revokes the family, `token.reuse`),

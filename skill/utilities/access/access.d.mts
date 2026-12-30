@@ -2,6 +2,9 @@
 // Keep in step with access.mjs. access.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
+import type { NotFoundBody } from "../shared-bindings.mjs";
+export type { NotFoundBody };
+
 export type ActorType = "user" | "staff" | "service" | "system";
 /**
  * Event written for an allowed on-behalf or privileged use. `null`: the caller writes its own audit event (consent,
@@ -11,7 +14,7 @@ export type PermissionEvent =
   | "data.read" | "data.create" | "data.update" | "data.delete" | "data.restrict"
   | "data.erase" | "data.disclose" | "config.change" | "notice.published";
 
-export declare const NOT_FOUND_BODY: Readonly<{ error: "not_found"; message: string }>;
+export declare const NOT_FOUND_BODY: NotFoundBody;
 export declare const FORBIDDEN_BODY: Readonly<{ error: "forbidden"; message: string }>;
 export declare const PERMISSION_PATTERN: RegExp;
 export declare const ACTION_EVENTS: Readonly<Record<string, PermissionEvent | null>>;

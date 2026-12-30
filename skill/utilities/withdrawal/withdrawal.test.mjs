@@ -243,6 +243,13 @@ test("T07 a guardian verified by 32 for the person withdraws for her (proxy and 
     ["withdrawn", "g1", true, "g1", "court-order", "ord-7", "guardianVerifier"]);
   assert.equal(w.extra, undefined);
   assert.equal((await t.consentStore.verifyChain()).ok, true);
+  // Guardian fields in the body are never read: the method and the guardian come from 32's result only.
+  const forged = { purposeId: "product-analytics", verificationMethod: "held_details", guardianSubjectId: "u9", verificationRef: "fake",
+    guardian: verified("adultB") };
+  await rejectsWith(t.w.withdraw(asG1("adultB"), forged), 403, "proxy_not_allowed");                // a body "guardian" is no verification
+  await t.w.withdraw(asG1("adultB"), forged, { guardian: verified("adultB") });
+  const b = (await t.rows("adultB")).at(-1);
+  assert.deepEqual([b.verificationMethod, b.guardianSubjectId, b.verificationRef], ["court-order", "g1", "ord-7"]);
 });
 
 test("T09 a new withdrawn row is appended with server-set fields; the granted row is unchanged and the chain verifies", async () => {

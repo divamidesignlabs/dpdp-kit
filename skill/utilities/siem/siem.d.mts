@@ -113,7 +113,9 @@ export interface OutboxEntry {
 }
 export declare function toSiemRecord(
   entry: Pick<OutboxEntry, "id" | "kind" | "payload">,
-  options: { source: string; redactionFilter: RedactionFilter; requestIdPattern?: RegExp; idFactory?: () => string },
+  options: { source: string; redactionFilter: RedactionFilter; requestIdPattern?: RegExp; idFactory?: () => string;
+    /** Put before the entry's id in `outboxId` (the shipper uses `<index>:` when it reads several outboxes). */
+    outboxPrefix?: string },
 ): { record: SiemRecord; line: string; redactionHit: boolean };
 export declare function buildBatch(
   batch: { logType: Kind; store: string; source: string; batchId: string; createdAt: string; records: readonly SiemRecord[] },
@@ -213,8 +215,12 @@ export interface SiemShipper {
   start(ctx: SiemContext): Promise<void>;
 }
 export declare function createSiemShipper<Tx>(
-  deps: {
-    outbox: Outbox<Tx>;
+  deps: (
+    /** One outbox. */
+    | { outbox: Outbox<Tx>; outboxes?: undefined }
+    /** Several (13's audit outbox and the alert outbox, each on its own connection): each shipped in its own order. */
+    | { outboxes: readonly Outbox<any>[]; outbox?: undefined }
+  ) & {
     siemStore: SiemStore;
     secretStore: SecretReader;
     redactionFilter: RedactionFilter;

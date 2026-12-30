@@ -130,6 +130,16 @@ test("T02 each log type has minimum, ceiling, basis and owner; a longer ceiling 
 
 // ---- T03, T04: the one-year minimum ----------------------------------------------------------------------------------
 
+test("T02 the schedule loads as one flat list or as { classes, logs }, with the same plan; other shapes are refused", () => {
+  const flat = plan();
+  const split = plan({ input: { retentionSchedule: { classes: SCHEDULE.filter((r) => !r.logType), logs: SCHEDULE.filter((r) => r.logType) } } });
+  assert.deepEqual(JSON.parse(JSON.stringify(split)), JSON.parse(JSON.stringify(flat)));
+  assert.deepEqual(JSON.parse(JSON.stringify(plan({ input: { retentionSchedule: { logs: SCHEDULE.filter((r) => r.logType) } } }))), JSON.parse(JSON.stringify(flat)));
+  assert.ok(codes(() => plan({ input: { retentionSchedule: { classes: [], logs: [...SCHEDULE.filter((r) => r.logType), { classId: "contact.email" }] } } })).includes("missing"));
+  assert.ok(codes(() => plan({ input: { retentionSchedule: { rows: SCHEDULE } } })).includes("bad_value"));
+  assert.ok(codes(() => plan({ input: { retentionSchedule: { classes: "x", logs: SCHEDULE.filter((r) => r.logType) } } })).includes("bad_value"));
+});
+
 test("T03 no log type is kept under a year: minimum, short stores and ceilings are refused; oldest entries checked", () => {
   assert.ok(codes(() => plan({ input: { retentionSchedule: SCHEDULE.map((r) => (r.logType === "app" ? { ...r, minimumDays: 180 } : r)) } })).includes("below_minimum"));
   assert.ok(codes(() => plan({ input: { retentionSchedule: SCHEDULE.map((r) => (r.logType === "app" ? { ...r, ceilingDays: 200 } : r)) } })).includes("below_minimum"));

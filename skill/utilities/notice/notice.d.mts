@@ -2,8 +2,8 @@
 // Keep in step with notice.mjs. notice.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
-import type { Contact, ContactSource } from "../shared-bindings.mjs";
-export type { Contact, ContactSource };
+import type { Contact, ContactReader } from "../shared-bindings.mjs";
+export type { Contact, ContactReader };
 
 export type ActorType = "user" | "staff" | "service";
 export type RouteName = "withdraw" | "rights" | "grievance" | "board";
@@ -217,7 +217,7 @@ export interface NoticeDeps<Tx = unknown> {
   /** Required with D2 "include": the periods, keyed by data class (the same schedule 17 erases by). */
   retentionSchedule?: RetentionScheduleLookup;
   /** Control 20. Only CONTACT_FIELDS are copied; a contact with no `email` cannot be published. */
-  contactSource: ContactSource;
+  contactSource: ContactReader;
   /** `require` throws when refused; its result's actorId and actorType (the 07 Decision) label the publish event. */
   authorizationGuard: {
     require(actor: string, permission: string, subjectId?: string | null, ctx?: { requestId?: string; sourceAddress?: string | null }): unknown;

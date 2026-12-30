@@ -11,7 +11,7 @@ transaction.
 | `loadControls(dir)`, `parseControl(text)` | Section 5 requirements (level, verified by) and section 9 cases (covers, method) of each v2 control; the card's Reference utility. A case whose method has no `T` (only E or I) is `manual` | R10 |
 | `parseStatuses(markdown)` | `Status:` lines of `.dpdp-kit/project-bindings.md`: `Implemented` joins the gate (D5), `N/A — reason` leaves it and allows its skips | R09, D5 |
 | `idsInName(name, ancestors?, control?)` | The `control/T-ID` pairs a test name proves (leading run only) | R10 |
-| `runSuites(suites)`, `kitSuites(controls, dir)` | One `node --test --test-reporter=tap <file>` child per file; a file that fails to load or runs no tests is a failure | R10 |
+| `runSuites(suites)`, `kitSuites(controls, dir)` | One `node --test --test-reporter=tap <file>` child per file, or the suite's own `command` / `args` / `cwd` (`{ file, args: ["--import", "tsx", "--test"] }` for TypeScript tests; it must print TAP), or `{ tapFile }` / `{ junitFile }` for results another runner wrote; a file that fails to load, runs no tests or is missing is a failure | R10 |
 | `parseTap(text)`, `parseJUnit(xml)` | Results from node:test, vitest (`--reporter=junit`), jest-junit; describe-block names become ancestors | R10 |
 | `evaluate({ controls, results, statuses, commit }, { clockSource, gate })` | The report and the verdict (`ok`), see "What fails the job" | R09, R10 |
 | `auditEventProblems(event, { eventType, personalValues, piiScanner })` | For a flow test: missing canonical fields, wrong `eventType`, a known test value or a `piiScanner` hit in any field; names the field, never the value | R07 |
@@ -32,9 +32,11 @@ A test proves the T-cases at the **start** of its name. Anything later in the na
 |---|---|
 | `02/T10 server fields win over the body` | 02's T10 |
 | `17/T04 17/T05 erasure restricts now and erases after the minimum` | 17's T04 and T05 |
+| `17 T04 T05 erasure restricts now and erases after the minimum` (control number, then its T-IDs; `17: T04` too) | 17's T04 and T05 |
 | `T06 T09 no deadlock` in a file given as `--suite 09=file` (or a kit utility's own file) | 09's T06 and T09 |
 | `T01 only the caller's data` inside `describe("19 access", ...)` or `describe("Control 19", ...)` | 19's T01 |
 | `flows > 19 access > T01 only the caller's data` (vitest JUnit) | 19's T01 |
+| `17 erasure job runs` (a control number with no T-ID after it) | nothing for this test; as a describe block, it gives bare `Tnn` names inside it control 17 |
 | `renders` | nothing: counted as "without a T-ID" (a warning) |
 
 A name that points at a T-ID the control does not have (renumbered, typo, a v1 control) fails the job: a stale name
@@ -47,6 +49,7 @@ would otherwise prove nothing in silence.
 | `failing-test` | Any failing test, mapped or not; a file that does not load or exits non-zero | error |
 | `unexplained-skip` | A skip or todo, unless every control it names is recorded `N/A — reason` and the skip has a reason (R09) | error |
 | `na-without-reason` | A control recorded `N/A` with no reason | error |
+| `na-case-failing` | A T-case listed in `notApplicable` that also has a failing test | error |
 | `unknown-id` | A name pointing at no T-case of a v2 control, or a bare `Tnn` with no control known | error |
 | `missing-test` | An automated T-case of a gated control with no passing result (error if it covers a MUST, else warning) | error / warning |
 | `must-not-met` | A MUST requirement of a gated control whose automated T-cases do not all pass | error |
@@ -73,6 +76,8 @@ node dpdp-kit/skill/utilities/compliance/compliance.mjs --controls dpdp-kit/skil
 | `--kit` | Also run every kit utility's own tests; each maps to the control whose card names the utility |
 | `--suite [NN=]<file>` | A host node:test file, run in its own process; `NN=` gives its bare `Tnn` names control NN. Repeatable |
 | `--tap [NN=]<file>`, `--junit [NN=]<file>` | Results another runner wrote. Repeatable. A file that is not there stops the run with exit 2 |
+| `--import <module>` | Run every `--suite` as `node --import <module> --test` (e.g. `--import tsx` for TypeScript tests). Repeatable |
+| `--na NN/Tnn=<reason>` | One T-case that does not apply to this host, with its reason (see below). Repeatable |
 | `--gate <list>` | D5: control IDs, default `02,03,13,17,19`; `none` reports only |
 | `--out <dir>` | Where the evidence goes (default `dpdp-kit-scans`) |
 | `--commit <sha>` | The tested commit, written into the evidence |
@@ -108,6 +113,13 @@ test("37/T08 fixtures hold no real-looking personal data", async () => {
 Skipping a flow because its control does not apply: record `Status: N/A — <reason>` under the control in
 `.dpdp-kit/project-bindings.md` and give the skip a reason (`test("02/T10 ...", { skip: "02 is N/A: s.7 only" }, ...)`).
 Any other skip fails the job.
+
+**One T-case not applicable.** When the control applies but one of its T-cases does not (the host has no such
+channel, the case is proven by another suite outside CI), list it: `evaluate(..., { notApplicable: [{ control: "19",
+test: "T08", reason: "no recipients: 19 D2" }] })` or `--na "19/T08=no recipients: 19 D2"`. The reason is required
+and non-empty. The case counts as met (status `n/a`, its requirements can be `met`), is listed in the evidence (JSON
+`notApplicable`, Markdown "T-cases marked N/A"), and a skip of it with a reason is allowed. A case marked N/A that
+also has a failing test fails the job (`na-case-failing`); one that names no T-case fails as `unknown-id`.
 
 Programmatic use in strict TypeScript (for a custom CI step):
 
@@ -207,4 +219,5 @@ node -e 'import("./skill/utilities/compliance/compliance.mjs").then(m => { const
   no T-case.
 - A v1 control has no IDs, so its tests count as "without a T-ID" until it is converted.
 - The gate does not break flows itself: T02–T06 ask a person to break each flow on a branch once and watch it go red.
-- `runSuites` runs node:test files only; other runners hand over TAP or JUnit.
+- `runSuites` runs node:test files (with your own `command` / `args` for loaders such as tsx); other runners hand over TAP
+  or JUnit (`{ tapFile }`, `{ junitFile }`, `--tap`, `--junit`).

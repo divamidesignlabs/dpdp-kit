@@ -78,7 +78,7 @@ E examine, I interview (NIST SP 800-53A).
 | R09 | Any kill switch is environment-level, audited, and off in production | MUST | P1 | T09 |
 | R10 | Failure messages are generic and identical for existing and unknown accounts | MUST | S1, P2 | T10 |
 | R11 | The challenge has an accessible path (invisible or managed mode, or audio), and no cognitive puzzle is the only option | MUST | S2 | T11 |
-| R12 | The provider is in `recipientRegister` with its country and contract, as a recipient of the security-monitoring purpose; whether the notice names it follows 01 D3 | MUST | L1, P2 | T12 |
+| R12 | A third-party provider is in `recipientRegister` with its country and contract, as a recipient of the security-monitoring purpose; whether the notice names it follows 01 D3. A self-hosted provider (D1) needs no entry, but only when it runs on the app's own hosts or loopback, and in production it is a real deployment, never an in-process stub | MUST | L1, P2 | T12 |
 | R13 | The server sends the provider only the secret key, the token, the site key where the provider asks for it, and the client address only when D4 says so; never an identifier, form field or account data | MUST | L1, P1 | T13 |
 | R14 | A score-based provider with no D3 answer runs on the provider's documented starting threshold, is marked provisional and raises one alert at start | MUST | P1 | T14 |
 
@@ -196,7 +196,7 @@ Cases marked "unit" are implemented in `../utilities/captcha/captcha.test.mjs`.
 | T09 | R09 | Turn the kill switch on with environment `production`, `prod` and none; then in `ci`; make the audit write fail; read the production config | Refused at start three times; in `ci` a `config.change` record by the service actor and a `captcha-disabled` alert, and verify passes without the provider; the alert says the record failed; production has it off | T, unit; E |
 | T10 | R10 | After 3 failures, a CAPTCHA failure on an existing and an unknown account through 12's sign-in | Same status and body; category `captcha_required` | T, unit |
 | T11 | R11 | Complete the challenge on each form with keyboard only and with a screen reader; list the modes offered | Completed both ways; no puzzle-only path | T, rendered UI; E |
-| T12 | R12 | Start the verifier with the provider missing from `recipientRegister`, and listed for another purpose only; compare the notice with 01 D3 | Refused at start both times; the notice matches 01 D3 | T, unit; E |
+| T12 | R12 | Start the verifier with the provider missing from `recipientRegister`, and listed for another purpose only; start a self-hosted provider on a third-party host, and an in-process stub in production; compare the notice with 01 D3 | Refused at start every time; a self-hosted provider on the app's hosts or loopback starts with no entry; the notice matches 01 D3 | T, unit; E |
 | T13 | R13 | Capture the provider request for Turnstile, hCaptcha, with D4 on and a valid and a forged address; read every warning and alert | Only `secret` and `response` (`sitekey` for hCaptcha); `remoteip` only with D4 on and a valid address; no token or address in logs or alerts | T, unit |
 | T14 | R02, R14 | reCAPTCHA v3 without D3: scores 0.4, 0.5 and none; with D3 0.7: score 0.6; Turnstile; a custom score provider without D3 | Provisional, one `captcha-provisional` alert, 0.4 and none rejected, 0.5 passes; 0.6 rejected and no alert; Turnstile not provisional; custom refused at start | T, unit |
 

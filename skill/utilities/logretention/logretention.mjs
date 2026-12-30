@@ -57,7 +57,8 @@ export function isUtcMillis(at) {
 
 /**
  * Validate `logInventory` and the log-type rows of `retentionSchedule` (rows with `logType`; 17 owns the `classId`
- * rows of the same file, which are ignored here). Throws 500 `bad_log_plan` with every problem; a `"TBD — owner"`
+ * rows of the same file, which are ignored here). The schedule is a flat array of both kinds, or
+ * `{ classes: [...17's rows], logs: [...15's rows] }`; in that shape every `logs` row must carry `logType`. Throws 500 `bad_log_plan` with every problem; a `"TBD — owner"`
  * ceiling is not a problem: it is listed in `provisional` and the expiry job keeps that type (D1).
  */
 export function loadLogPlan({ logInventory, retentionSchedule }, { certIn = true, jobIntervalDays = 1, recipientRegister, dataInventory } = {}) {
@@ -92,7 +93,16 @@ export function loadLogPlan({ logInventory, retentionSchedule }, { certIn = true
 
   const types = new Map();
   const used = new Set();
-  const rows = (Array.isArray(retentionSchedule) ? retentionSchedule : []).filter((r) => r && r.logType !== undefined);
+  let rows;
+  if (Array.isArray(retentionSchedule)) rows = retentionSchedule.filter((r) => r && r.logType !== undefined);
+  else if (retentionSchedule && typeof retentionSchedule === "object" && Array.isArray(retentionSchedule.logs)) {
+    if (retentionSchedule.classes !== undefined && !Array.isArray(retentionSchedule.classes)) bad("retentionSchedule.classes", "bad_value", "classes is a list of 17's rows");
+    retentionSchedule.logs.forEach((r, i) => { if (!r || r.logType === undefined) bad(`retentionSchedule.logs[${i}]`, "missing", "a logs row needs logType"); });
+    rows = retentionSchedule.logs.filter((r) => r && r.logType !== undefined);
+  } else {
+    rows = [];
+    if (retentionSchedule !== undefined) bad("retentionSchedule", "bad_value", "retentionSchedule is a list of rows, or { classes: [...], logs: [...] }");
+  }
   if (rows.length === 0) bad("retentionSchedule", "missing", "retentionSchedule has no logType row (R02)");
   for (const [i, r] of rows.entries()) {
     const at = `retentionSchedule[logType=${r.logType}]`;

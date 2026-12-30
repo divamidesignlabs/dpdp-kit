@@ -161,6 +161,8 @@ export interface MfaContext {
   readonly actorType: ActorType;
   readonly requestId: string | null;
   readonly sourceAddress?: string | null;
+  /** The request's User-Agent header, passed to 14's records (13 encodes and cuts it). */
+  readonly userAgent?: string;
 }
 /** 09's `sessionGuard.check(...)` result (or `sessionStore.create(...)`) fits. */
 export interface SessionRef { readonly sessionRef: string; readonly actorId: string; readonly actorType: Tier }
@@ -176,8 +178,10 @@ export interface MfaSessionStore<S extends CreatedSessionLike = CreatedSessionLi
 export interface AttemptRecorderLike {
   record(ctx: MfaContext & { requestId: string | null }, attempt: {
     flow: "signin" | "sso" | "mfa" | "stepup" | "recovery"; outcome: "success" | "failure" | "denied";
-    category?: "bad_otp" | "expired_otp" | "bad_second_factor" | "reset_refused" | "sso_failed" | "forbidden" | "rate_limited" | "identity_unverified";
+    category?: "bad_credential" | "bad_otp" | "expired_otp" | "bad_second_factor" | "reset_refused" | "sso_failed" | "forbidden" | "rate_limited" | "identity_unverified";
     channel: string; identifierHash?: string; accountId?: string | null; priorFailures?: number | null; actorType?: "user" | "staff";
+    /** From `ctx.userAgent`, on success and failure records alike. */
+    userAgent?: string;
   }, options?: { tx?: unknown }): Promise<unknown>;
 }
 /** The events this utility writes itself; 13's recorder with its defaults fits. */
@@ -217,10 +221,16 @@ export interface CredentialStore {
   /** true when listed. A throw is an outage: the change is refused with 503 (R09). */
   isBreached(password: string): Promise<boolean>;
   setPasswordHash(accountId: string, hash: string): Promise<unknown>;
+  /**
+   * The stored password hash (`hashPassword` output), or null. Needed for the password step-up of accounts with no
+   * second factor (identityVerifier `{ method: "password" }`, `changePassword` with `currentPassword`); without it
+   * those are refused (409 `password_check_unavailable`). A throw is an outage: 503.
+   */
+  passwordHash?(accountId: string): Promise<string | null>;
 }
 /** conventions.md: `identityVerifier.verify({ subjectId, strength, proof?, session? })`. */
 export interface IdentityVerifier {
-  verify(input: { subjectId: string; strength: string; proof?: unknown; session?: unknown }): Promise<{ verified: boolean; subjectId?: string; method?: string; ref?: string }>;
+  verify(input: { subjectId: string; strength: string; proof?: unknown; session?: unknown }): Promise<{ verified: boolean; subjectId?: string; method?: string; ref?: string; assurance?: "single" | "multi" }>;
 }
 /** Host binding over a WebAuthn library (e.g. @simplewebauthn/server). This utility re-checks origin and RP ID. */
 export interface WebauthnVerifier {
@@ -299,14 +309,19 @@ export interface Mfa<S extends CreatedSessionLike = CreatedSessionLike> {
   /** Throws MfaError 401 `step_up_required` unless this session proved a second factor within D7's minutes. */
   requireStepUp(session: SessionRef, action: string): Promise<{ at: string }>;
   needsStepUp(action: string): boolean;
-  /** Pass to 19 and 31: "step-up" is checked here, every other strength goes to the host's identityVerifier. */
+  /**
+   * Pass to 18, 19 and 31: "step-up" is checked here (a second factor, `assurance: "multi"`; or, for an account with no
+   * factor that D1 does not require one for, `{ method: "password", password }`, `assurance: "single"`); every other
+   * strength goes to the host's identityVerifier.
+   */
   readonly identityVerifier: IdentityVerifier;
   startEnrolment(auth: Auth, ctx: MfaContext, input: { kind: FactorKind; label?: string }): Promise<EnrolmentStart>;
   confirmEnrolment(auth: Auth, ctx: MfaContext, input: { factorId: string; code?: string; response?: unknown }):
     Promise<{ factorId: string; active: true } | ({ factorId: string; active: true } & SignedIn<S>)>;
   revokeFactor(session: SessionRef, ctx: MfaContext, input: { accountId: string; factorId: string }): Promise<{ revoked: true }>;
   supportReset(session: SessionRef, ctx: MfaContext, input: { accountId: string; proof: unknown }): Promise<{ revoked: number }>;
-  changePassword(session: SessionRef, ctx: MfaContext, input: { newPassword: string }): Promise<{ changed: true }>;
+  /** An account with a factor needs a fresh step-up; one with none (not required by D1) passes `currentPassword`. */
+  changePassword(session: SessionRef, ctx: MfaContext, input: { newPassword: string; currentPassword?: string }): Promise<{ changed: true }>;
   requestReset(ctx: MfaContext, input: { accountId: string | null }): Promise<{ status: 202 }>;
   redeemReset(ctx: MfaContext, input: { token: string; newPassword: string; channel?: string }): Promise<{ status: 200; signInRequired: true }>;
   federatedSignIn(ctx: MfaContext, input: { issuer: string; idToken: string; nonce: string }): Promise<SignedIn<S> | ChallengeIssued>;

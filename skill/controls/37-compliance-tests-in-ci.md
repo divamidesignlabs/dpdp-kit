@@ -74,8 +74,8 @@ E examine, I interview (NIST SP 800-53A).
 | R06 | Access: the summary returns only the caller's data, lists recipients, and closes the row in `requestRegister` (see 19) | MUST | L7 | T06 |
 | R07 | Each flow's test checks that `auditRecorder` wrote the event with the canonical fields and no personal data values (see 13) | MUST | P1 | T07 |
 | R08 | Tests use synthetic data only; `piiScanner` (28) finds no real-looking email, mobile, Aadhaar or PAN in the fixtures (D4) | MUST | P1 | T08 |
-| R09 | A case is skipped only when its owning control is N/A, with the reason written down; any other skip fails the job | MUST | P1 | T09 |
-| R10 | Each test name starts with the T-ID it proves (`T05`, or `02/T05` outside the control's own file); the job maps results to each v2 control's R-IDs and T-IDs and fails on a failing test, an automated T-case of a D5 control with no result, a MUST requirement of a D5 control not met by passing tests, a name pointing at no T-case, or no results at all | MUST | L1, P1 | T10, T02, T03, T04, T05, T06 |
+| R09 | A case is skipped only when its owning control is N/A, or the case itself is listed as not applicable, with the reason written down; such a case is listed in the evidence, and one that also has a failing test fails the job; any other skip fails the job | MUST | P1 | T09 |
+| R10 | Each test name starts with the T-ID it proves (`T05`, or `02/T05` / `02 T05` outside the control's own file); the job maps results to each v2 control's R-IDs and T-IDs and fails on a failing test, an automated T-case of a D5 control with no result, a MUST requirement of a D5 control not met by passing tests, a name pointing at no T-case, or no results at all | MUST | L1, P1 | T10, T02, T03, T04, T05, T06 |
 | R11 | Each run writes an evidence file (JSON and Markdown) with the commit, time, gate, and the status of every R-ID and T-ID, kept as a CI artefact for 33 and assess mode | MUST | L1, P1 | T11 |
 
 ## 6. Evidence file specification
@@ -92,7 +92,7 @@ Written by `writeEvidence` as `compliance-evidence.json` and `.md` (default fold
 | `totals` | Yes | Utility | Results, passed, failed, skipped, without a T-ID |
 | `problems[]` | Yes | Utility | `severity`, `code` (`failing-test`, `missing-test`, `must-not-met`, `unknown-id`, `unexplained-skip`, `na-without-reason`, `no-results`, ...), message, control, ID |
 | `controls[].requirements[]` | Yes | Utility | R-ID, level, `met` / `failing` / `missing` / `manual` (only E or I cases) |
-| `controls[].tests[]` | Yes | Utility | T-ID, method, `pass` / `fail` / `missing` / `skipped` / `manual`, `evidence: "E3"` when seen passing, the test names |
+| `controls[].tests[]` | Yes | Utility | T-ID, method, `pass` / `fail` / `missing` / `skipped` / `manual` / `n/a` (with `naReason`), `evidence: "E3"` when seen passing, the test names |
 
 ## 7. Flow
 
@@ -177,7 +177,7 @@ Cases marked "unit" are implemented in `../utilities/compliance/compliance.test.
 | T06 | R06, R10 | Make the summary include another test account's data | The access test fails and the job fails | T end to end; unit (the job half) |
 | T07 | R07 | Write a flow's event through the real `auditRecorder`; then check one missing a canonical field and one holding the test account's email | The first has no problems; the others are reported by field name, never by value | T, unit and end to end |
 | T08 | R08 | Run `piiScanner` over the test fixtures; add one real-looking email and mobile | No hits; then hits with file, kind and line only, and the job fails | T, unit |
-| T09 | R09 | Add a skip with no reason; a skip for a control recorded N/A with a reason; a control recorded N/A with no reason | The first fails the job; the second passes; the third fails | T, unit |
+| T09 | R09 | Add a skip with no reason; a skip for a control recorded N/A with a reason; a control recorded N/A with no reason; one T-case listed N/A with a reason, with no reason, and with a failing test | The first fails the job; the second passes; the third fails; the listed case counts as met and appears in the evidence, the other two fail | T, unit |
 | T10 | R10 | Run the job with: every T-case passing; a D5 control's automated T-case missing; a MUST's test failing; a test named for a T-ID the control lacks; a test file that fails to load; no results; a control recorded Implemented with a missing case; the kit's own utility tests | Only the first and the last pass; each failure names the control and the T-ID or R-ID; every kit utility test maps to its control's T-cases | T, unit |
 | T11 | R11 | Run the job with a commit; read the evidence files | JSON and Markdown exist; JSON has the schema, commit, time from `clockSource`, gate, every R-ID and T-ID status and `E3` on passing cases; the Markdown shows the verdict | T, unit |
 

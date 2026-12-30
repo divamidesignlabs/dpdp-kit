@@ -12,6 +12,7 @@
 // T15's breach hand-over to 30 (interview), T17's stopped real shipper, T21 (dated quarterly path test).
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { EVENT_TYPES as AUDIT_EVENT_TYPES, CANONICAL_FIELDS as AUDIT_CANONICAL, LIST_FIELDS, OPTIONAL_FIELDS as AUDIT_OPTIONAL,
   createAuditRecorder, createMemoryAdapter as createAuditAdapter } from "../audit/audit.mjs";
@@ -510,4 +511,75 @@ test("T09 start-up refuses a shipper with no capacity, purpose or key name, and 
   assert.throws(() => createSiemShipper({ ...deps, outbox: undefined }, { source: "api", keyName: KEY_NAME, capacity: 10, securityPurposeId: SECURITY }), /outbox/);
   assert.throws(() => createCollector({ secretStore: s.secretStore, redactionFilter: s.redactionFilter, alertSink: s.alertSink,
     clockSource: s.clockSource }, { senders: {} }), /senders/);
+});
+
+// The README's SQLite outbox and trigger against 13's SQLite table, both taken from the READMEs as written.
+const sqlBlockAfter = (file, heading) => {
+  const text = readFileSync(new URL(file, import.meta.url), "utf8");
+  const from = text.indexOf(heading);
+  assert.ok(from >= 0, `${heading} in ${file}`);
+  return /```sql\n([\s\S]*?)```/.exec(text.slice(from))[1];
+};
+test("T02 the README's SQLite trigger fits 13's SQLite table: every NEW column exists, and every field reaches the outbox", async () => {
+  const auditDdl = sqlBlockAfter("../audit/README.md", "## Table (SQLite)");
+  const siemDdl = sqlBlockAfter("./README.md", "SQLite. 13's SQLite table");
+  const table = /CREATE TABLE IF NOT EXISTS audit_records \(([\s\S]*?)\n\);/.exec(auditDdl)[1].replace(/--[^\n]*/g, "");
+  const columns = new Set([...table.matchAll(/(?:^|,)\s*([a-z_]+)\s+(?:INTEGER|TEXT)/g)].map((m) => m[1]));
+  const used = [...siemDdl.matchAll(/NEW\.([a-z_]+)/g)].map((m) => m[1]);
+  assert.ok(used.length >= 12);
+  assert.deepEqual(used.filter((c) => !columns.has(c)), []);                // SQLite refuses a trigger naming a missing column
+  let sqlite;
+  try { sqlite = await import("node:sqlite"); } catch { return; }            // older runtimes: the column check above only
+  const db = new sqlite.DatabaseSync(":memory:");
+  db.exec(auditDdl);
+  db.exec(siemDdl);
+  const insert = db.prepare(`INSERT INTO audit_records (event_id, event_type, outcome, actor_id, actor_type, subject_id, resource_type,
+    resource_id, purpose_id, request_id, source_address, at, rights_request_id, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  // 13's README adapter: rights_request_id in its column, the other optional fields in details.
+  insert.run("e1", "data.export", "success", "u1", "user", "u1", "account", null, "rights", "req-1", "203.0.113.9", "2026-12-30T10:00:00.000Z",
+    "rr-1", JSON.stringify({ rowCount: 3, dataClasses: ["contact.email"] }));
+  // An adapter from before the column: rightsRequestId inside details.
+  insert.run("e2", "data.erase", "success", "svc-erasure", "service", "u2", "account", null, "rights", "req-2", null, "2026-12-30T10:00:01.000Z",
+    null, JSON.stringify({ rightsRequestId: "rr-2" }));
+  const rows = db.prepare("SELECT kind, payload FROM siem_outbox ORDER BY id").all();
+  assert.deepEqual(rows.map((r) => r.kind), ["audit", "audit"]);
+  const [a, b] = rows.map((r) => JSON.parse(r.payload));
+  assert.deepEqual([a.eventId, a.eventType, a.actorId, a.subjectId, a.requestId, a.sourceAddress, a.at, a.rightsRequestId, a.rowCount, a.dataClasses],
+    ["e1", "data.export", "u1", "u1", "req-1", "203.0.113.9", "2026-12-30T10:00:00.000Z", "rr-1", 3, ["contact.email"]]);
+  assert.deepEqual([b.eventId, b.actorType, b.rightsRequestId], ["e2", "service", "rr-2"]);
+  db.close();
+});
+
+test("T09 one shipper over two outboxes (13's audit outbox and the alert outbox): each arrives in order, none lost, ids never collide", async () => {
+  const s = setup({ shipper: { batchSize: 3 } });
+  const alertOutbox = createMemoryOutbox();
+  const forwarder = createAlertForwarder({ alertSink: s.alertSink, outbox: alertOutbox, clockSource: s.clockSource }, { source: "api" });
+  const shipper = createSiemShipper({ outboxes: [s.outbox, alertOutbox], siemStore: s.siemStore, secretStore: s.secretStore,
+    redactionFilter: s.redactionFilter, alertSink: s.alertSink, clockSource: s.clockSource, auditRecorder: s.auditRecorder },
+  { source: "api", keyName: KEY_NAME, capacity: 1000, securityPurposeId: SECURITY, batchSize: 3 });
+  for (let i = 0; i < 5; i += 1) {
+    await s.auditRecorder.write({ ...actor, eventType: "data.read", outcome: "success", subjectId: `u-${i}`, resourceType: "contact",
+      resourceId: `u-${i}`, purposeId: "account" });
+    forwarder.raise(`alert-${i}`, { n: i });
+  }
+  await forwarder.flush();
+  s.siem.down = true;                                                         // the first round fails in both: kept for later
+  const failed = await shipper.ship();
+  assert.equal(failed.failed, 6);                                             // 3 from each outbox, batchSize per outbox
+  s.siem.down = false;
+  s.advance(600);
+  await shipper.drain();
+  assert.deepEqual(s.siem.records.filter((r) => r.kind === "audit").map((r) => r.subjectId), [0, 1, 2, 3, 4].map((i) => `u-${i}`));
+  assert.deepEqual(s.siem.records.filter((r) => r.kind === "alert").map((r) => r.name), [0, 1, 2, 3, 4].map((i) => `alert-${i}`));
+  assert.equal(new Set(s.siem.records.map((r) => r.outboxId)).size, 10);       // "0:1" and "1:1" are different records
+  assert.ok(s.siem.records.every((r) => /^[01]:\d+$/.test(r.outboxId)));
+  assert.deepEqual([s.outbox._rows().length, alertOutbox._rows().length], [0, 0]);
+  assert.deepEqual(shipper.health().pending, 0);
+  // One outbox: the plain id, as before; both forms at once are refused.
+  await enqueue(s.outbox, "audit", auditPayload({ eventId: "e-single" }));
+  await s.shipper.drain();
+  assert.match(s.siem.records.at(-1).outboxId, /^\d+$/);
+  assert.throws(() => createSiemShipper({ outbox: s.outbox, outboxes: [alertOutbox], siemStore: s.siemStore, secretStore: s.secretStore,
+    redactionFilter: s.redactionFilter, alertSink: s.alertSink, clockSource: s.clockSource, auditRecorder: s.auditRecorder },
+  { source: "api", keyName: KEY_NAME, capacity: 10, securityPurposeId: SECURITY }), /outbox or outboxes/);
 });

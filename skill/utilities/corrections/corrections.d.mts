@@ -2,8 +2,8 @@
 // Keep in step with corrections.mjs. corrections.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
-import type { Contact, ContactSource, DisclosureLog, DisclosureRow, ProcessorNotifier as SharedProcessorNotifier, ProcessorReceipt, CorrectNotice, RateLimiter } from "../shared-bindings.mjs";
-export type { Contact, ContactSource };
+import type { Contact, ContactReader, DisclosureLog, DisclosureRow, ProcessorNotifier as SharedProcessorNotifier, ProcessorReceipt, CorrectNotice, RateLimiter } from "../shared-bindings.mjs";
+export type { Contact, ContactReader };
 export type { DisclosureLog, DisclosureRow, ProcessorReceipt, CorrectNotice, RateLimiter };
 /** The shared processorNotifier (conventions): 18 calls only `correct`, which goes to every recipient of the class. */
 export type ProcessorNotifier = Pick<SharedProcessorNotifier, "correct">;
@@ -250,7 +250,7 @@ export interface RecipientLookup {
 }
 
 /** The contact block of 20 (conventions `contactSource.current()`). */
-// Contact and ContactSource: the one shape, in ../shared-bindings.d.mts (owner 20).
+// Contact and ContactReader: the one shape, in ../shared-bindings.d.mts (owner 20).
 /** The shared identityVerifier contract (conventions). The proof is never stored. */
 export interface IdentityVerifier {
   verify(input: { subjectId: string | null; strength: string; proof?: unknown; session?: unknown }): Promise<{
@@ -276,7 +276,7 @@ export interface CorrectionDeps<Tx = unknown> {
     close(requestId: string, outcome: Outcome, details?: { reasonCode?: string | null; basis?: string | null }, ctx?: RegisterActor): Promise<unknown>;
   };
   notifier: { send(subjectId: string, templateId: string, data: Record<string, unknown>, options?: { channels?: string[] }): Promise<unknown> };
-  contactSource: ContactSource;
+  contactSource: ContactReader;
   clockSource: { now(): Date };
   secretStore: { read(name: string): unknown };
   alertSink: { raise(name: string, details?: Record<string, unknown>): unknown };

@@ -4,8 +4,8 @@
 
 /** The one rateLimiter of 12 (../shared-bindings.d.mts): the intake calls `consume("rights-request", key)` (README). */
 export type { RateLimiter } from "../shared-bindings.mjs";
-import type { Contact, ContactSource } from "../shared-bindings.mjs";
-export type { Contact, ContactSource };
+import type { Contact, ContactReader } from "../shared-bindings.mjs";
+export type { Contact, ContactReader };
 
 export type RequestType =
   | "access" | "correction" | "erasure" | "withdrawal" | "objection" | "grievance" | "nomination" | "nominee_action";
@@ -176,7 +176,7 @@ export interface IdentityVerifier {
     ref?: string;
   }>;
 }
-// Contact and ContactSource (20's contactSource): the one shape, in ../shared-bindings.d.mts.
+// Contact and ContactReader (20's contactSource): the one shape, in ../shared-bindings.d.mts.
 export interface NominationStore {
   isActiveNominee(subjectId: string, nomineeId: string): boolean | Promise<boolean>;
   /** true once the D6 review approved proof of death or incapacity for this nominee and person. */
@@ -189,7 +189,7 @@ export interface RequestRegisterDeps<Tx = unknown> {
   auditRecorder: AuditWriter<Tx>;
   alertSink: AlertSink;
   identityVerifier: IdentityVerifier;
-  contactSource: ContactSource;
+  contactSource: ContactReader;
   /** purposeRegister id for handling rights requests and grievances; every audit record carries it. */
   purposeId: string;
   /** The desk's own service ID: the actor when no person is behind a call (a signed-out filing, a job without context). */

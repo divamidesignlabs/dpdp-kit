@@ -2,8 +2,8 @@
 // Keep in step with ids.mjs. ids.test.mjs does not check this file: run the command in README.md, section
 // "TypeScript", after changing either file.
 
-import type { EventType } from "../shared-bindings.mjs";
-export type { EventType };
+import type { EventType, NotFoundBody } from "../shared-bindings.mjs";
+export type { EventType, NotFoundBody };
 
 export type ActorType = "user" | "staff" | "service";
 export type ServiceKind = "service" | "job" | "integration";
@@ -27,6 +27,10 @@ export declare const SPECIAL_ACTOR_IDS: readonly string[];
 export declare const GENERIC_NAME_PARTS: readonly string[];
 export declare const PERSONAL_FIELDS: readonly string[];
 export declare const DEFAULT_INACTIVE_DAYS: 90;
+/** What `displayIdFor` shows for a person 17 restricted. */
+export declare const RESTRICTED_DISPLAY_ID: "restricted";
+/** 07's out-of-scope body, the same literal (an unknown, malformed or restricted ID answers with it). */
+export declare const NOT_FOUND_BODY: NotFoundBody;
 export declare const LIMITS: Readonly<{ keyBytes: number; sample: number; knownValueMinLength: number }>;
 
 export declare class IdError extends Error {
@@ -63,6 +67,20 @@ export declare function findPersonalData(value: unknown, options?: ScanOptions):
 /** Adds `sequential-id` for all-digit path segments and digit values of query keys ending in "id". */
 export declare function checkUrl(url: string | URL, options?: ScanOptions): PersonalDataHit[];
 
+/** A named pattern for `createRedactionFilter`'s `extraPatterns`: matches become `[<name>]`. */
+export interface RedactionPattern { readonly name: string; readonly pattern: RegExp }
+/** Key formats masked before every other rule: `private-key` (PEM), `secret-key` (`sk_live_`, `sk_test_`, `rk_...`), `aws-key` (`AKIA...`). */
+export declare const KEY_FORMATS: readonly RedactionPattern[];
+/** `india` (default): Indian mobile numbers. `e164`: any E.164 number (`+` and 8 to 15 digits) as well. */
+export type PhoneMode = "india" | "e164";
+export declare const PHONE_MODES: readonly PhoneMode[];
+export interface RedactionOptions {
+  fields?: readonly string[];
+  /** Applied after the built-in rules, in order; `name`: lowercase a-z, 0-9 and "-", not a built-in name. */
+  extraPatterns?: readonly RedactionPattern[];
+  phones?: PhoneMode;
+}
+
 /** The `redactionFilter` binding (conventions.md): fits 13's and 14's `redactionFilter` option. */
 export interface RedactionFilter {
   text(s: string): string;
@@ -71,10 +89,11 @@ export interface RedactionFilter {
 /** 26's `createSecretStore(...)` fits: its `redact` removes the secrets it has loaded. */
 export interface SecretRedactor { redact<T>(text: T): T }
 /**
- * The kit's one `redactionFilter`: `text` masks emails, Aadhaar-shaped numbers (`[aadhaar]`, 39) and phone numbers, and
- * 26's loaded secrets; `clean` also replaces PERSONAL_FIELDS and keys starting "aadhaar", and Aadhaar-shaped number leaves.
+ * The kit's one `redactionFilter`: `text` masks 26's loaded secrets, KEY_FORMATS, emails, Aadhaar-shaped numbers
+ * (`[aadhaar]`, 39), phone numbers (`phones`), then `extraPatterns`; `clean` also replaces PERSONAL_FIELDS and keys
+ * starting "aadhaar", and Aadhaar-shaped number leaves.
  */
-export declare function createRedactionFilter(deps?: { secretStore?: SecretRedactor }, options?: { fields?: readonly string[] }): RedactionFilter;
+export declare function createRedactionFilter(deps?: { secretStore?: SecretRedactor }, options?: RedactionOptions): RedactionFilter;
 
 // ---- Bindings -----------------------------------------------------------------------------------------------------
 
@@ -221,7 +240,10 @@ export declare function createActorRegistry<Tx>(
 // ---- identityMappingStore -----------------------------------------------------------------------------------------
 
 export interface IdentityMap {
+  /** Throws 409 `restricted` for a person 17 restricted: use it for decisions. */
   publicIdFor(namespace: string, internalKey: string | number, options?: { subjectId?: string | null; tx?: unknown }): Promise<string>;
+  /** For output (CSV, lists): the public ID, or "restricted" for a restricted person; never the internal key. */
+  displayIdFor(namespace: string, internalKey: string | number, options?: { subjectId?: string | null; tx?: unknown }): Promise<string>;
   /** Same 404 for malformed, unknown and restricted IDs. */
   internalKeyFor(namespace: string, publicId: string, options?: { tx?: unknown }): Promise<string>;
   recipientIdFor(recipientId: string, subjectId: string): Promise<string>;

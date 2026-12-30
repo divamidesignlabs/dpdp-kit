@@ -20,7 +20,7 @@ Run the tests: `node --test skill/utilities/masking/masking.test.mjs`
 | `createMasker({ dataInventory }, { plan })` | Refuses to start on an incomplete plan. `maskRow` copies only planned columns and refuses a row with an unplanned column or store, or a value kept as non-personal that the scanner flags. Keyed HMAC with a 32-byte key made per run, never exposed, zeroed by `close()`. The output loads back into the same schema: `id` keeps keys joinable, integers integers and 13's fixed actor ids as they are, `shift` keeps timestamps in their format, `constant` fills a NOT NULL or CHECK-listed status, `json` keeps a JSON column valid | R04–R08 |
 | `scanText`, `scanRows`, `sampleRows` | The `piiScanner` checks: real email domains, Indian mobiles, Aadhaar-like numbers (Verhoeff-valid 12 digits), PAN; hits carry kind and position, never the value. A uniform D4 sample | R11, R12, T03 |
 | `createNonProdGuard(...).check(runtime)` | At start-up of a non-prod deployment: refuses when an endpoint names production, a key id is production's, a key's `keyFingerprint` matches a production key's, or outbound mail/SMS is not a sink or allow-list. A live D3 exception returns `treatAsProduction: true` with an alert; an ended one refuses. `allowsRecipient(address)` for your notifier | R09, R10, R14, R15 |
-| `runRefresh({ mask, sample, publish, discard, scan?, alertSink, clockSource }, { sampleSize })` | Masked rows go to staging; the D4 sample of each **staged** table is scanned; only a full, clean sample of every table publishes. A hit, a short sample or a failing step discards the staging output, raises `nonprod-refresh-scan-failed` (tables, kinds, counts; never a value) and publishes nothing. Returns `tables` and `scan` for the record | R12 |
+| `runRefresh({ mask, sample, publish, discard, scan?, postLoad?, alertSink, clockSource }, { sampleSize })` | Masked rows go to staging; the D4 sample of each **staged** table is scanned; only a full, clean sample of every table publishes. A hit, a short sample or a failing step discards the staging output, raises `nonprod-refresh-scan-failed` (tables, kinds, counts; never a value) and publishes nothing. `postLoad(staged)` runs once after a successful publish (create the target's triggers there); a throw raises `nonprod-refresh-postload-failed`. Returns `tables` and `scan` for the record | R12 |
 | `createRefreshLog(...).record(actor, entry, ctx)` | One complete record per refresh: deletion of the unmasked copy after masking, D4 sample clean, scan hits ticketed, approver holds `nonprod-refresh:approve` and is not the operator. Stored with a `data.create` audit record in one transaction | R03, R12, R13 |
 
 **Stays your job** (the tests list these as host-tested):
@@ -145,12 +145,19 @@ const result = await runRefresh({
   sample: async (staged, table, size) => readRows(staged.file, `SELECT * FROM ${table} ORDER BY random() LIMIT ${size}`),   // D4
   publish: async (staged) => moveToTarget(staged.file),                        // only after a clean scan
   discard: async () => rm(STAGING, { force: true }),                           // a failed scan leaves nothing behind
+  postLoad: async () => createTriggers(TARGET),                                // 13's append-only and 16's outbox triggers: after the load
 }, { sampleSize: 20 });
 if (!result.published) process.exit(2);                                        // alerted; no refresh record
 // else: refreshLog.record(actor, { ...entry, tables: result.tables, scan: { ...result.scan, tickets: [] } }, ctx)
 ```
 
 Put the counts (`masker.counts()`), `result.tables` and `result.scan` into the refresh entry.
+
+**Triggers after the load (13, 16).** Create the target's triggers after the masked rows are in, never before: 16's
+`audit_records_to_siem` trigger would copy every loaded (masked) audit row into the SIEM outbox and ship it as if it
+were a new event, and 13's append-only triggers refuse a reload that replaces rows. Load into tables without triggers
+(or with them dropped or disabled for the load: PostgreSQL `ALTER TABLE ... DISABLE TRIGGER USER`, SQLite `DROP
+TRIGGER`), then create or enable them in `postLoad`, which runs only after a successful publish.
 
 **Fixtures in CI** (R11): scan every fixture, seed and snapshot file and fail on any hit:
 
@@ -169,7 +176,7 @@ process.exit(failed ? 1 : 0);
 | `dataInventory` | `list()`: `loadRegisters(...).dataInventory` (27) as it is |
 | `authorizationGuard` | `require(actor, "nonprod-refresh:record", null, ctx)` and `allows(approverId, "nonprod-refresh:approve")`, both before the transaction. Add both to 07's catalogue with `event: null` (this utility writes its own record) |
 | `auditRecorder` | `write(tx, { eventType: "data.create", resourceType: "nonprod-refresh", ... })` inside the transaction; default options (13) |
-| `alertSink` | `nonprod-unsafe-start` (a start refused), `nonprod-real-data-exception` (a D3 environment started), `nonprod-refresh-scan-failed` (`runRefresh` discarded a refresh: `reason` `scan_hits`, `scan_failed`, `mask_failed` or `discard_failed`) |
+| `alertSink` | `nonprod-unsafe-start` (a start refused), `nonprod-real-data-exception` (a D3 environment started), `nonprod-refresh-scan-failed` (`runRefresh` discarded a refresh: `reason` `scan_hits`, `scan_failed`, `mask_failed` or `discard_failed`), `nonprod-refresh-postload-failed` (published, but `postLoad` threw: fix the triggers before use) |
 | `clockSource` | `now()`: the record's `at` and the D3 end-date check |
 | `purposeId` | The `purposeRegister` id refresh records are kept under (for example your security-monitoring purpose) |
 

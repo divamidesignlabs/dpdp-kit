@@ -40,8 +40,15 @@ Helpers: `validateContact(input, rules)`, `safeHref(href)`, `contactLinks(contac
 - **Languages (R13, D5):** `languages` (default `["en"]`) and `defaultLanguage` (default `"en"`). Each other language
   needs `translations[lang].role`; `name` and `address` are optional and fall back to the default text.
 - **Fallback (R04, R14):** `options.fallback` is the fiduciary-level contact from configuration. It must pass every
-  rule above, or `createContactSource` throws: the app does not start without a contact to show. While nothing is
-  saved, the fallback is published, `provisional` is `true` and `contact-provisional` is raised once at start.
+  rule above, or `createContactSource` throws: the app does not start without a contact to show. One exception: its
+  postal `address` may still be `"TBD"` (or `"TBD — owner"`) while the company address is being decided; it is then
+  published without an address (never "Address: TBD"), and the alert names it (`tbdFields: ["address"]`). While nothing
+  is saved, the fallback is published, `provisional` is `true` and `contact-provisional` is raised once at start. A
+  contact saved with `update` is a decided one: a TBD address there is refused (400).
+- **Reads (R04):** `current()` takes no write lock per call. With an adapter `readLatest()` (a plain read) it uses that
+  on every call; otherwise it reads once through `transaction` and reuses that row for `cacheSeconds` (default 30,
+  0 to 3600), and a saved `update` clears it at once, so this process shows a change immediately and other processes
+  within the cache life. Writes still go through one transaction with their record (Rule 9).
 - **Safe output (R09, R10):** `renderContactHtml` escapes every value and makes links only through `contactLinks`
   (`mailto:`, `tel:` from validated values) and `safeHref` (`mailto:`, `tel:`, a valid `https:` URL or a same-site
   path such as `/privacy/requests`). An unsafe `deskHref` renders as text; no `deskHref` at all is a programming
@@ -112,10 +119,11 @@ update or delete (R11):
 |---|---|
 | `transaction(work)` | PostgreSQL: `BEGIN`; `SELECT pg_advisory_xact_lock(hashtext('contact_versions'))`; run `work`; `COMMIT`, or `ROLLBACK` if it throws. SQLite: `BEGIN IMMEDIATE` ... `COMMIT` / `ROLLBACK` |
 | `latest(tx)` | `SELECT * FROM contact_versions ORDER BY version DESC LIMIT 1` |
+| `readLatest()` (optional) | The same SELECT with no transaction: PostgreSQL a pooled query; SQLite the statement on the shared queue, without `BEGIN IMMEDIATE` |
 | `list(tx)` | `SELECT * FROM contact_versions ORDER BY version` |
 | `append(tx, row)` | `INSERT INTO contact_versions (...) VALUES (...)` |
 
-`current()` and `history()` read through `transaction` too, so one code path serves both drivers. Pass the
+`history()` reads through `transaction`, and so does `current()` when there is no `readLatest` (cached, above). Pass the
 transaction to `auditRecorder.write(tx, event)`: the version and its `config.change` record commit together or not
 at all. Inside the transaction the utility calls only the adapter and the recorder (Rule 9): the guard runs before
 `BEGIN`, the alert and the warning outside it.
@@ -167,7 +175,9 @@ when read (someone edited the table) is not served: the fallback is, with an `in
 `"bundler"`. The results of `createAuthorizationGuard(...)` (07), `createAuditRecorder(...)` (13) and
 `loadRegisters(...).purposeRegister` (27) fit `createContactSource` with no cast, and the source fits the
 `contactSource` of `createNoticeRegistry` (01), `createAccessExport` (19), `createBreachNotices` (30) and
-`createRequestRegister` (31): `current(language?)` is assignable to their `current()`.
+`createRequestRegister` (31): `current(language?)` is assignable to their `current()`. Those take the read side,
+`ContactReader` (`shared-bindings.d.mts`); `ContactSource` is this utility's full object (`ContactReader` plus `update`,
+`history`, `status`, `provisional`). One name per shape.
 
 After changing `contact.mjs` or `contact.d.mts`, check that the types are valid and cover every export (run from the
 kit root):

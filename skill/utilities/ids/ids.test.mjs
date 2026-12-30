@@ -12,15 +12,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAuditContext, createAuditRecorder, createMemoryAdapter as createAuditAdapter } from "../audit/audit.mjs";
-import { createAuthorizationGuard, createMemoryRoleStore, loadCatalogue } from "../access/access.mjs";
+import { NOT_FOUND_BODY as ACCESS_NOT_FOUND, createAuthorizationGuard, createMemoryRoleStore, loadCatalogue, toHttp as accessToHttp } from "../access/access.mjs";
 import { loadRegisters } from "../registers/registers.mjs";
 import { createMemoryProvider, createSecretStore } from "../secrets/secrets.mjs";
 import { createIdentifierHasher } from "../attempts/attempts.mjs";
 import { createMemoryAdapter as createSessionAdapter, createSessions } from "../session/session.mjs";
 import { scanText, verhoeffValid } from "../masking/masking.mjs";
 import {
-  IdError, checkIdSample, checkUrl, createActorRegistry, createIdentityEraser, createIdentityMap, createMemoryAdapter,
-  createRedactionFilter, findPersonalData, isPublicId, newPublicId, requireActor, toHttp,
+  IdError, KEY_FORMATS, NOT_FOUND_BODY, checkIdSample, checkUrl, createActorRegistry, createIdentityEraser, createIdentityMap,
+  createMemoryAdapter, createRedactionFilter, findPersonalData, isPublicId, newPublicId, requireActor, toHttp,
 } from "./ids.mjs";
 
 const SECURITY = "security-monitoring";
@@ -353,7 +353,27 @@ test("T15 (partial) an ID is not a permission: malformed, unknown and restricted
     answers.push(await a.ids.internalKeyFor("account", id).catch((e) => JSON.stringify(toHttp(e))));
   }
   assert.equal(new Set(answers).size, 1);
-  assert.deepEqual(JSON.parse(answers[0]), { status: 404, body: { error: "not_found", message: "No such record" } });
+  // 07's out-of-scope answer, byte for byte: another person's record under a self-service permission.
+  const guard = createAuthorizationGuard({ catalogue: loadCatalogue({ version: "1", permissions: { "profile:read": { self: true, purposeId: SUPPORT } }, roles: {} }),
+    roleStore: createMemoryRoleStore({ actors: { u1: "user" } }), auditRecorder: a.auditRecorder, alertSink: { raise() {} },
+    clockSource: { now: () => new Date() }, securityPurposeId: SECURITY, purposeRegister: a.registers.purposeRegister });
+  const outOfScope = await guard.require("u1", "profile:read", "u2").then(() => "allowed", (e) => JSON.stringify(accessToHttp(e)));
+  assert.equal(answers[0], outOfScope);
+  assert.equal(JSON.stringify(NOT_FOUND_BODY), JSON.stringify(ACCESS_NOT_FOUND));
+  // whoIs and a recipient's ID answer the same.
+  assert.equal(await a.ids.subjectForRecipientId("mailer", newPublicId()).catch((e) => JSON.stringify(toHttp(e))), outOfScope);
+});
+
+test("T15 displayIdFor shows a restricted person as \"restricted\", never the internal key; publicIdFor still refuses with 409", async () => {
+  const a = setup();
+  const pub = await a.ids.publicIdFor("account", 7, { subjectId: "subj-7" });
+  assert.equal(await a.ids.displayIdFor("account", 7), pub);
+  const other = await a.ids.displayIdFor("account", 8, { subjectId: "subj-8" });   // created on first use, like publicIdFor
+  assert.ok(isPublicId(other) && other === await a.ids.publicIdFor("account", 8));
+  await createIdentityEraser({ adapter: a.adapter }, { classIds: ["account.identifiers"] }).restrict("subj-7", "account.identifiers");
+  assert.equal(await a.ids.displayIdFor("account", 7), "restricted");
+  await assert.rejects(a.ids.publicIdFor("account", 7), status("restricted", 409));
+  await assert.rejects(a.ids.displayIdFor("account", { bad: 1 }), status("invalid_key", 400));   // other errors still throw
 });
 
 test("T12 the one redactionFilter also masks Aadhaar-shaped numbers (39 R06), before the phone rule, and keeps opaque IDs", () => {
@@ -367,6 +387,28 @@ test("T12 the one redactionFilter also masks Aadhaar-shaped numbers (39 R06), be
   assert.ok(filter.text(`actor ${id}`).includes(id));
   assert.deepEqual(filter.clean({ aadhaarNumber: "x", Aadhaar_No: "y", num: Number(AADHAAR), note: `n ${AADHAAR}`, count: 12 }),
     { aadhaarNumber: "[redacted]", Aadhaar_No: "[redacted]", num: "[aadhaar]", note: "n [aadhaar]", count: 12 });
+});
+
+test("T12 redactionFilter masks key formats (26) and extraPatterns after the built-ins; E.164 numbers only when asked", () => {
+  const pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA9876543210\n+91 98765 43210abc\n-----END RSA PRIVATE KEY-----";
+  const filter = createRedactionFilter({}, { extraPatterns: [{ name: "employee-id", pattern: /EMP-\d{6}/ }, { name: "ticket", pattern: /TCK\d+/gi }] });
+  assert.equal(filter.text(`key ${pem} end`), "key [private-key] end");
+  assert.equal(filter.text("stripe sk_live_abcdEFGH1234 and sk_test_ZZZZ99998888 rk_live_Q1w2E3r4"), "stripe [secret-key] and [secret-key] [secret-key]");
+  assert.equal(filter.text("aws AKIAIOSFODNN7EXAMPLE"), "aws [aws-key]");
+  assert.equal(filter.text(`by EMP-123456 re tck77 for ${EMAIL}`), "by [employee-id] re [ticket] for [email]");
+  assert.equal(filter.text("by EMP-123456 and EMP-654321"), "by [employee-id] and [employee-id]");   // every match, even without /g
+  // After the built-ins: an extra pattern that would match an email sees "[email]" instead.
+  assert.equal(createRedactionFilter({}, { extraPatterns: [{ name: "at-sign", pattern: /\S+@\S+/ }] }).text(`x ${EMAIL}`), "x [email]");
+  assert.deepEqual(filter.clean({ note: "EMP-000001 sk_test_abcdefgh12" }), { note: "[employee-id] [secret-key]" });
+  for (const bad of [[{ name: "Email", pattern: /x/ }], [{ name: "phone", pattern: /x/ }], [{ name: "ok", pattern: "x" }], "x"])
+    assert.throws(() => createRedactionFilter({}, { extraPatterns: bad }));
+  assert.ok(KEY_FORMATS.map((k) => k.name).join() === "private-key,secret-key,aws-key");
+  // Phones: Indian mobiles by default; any E.164 number with phones: "e164".
+  const intl = "call +44 20 7946 0958 or +14155552671 or +91 98765 43210";
+  assert.equal(createRedactionFilter().text(intl), "call +44 20 7946 0958 or +14155552671 or [phone]");
+  assert.equal(createRedactionFilter({}, { phones: "e164" }).text(intl), "call [phone] or [phone] or [phone]");
+  assert.equal(createRedactionFilter({}, { phones: "e164" }).text("order 1234567 +12345"), "order 1234567 +12345");   // too short
+  assert.throws(() => createRedactionFilter({}, { phones: "all" }));
 });
 
 test("T16 after erasure the audit trail keeps only the opaque ID; the mapping is restricted, then deleted when 17 erases", async () => {

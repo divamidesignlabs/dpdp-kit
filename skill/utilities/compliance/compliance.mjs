@@ -25,7 +25,7 @@ export const DEFAULT_GATE = Object.freeze(["02", "03", "13", "17", "19"]);
 export const CANONICAL_FIELDS = Object.freeze(["eventId", "eventType", "outcome", "actorId", "actorType", "subjectId",
   "resourceType", "resourceId", "purposeId", "requestId", "sourceAddress", "at"]);
 export const PROBLEM_CODES = Object.freeze(["no-results", "failing-test", "unexplained-skip", "unknown-id", "missing-test",
-  "must-not-met", "na-without-reason", "unknown-control", "v1-control", "unmapped-test", "should-not-met"]);
+  "must-not-met", "na-without-reason", "unknown-control", "v1-control", "unmapped-test", "should-not-met", "na-case-failing"]);
 
 // ---- 1. Errors ------------------------------------------------------------------------------------------------------
 
@@ -105,7 +105,8 @@ const RUN = /^\s*((?:\d\d\/)?T\d\d(?:\s*(?:,|\/|\+|&|and)?\s*(?:\d\d\/)?T\d\d)*)
 const CONTROL_PREFIX = /^\s*(?:Control\s+)?(\d\d)(?=\s|:|$)/i;
 
 /**
- * The `{ control, test }` pairs a test proves. Only a leading run counts: `T06 T09 ...`, `02/T05, 02/T06 ...`.
+ * The `{ control, test }` pairs a test proves. Only a leading run counts, in either form: `T06 T09 ...`,
+ * `02/T05, 02/T06 ...` (the kit's), or `17 T04 T05 ...` (a control number, then its T-IDs: each proves 17/Tnn).
  * `ancestors` are describe-block names (outermost first); a block named `02 consent` or `Control 02` gives its bare
  * T-IDs control 02, otherwise they take `control` (the file's). A vitest-style `a > b > T01 x` name is split the same way.
  */
@@ -114,10 +115,17 @@ export function idsInName(name, ancestors = [], control = null) {
   let ctx = control;
   const ids = [];
   parts.forEach((part, i) => {
-    const run = RUN.exec(part);
-    if (!run) { const c = CONTROL_PREFIX.exec(part); if (c) ctx = c[1]; return; }
-    if (i < parts.length - 1) return;            // a describe block's own T-IDs are not a result
-    let last = ctx;
+    let run = RUN.exec(part);
+    let own = null;                              // "17 T04 ...": the part names its control, then its T-IDs
+    if (!run) {
+      const c = CONTROL_PREFIX.exec(part);
+      if (!c) return;
+      run = RUN.exec(part.slice(c[0].length).replace(/^\s*:?/, ""));
+      if (!run) { ctx = c[1]; return; }
+      own = c[1];
+    }
+    if (i < parts.length - 1) { if (own) ctx = own; return; }   // a describe block's own T-IDs are not a result
+    let last = own ?? ctx;
     for (const tok of run[1].match(/(?:\d\d\/)?T\d\d/g)) {
       const [c, t] = tok.includes("/") ? tok.split("/") : [last, tok];
       last = c;
@@ -189,15 +197,22 @@ export function kitSuites(controls, utilitiesDir) {
   return controls.filter((c) => c.utility).map((c) => ({ file: join(utilitiesDir, c.utility, `${c.utility}.test.mjs`), control: c.id }));
 }
 
-function runOne({ file, control = null }, { cwd, nodePath, timeoutMs }) {
+/** Default node flags of a suite; `args` replaces them (`["--import", "tsx", "--test"]`). TAP is always asked for. */
+export const DEFAULT_SUITE_ARGS = Object.freeze(["--test", "--test-reporter=tap"]);
+
+function runOne({ file, control = null, command, args, cwd: suiteCwd }, { cwd: baseCwd, nodePath, timeoutMs }) {
+  const cwd = suiteCwd ? resolve(baseCwd, suiteCwd) : baseCwd;
+  let argv = args ? [...args] : [...DEFAULT_SUITE_ARGS];
+  if ((command === undefined || command === nodePath) && !argv.some((a) => a.startsWith("--test-reporter"))) argv.push("--test-reporter=tap");
   return new Promise((done) => {
     const env = { ...process.env };
     delete env.NODE_TEST_CONTEXT;                 // a child of a node:test run would otherwise not print TAP
-    const child = spawn(nodePath, ["--test", "--test-reporter=tap", file], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command ?? nodePath, [...argv, file], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     child.stdout.on("data", (b) => { stdout += b; });
     child.stderr.resume();
     const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    child.on("error", () => done([{ name: `suite could not start (${command ?? nodePath})`, ancestors: [], status: "fail", reason: null, file, control }]));
     child.on("close", (code) => {
       clearTimeout(timer);
       // A file with no tests is reported as one passing test named after the file: that is not a result.
@@ -209,11 +224,33 @@ function runOne({ file, control = null }, { cwd, nodePath, timeoutMs }) {
   });
 }
 
-/** Run node:test files, one child process each (TAP), at most `concurrency` at once. */
+/** A suite another runner already ran: read its TAP or JUnit file. A missing or empty file is a failing result. */
+async function readOne({ tapFile, junitFile, control = null, file }, { cwd }) {
+  const path = resolve(cwd, tapFile ?? junitFile);
+  const name = file ?? (tapFile ?? junitFile);
+  let text;
+  try { text = await readFile(path, "utf8"); } catch { return [{ name: `result file not found: ${name}`, ancestors: [], status: "fail", reason: null, file: name, control }]; }
+  const results = tapFile ? parseTap(text, { file: name, control }) : parseJUnit(text, { file: name, control });
+  return results.length ? results : [{ name: "result file holds no tests", ancestors: [], status: "fail", reason: null, file: name, control }];
+}
+
+/**
+ * Run test suites, at most `concurrency` at once. A suite is `{ file, control? }` (a child `node --test`, TAP),
+ * `{ file, command?, args?, cwd?, control? }` (your own command: `{ args: ["--import", "tsx", "--test"] }` for
+ * TypeScript tests; it must print TAP on stdout), or `{ tapFile | junitFile, control? }` (results another runner wrote).
+ */
 export async function runSuites(suites, { cwd = process.cwd(), nodePath = process.execPath, concurrency = 4, timeoutMs = 600000 } = {}) {
+  for (const s of suites) {
+    if (s.tapFile !== undefined || s.junitFile !== undefined) {
+      if ((s.tapFile !== undefined) === (s.junitFile !== undefined) || s.command !== undefined || s.args !== undefined) throw bad("bad_suite", "a suite reads one tapFile or junitFile, and runs nothing");
+    } else if (typeof s.file !== "string" || !s.file) throw bad("bad_suite", "a suite needs file (or tapFile / junitFile)");
+    if (s.args !== undefined && !(Array.isArray(s.args) && s.args.every((a) => typeof a === "string"))) throw bad("bad_suite", "args must be a list of strings");
+    if (s.command !== undefined && (typeof s.command !== "string" || !s.command)) throw bad("bad_suite", "command must be a program name or path");
+  }
   const out = new Array(suites.length);
   let next = 0;
-  const worker = async () => { while (next < suites.length) { const i = next++; out[i] = await runOne(suites[i], { cwd, nodePath, timeoutMs }); } };
+  const one = (s) => (s.tapFile !== undefined || s.junitFile !== undefined ? readOne(s, { cwd }) : runOne(s, { cwd, nodePath, timeoutMs }));
+  const worker = async () => { while (next < suites.length) { const i = next++; out[i] = await one(suites[i]); } };
   await Promise.all(Array.from({ length: Math.min(concurrency, suites.length) }, worker));
   return out.flat();
 }
@@ -224,13 +261,18 @@ export async function runSuites(suites, { cwd = process.cwd(), nodePath = proces
  * Map results to controls and decide. `gate`: control IDs whose automated T-cases and MUST requirements are required
  * (D5); controls recorded `Implemented` in `statuses` are added; N/A controls (with a reason) are taken out.
  */
-export function evaluate({ controls, results, statuses = {}, commit = null }, { clockSource, gate = DEFAULT_GATE } = {}) {
+export function evaluate({ controls, results, statuses = {}, commit = null }, { clockSource, gate = DEFAULT_GATE, notApplicable = [] } = {}) {
   if (!clockSource || typeof clockSource.now !== "function") throw bad("bad_option", "clockSource with now() is required");
   if (!Array.isArray(controls) || !Array.isArray(results)) throw bad("bad_input", "controls and results must be arrays");
+  if (!Array.isArray(notApplicable)) throw bad("bad_option", "notApplicable must be a list of { control, test, reason }");
+  for (const n of notApplicable)
+    if (!/^\d\d$/.test(n?.control ?? "") || !/^T\d\d$/.test(n?.test ?? "") || typeof n.reason !== "string" || !n.reason.trim())
+      throw bad("bad_option", "each notApplicable entry needs control (NN), test (Tnn) and a non-empty reason");
   const problems = [];
   const add = (severity, code, message, extra = {}) => problems.push({ severity, code, message, ...extra });
   const byId = new Map(controls.map((c) => [c.id, c]));
   const na = (id) => statuses[id]?.status === "N/A";
+  const naCases = new Map(notApplicable.map((n) => [`${n.control}/${n.test}`, n.reason.trim()]));
   for (const [id, s] of Object.entries(statuses)) if (s.status === "N/A" && !s.reason) add("error", "na-without-reason", `control ${id} is N/A with no reason written down`, { control: id });
 
   const gated = new Set([...gate, ...Object.keys(statuses).filter((id) => statuses[id].status === "Implemented")]);
@@ -249,7 +291,7 @@ export function evaluate({ controls, results, statuses = {}, commit = null }, { 
     const ids = idsInName(r.name, r.ancestors ?? [], r.control ?? null);
     if (r.status === "fail") add("error", "failing-test", `failing test: ${r.name}`, where);
     if (r.status === "skip" || r.status === "todo") {
-      const naOk = ids.length > 0 && ids.every((x) => na(x.control) && statuses[x.control].reason);
+      const naOk = ids.length > 0 && ids.every((x) => (na(x.control) && statuses[x.control].reason) || naCases.has(`${x.control}/${x.test}`));
       if (!naOk || !r.reason) add("error", "unexplained-skip", `skipped without an N/A control and a reason: ${r.name}`, where);
     }
     if (ids.length === 0) { unmapped.push({ name: r.name, file: r.file ?? null, status: r.status }); continue; }
@@ -263,21 +305,28 @@ export function evaluate({ controls, results, statuses = {}, commit = null }, { 
       hits.set(key, [...(hits.get(key) ?? []), r]);
     }
   }
+  for (const [key] of naCases) {
+    const [control, test] = key.split("/");
+    const c = byId.get(control);
+    if (!c || c.format !== "v2" || !c.tests.some((t) => t.id === test)) add("error", "unknown-id", `${key} is marked N/A but is not a T-case of a v2 control`, { control, id: test });
+    else if ((hits.get(key) ?? []).some((r) => r.status === "fail")) add("error", "na-case-failing", `${key} is marked N/A but has a failing test`, { control, id: test });
+  }
   if (unmapped.some((u) => u.status === "pass")) add("warning", "unmapped-test", `${unmapped.filter((u) => u.status === "pass").length} passing tests carry no T-ID and prove no requirement`);
 
   const report = controls.map((c) => {
     const inGate = gated.has(c.id);
     const tests = c.tests.map((t) => {
       const rs = hits.get(`${c.id}/${t.id}`) ?? [];
-      const status = rs.some((r) => r.status === "fail") ? "fail" : rs.some((r) => r.status === "pass") ? "pass"
+      const naReason = naCases.get(`${c.id}/${t.id}`) ?? null;
+      const status = rs.some((r) => r.status === "fail") ? "fail" : naReason ? "n/a" : rs.some((r) => r.status === "pass") ? "pass"
         : rs.length ? "skipped" : t.automated ? "missing" : "manual";
       return { id: t.id, covers: t.covers, method: t.method, automated: t.automated, status, evidence: status === "pass" ? "E3" : null,
-        results: rs.map((r) => ({ name: r.name, file: r.file ?? null, status: r.status })) };
+        naReason, results: rs.map((r) => ({ name: r.name, file: r.file ?? null, status: r.status })) };
     });
     const tById = new Map(tests.map((t) => [t.id, t]));
     const requirements = c.requirements.map((rq) => {
-      const ts = rq.verifiedBy.map((id) => tById.get(id)).filter(Boolean).filter((t) => t.automated || t.results.length);
-      const status = ts.length === 0 ? "manual" : ts.every((t) => t.status === "pass") ? "met"
+      const ts = rq.verifiedBy.map((id) => tById.get(id)).filter(Boolean).filter((t) => t.automated || t.results.length || t.status === "n/a");
+      const status = ts.length === 0 ? "manual" : ts.every((t) => t.status === "pass" || t.status === "n/a") ? "met"
         : ts.some((t) => t.status === "fail") ? "failing" : "missing";
       return { id: rq.id, level: rq.level, status, tests: rq.verifiedBy };
     });
@@ -289,14 +338,14 @@ export function evaluate({ controls, results, statuses = {}, commit = null }, { 
       for (const r of requirements) if (r.status === "failing" || r.status === "missing")
         add(r.level === "MUST" ? "error" : "warning", r.level === "MUST" ? "must-not-met" : "should-not-met", `${c.id}/${r.id} (${r.level}) is not met by passing tests`, { control: c.id, id: r.id });
     }
-    const status = na(c.id) ? "n/a" : c.format !== "v2" ? "v1" : tests.every((t) => t.results.length === 0) ? (inGate ? "not met" : "no results")
+    const status = na(c.id) ? "n/a" : c.format !== "v2" ? "v1" : tests.every((t) => t.results.length === 0 && t.status !== "n/a") ? (inGate ? "not met" : "no results")
       : requirements.every((r) => r.status === "met" || r.status === "manual" || (!inGate && r.status === "missing")) && !tests.some((t) => t.status === "fail") ? "met" : "not met";
     return { id: c.id, title: c.title, format: c.format, inGate, status, naReason: na(c.id) ? statuses[c.id].reason : null, requirements, tests };
   });
 
   const count = (s) => results.filter((r) => r.status === s).length;
   return { schema: SCHEMA, ok: !problems.some((p) => p.severity === "error"), generatedAt: clockSource.now().toISOString(), commit,
-    gate: [...gated].sort(), totals: { results: results.length, passed: count("pass"), failed: count("fail"),
+    gate: [...gated].sort(), notApplicable: [...naCases].map(([key, reason]) => ({ control: key.slice(0, 2), test: key.slice(3), reason })), totals: { results: results.length, passed: count("pass"), failed: count("fail"),
       skipped: count("skip") + count("todo"), unmapped: unmapped.length }, problems, controls: report, unmapped };
 }
 
@@ -342,12 +391,14 @@ export function renderMarkdown(report) {
   for (const c of report.controls) {
     const must = c.requirements.filter((r) => r.level === "MUST");
     const n = (s) => c.tests.filter((t) => t.status === s).length;
-    L.push(`| ${c.id} ${cell(c.title)} | ${c.inGate ? "yes" : "no"} | ${c.status}${c.naReason ? ` (${cell(c.naReason)})` : ""} | ${must.filter((r) => r.status === "met").length}/${must.length} | ${n("pass")} / ${n("fail")} / ${n("missing") + n("skipped")} / ${n("manual")} |`);
+    L.push(`| ${c.id} ${cell(c.title)} | ${c.inGate ? "yes" : "no"} | ${c.status}${c.naReason ? ` (${cell(c.naReason)})` : ""} | ${must.filter((r) => r.status === "met").length}/${must.length} | ${n("pass")}${n("n/a") ? ` (+${n("n/a")} n/a)` : ""} / ${n("fail")} / ${n("missing") + n("skipped")} / ${n("manual")} |`);
   }
   for (const c of report.controls.filter((x) => x.inGate || x.tests.some((t) => t.results.length))) {
     L.push("", `### ${c.id} ${cell(c.title)}`, "", "| Requirement | Level | Status | Verified by |", "|---|---|---|---|");
     for (const r of c.requirements) L.push(`| ${r.id} | ${r.level} | ${r.status} | ${r.tests.map((t) => `${t} ${c.tests.find((x) => x.id === t)?.status ?? "?"}`).join(", ")} |`);
   }
+  if (report.notApplicable?.length)
+    L.push("", "## T-cases marked N/A", "", "| T-case | Reason |", "|---|---|", ...report.notApplicable.map((n) => `| ${n.control}/${n.test} | ${cell(n.reason)} |`));
   return L.join("\n") + "\n";
 }
 
@@ -367,14 +418,16 @@ const split = (v) => { const m = /^(\d\d)=(.+)$/.exec(v); return m ? { control: 
 
 /**
  * `node compliance.mjs --controls <dir> [--bindings <md>] [--kit] [--suite [NN=]file]... [--tap [NN=]file]...
- *  [--junit [NN=]file]... [--gate 02,03|none] [--out dir] [--commit sha]`. Returns the exit code: 0 pass, 1 fail, 2 usage.
+ *  [--junit [NN=]file]... [--import module]... [--na NN/Tnn=reason]... [--gate 02,03|none] [--out dir] [--commit sha]`.
+ *  `--import tsx` runs every `--suite` as `node --import tsx --test` (TypeScript tests). Returns the exit code: 0 pass, 1 fail, 2 usage.
  */
 export async function main(argv, { clockSource = { now: () => new Date() }, log = console.log, cwd = process.cwd() } = {}) {
   let v;
   try {
     ({ values: v } = parseArgs({ args: argv, options: { controls: { type: "string" }, bindings: { type: "string" }, kit: { type: "boolean" },
       suite: { type: "string", multiple: true }, tap: { type: "string", multiple: true }, junit: { type: "string", multiple: true },
-      gate: { type: "string" }, out: { type: "string" }, commit: { type: "string" } } }));
+      gate: { type: "string" }, out: { type: "string" }, commit: { type: "string" }, import: { type: "string", multiple: true },
+      na: { type: "string", multiple: true } } }));
   } catch (e) { log(`usage: ${e.message}`); return 2; }
   if (!v.controls) { log("usage: --controls <dir> is required"); return 2; }
   try { return await gateRun(v, { clockSource, log, cwd }); }
@@ -386,12 +439,18 @@ async function gateRun(v, { clockSource, log, cwd }) {
   const controls = await loadControls(at(v.controls));
   const statuses = v.bindings ? parseStatuses(await readFile(at(v.bindings), "utf8")) : {};
   const suites = [...(v.kit ? kitSuites(controls, resolve(at(v.controls), "..", "utilities")) : []),
-    ...(v.suite ?? []).map(split).map((s) => ({ ...s, file: at(s.file) }))];
+    ...(v.suite ?? []).map(split).map((s) => ({ ...s, file: at(s.file),
+      ...(v.import?.length ? { args: [...v.import.flatMap((m) => ["--import", m]), ...DEFAULT_SUITE_ARGS] } : {}) }))];
+  const notApplicable = (v.na ?? []).map((x) => {
+    const m = /^(\d\d)\/(T\d\d)=(.+)$/.exec(x);
+    if (!m) throw bad("bad_option", "--na takes NN/Tnn=reason");
+    return { control: m[1], test: m[2], reason: m[3] };
+  });
   const results = await runSuites(suites, { cwd });
   for (const s of (v.tap ?? []).map(split)) results.push(...parseTap(await readFile(at(s.file), "utf8"), s));
   for (const s of (v.junit ?? []).map(split)) results.push(...parseJUnit(await readFile(at(s.file), "utf8"), s));
   const gate = v.gate === undefined ? DEFAULT_GATE : v.gate === "none" ? [] : v.gate.split(",").map((x) => x.trim()).filter(Boolean);
-  const report = evaluate({ controls, results, statuses, commit: v.commit ?? null }, { clockSource, gate });
+  const report = evaluate({ controls, results, statuses, commit: v.commit ?? null }, { clockSource, gate, notApplicable });
   const paths = await writeEvidence(report, at(v.out ?? "dpdp-kit-scans"));
   for (const p of report.problems) log(`${p.severity === "error" ? "FAIL" : "warn"} ${p.code}: ${p.message}`);
   log(`${report.ok ? "PASS" : "FAIL"}: ${report.totals.results} results; evidence ${paths.json}, ${paths.md}`);

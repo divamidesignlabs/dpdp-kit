@@ -90,7 +90,9 @@ import { logAdapter, auditDbStore, archiveStore, backupStore, siemLogStore, appL
 import logInventory from "../../../docs/dpdp/log-inventory.json" with { type: "json" };
 import retentionRows from "../../../docs/dpdp/retention-schedule.json" with { type: "json" };
 
-// One schedule file: rows with classId are 17's, rows with logType are 15's.
+// One schedule file, in either shape: a flat list (rows with classId are 17's, rows with logType are 15's), or
+// { "classes": [...17's rows], "logs": [...15's rows, each with logType] }. loadLogPlan takes both as they are;
+// 17 takes the class rows: Array.isArray(retentionRows) ? retentionRows.filter((r) => "classId" in r) : retentionRows.classes.
 export const retentionSchedule = createRetentionSchedule(retentionRows.filter((r) => "classId" in r));
 export const logPlan = loadLogPlan({ logInventory, retentionSchedule: retentionRows },
   { certIn: true, jobIntervalDays: 1, recipientRegister: registers.recipientRegister, dataInventory: registers.dataInventory });

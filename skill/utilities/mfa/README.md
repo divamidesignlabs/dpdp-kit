@@ -24,10 +24,11 @@ Run the tests: `node --test skill/utilities/mfa/mfa.test.mjs`
 | `mfa.complete(ctx, { challenge, method, code / credentialId + assertion })` | Counts the check on 12's `otp-verify` (`mfa:<accountId>`, across codes), checks the proof, consumes the challenge, and creates a new 09 session whose transaction writes 14's `auth.mfa` (or `auth.recovery` for a recovery code). Every failure is `SIGN_IN_FAILED`, 12's body | R04, R05, R07, R11, R15, R19 |
 | `mfa.sendCode(ctx, { challenge })` | SMS code (D2 fallback) on 12's `otp-send`, bound to its challenge, never longer-lived than it; a new code keeps the check count | R06, R07 |
 | `mfa.beginStepUp` / `completeStepUp` / `requireStepUp(session, action)` | D7: a challenge bound to the session; success marks the session fresh for D7's minutes (with 14's `auth.stepup` in the same transaction); `requireStepUp` throws 401 `step_up_required`. An MFA sign-in counts as fresh | R14 |
-| `mfa.identityVerifier` | The conventions `identityVerifier`: `strength: "step-up"` is checked here (pass it to 19 and 31); other strengths go to your own `identityVerifier` | R14 |
+| `mfa.identityVerifier` | The conventions `identityVerifier`: `strength: "step-up"` is checked here (pass it to 18, 19 and 31, no wrapper needed); other strengths go to your own `identityVerifier`. A second factor (`proof: { challenge, method, code... }` from `beginStepUp`) answers `method: "step-up"`, `assurance: "multi"`. An account with no factor whose role D1 does not require one (a learner) proves step-up with `proof: { method: "password", password }`: checked against `credentialStore.passwordHash`, counted on 12's `otp-verify`, recorded by 14 as `auth.stepup`, and answered `method: "password"`, `assurance: "single"`. An account whose role requires a factor and holds none, or that holds a factor, is refused the password route (fail closed) | R14 |
 | `startEnrolment` / `confirmEnrolment(auth, ctx, ...)` | `auth` is `{ session }` (fresh step-up once the account has a factor) or `{ challenge }` (first factor at sign-in, only when the account has none; a passkey for D3 accounts; it finishes the sign-in). TOTP seeds sealed in the kit's `v1:` format; passkey origin and RP ID re-checked; SMS only beside TOTP or a passkey; recovery codes shown once and stored as hashes. Writes `auth.factor.change`, sends `mfa-factor-changed`, ends the account's other 09 sessions | R05-R07, R12, R14 |
 | `revokeFactor(session, ctx, { accountId, factorId })` | The person or staff with `mfa:revoke`, after a fresh step-up | R12, R14 |
 | `supportReset(session, ctx, { accountId, proof })` | D6: staff with `mfa:reset` and a fresh step-up; the person checked by your `identityVerifier` at `assisted`; every factor revoked, sessions ended, a notice; never a session | R12 |
+| `changePassword(session, ctx, { newPassword, currentPassword? })` | An account with a factor needs a fresh step-up (401 `step_up_required`); one with none whose role D1 does not require one passes `currentPassword` (401 `reauth_failed` when wrong or missing, counted on 12's `otp-verify`); one whose role requires a factor and holds none: 409 `no_second_factor` | R08, R14 |
 | `changePassword`, `requestReset`, `redeemReset` | Length (15 alone, 8 with MFA, up to 256 characters), breached list, scrypt with a salt per password; reset links of 256 random bits, single-use, `resetLinkMinutes`; the same answer whether the account exists; a reset ends every session and never signs in | R08-R10, R12, R15 |
 | `federatedSignIn(ctx, { issuer, idToken, nonce })` | `verifyIdToken`: allowed algorithm (never `none` or HMAC), signature against the issuer's JWKS, `iss`, `aud`/`azp`, `exp`, `iat`, `nonce`; one use per token; linked by issuer+subject only (D5 link-only); `amr`/`acr` checked, otherwise the app's own second step | R16-R18 |
 | `link(session, ...)`, `preLink(staffSession, ...)` | Link an identity (fresh step-up), or staff with `mfa:link` link a pre-created account; `auth.link` | R17, R19 |
@@ -88,7 +89,9 @@ app.post("/api/login/second", async (req, res) => {
 });
 // A D7 action: the session comes from 09's sessionGuard.check, never the body.
 //   await mfa.requireStepUp(req.session, "export.bulk");          // 401 step_up_required -> client runs begin/completeStepUp
-// 19 and 31: pass mfa.identityVerifier as their identityVerifier (it checks "step-up", forwards the rest to yours).
+// 18, 19 and 31: pass mfa.identityVerifier as their identityVerifier (it checks "step-up", forwards the rest to yours).
+// 14's records carry the User-Agent when ctx has it: mfa.afterPassword({ ...ctx, userAgent: req.get("user-agent") }, ...),
+// and the same for complete, the step-up calls and changePassword (14 needs its redactionFilter to record it).
 ```
 
 Add to 07's catalogue, each with `event: null` (this utility writes its records): `mfa:revoke` (`self: true`),
@@ -102,12 +105,12 @@ Add to 07's catalogue, each with `event: null` (this utility writes its records)
 | `authPolicy` | `loadAuthPolicy(...)`'s result |
 | `sessionStore` | 09: `create(actor, ctx, { onCreated })` (14's success record inside it), `terminateAllFor(accountId, { ctx, exceptSessionRef?, reason? })` |
 | `rateLimiter` | 12: `consume("otp-verify", "mfa:<accountId>")` per check, `consume("otp-send", ...)` per SMS; `policy("otp-verify").codeLifetimeSeconds` is the challenge life |
-| `attempts` | 14: `record(ctx, { flow, outcome, category?, ... }, { tx? })` for `auth.signin`, `auth.mfa`, `auth.stepup`, `auth.recovery`. A second-step failure names the account the password proved as actor |
+| `attempts` | 14: `record(ctx, { flow, outcome, category?, userAgent?, ... }, { tx? })` for `auth.signin`, `auth.mfa`, `auth.stepup`, `auth.recovery`. A second-step failure names the account the password proved as actor. `userAgent` is `ctx.userAgent` when the host put it there, on success and failure records |
 | `auditRecorder` | 13: `auth.factor.change`, `auth.recovery` (support reset), `auth.password.change`, `auth.link`; inside the transaction with `write(tx, event)` |
 | `authorizationGuard`, `roleStore` | 07: `require(actor, "mfa:...", accountId, ctx)`; `catalogue.role(id).privileged` and `rolesFor(accountId)` for D1/D3 |
 | `secretStore` | 26: `read("mfa-seal-key")` before a transaction opens |
 | `notifier` | `send(accountId, "mfa-code", { code }, { channels: ["sms"] })`, `"mfa-factor-changed" { kind, change }`, `"password-changed" {}`, `"password-reset" { resetToken, expiresAt }` (build the link from the token), `"identity-linked" { issuer }` |
-| `credentialStore` | Host: `isBreached(password)` (true/false; a throw refuses with 503), `setPasswordHash(accountId, hash)` |
+| `credentialStore` | Host: `isBreached(password)` (true/false; a throw refuses with 503), `setPasswordHash(accountId, hash)`, and `passwordHash(accountId)` (the stored `hashPassword` string or null; a throw is 503) for the password step-up of accounts with no factor. Without `passwordHash` that step-up is refused with 409 `password_check_unavailable` |
 | `identityVerifier` | Host: `verify({ subjectId, strength: "assisted", proof })` for support reset |
 | `webauthnVerifier` | Host over a WebAuthn library: `verifyAssertion` / `verifyRegistration` returning `verified`, `origin`, `rpId`, `userVerified`, `counter`, `credentialId`, `publicKey` |
 | `identityProviderClient` | Host: `jwks(issuer)` returns `{ keys }` (cached from discovery). A throw is 503 |

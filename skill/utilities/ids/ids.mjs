@@ -35,6 +35,8 @@ export const PERSONAL_FIELDS = Object.freeze(["name", "firstname", "lastname", "
   "phone", "phonenumber", "mobile", "loginname", "username", "login", "password", "otp", "code", "token", "accesstoken",
   "refreshtoken", "idtoken", "secret", "aadhaar", "pan", "address", "dob", "dateofbirth", "ip"]);
 export const DEFAULT_INACTIVE_DAYS = 90;
+/** What `displayIdFor` shows for a person 17 restricted. */
+export const RESTRICTED_DISPLAY_ID = "restricted";
 export const LIMITS = Object.freeze({ keyBytes: 200, sample: 100, knownValueMinLength: 3 });
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -42,6 +44,20 @@ const UUID_ANY = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g
 const UUID_SPLIT = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const PHONE = /(?<![\d])(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)/g;
+/** Any E.164 number (`+` country code, 8 to 15 digits; single spaces or hyphens allowed): `phones: "e164"`. */
+const PHONE_E164 = /(?<![\w+])\+[1-9](?:[ -]?\d){7,14}(?!\d)/g;
+/**
+ * Key formats a process may log without having loaded them (26 §8 step 8): a PEM private key, a payment-provider
+ * secret key, an AWS access key ID. Run before every other rule, so no part of a key is left behind.
+ */
+export const KEY_FORMATS = Object.freeze([
+  Object.freeze({ name: "private-key", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g }),
+  Object.freeze({ name: "secret-key", pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}\b/g }),
+  Object.freeze({ name: "aws-key", pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g }),
+]);
+/** createRedactionFilter's `phones` option. */
+export const PHONE_MODES = Object.freeze(["india", "e164"]);
+const PATTERN_NAME = /^[a-z][a-z0-9-]{0,39}$/;
 /** 12 digits, first 2-9, optional space or hyphen between groups of four: 39's shape, checksum or not (masking more is safe). */
 const AADHAAR = /(?<!\d)[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}(?!\d)/g;
 const NAMESPACE = /^(?:recipient:)?[A-Za-z][A-Za-z0-9._-]{0,63}$/;
@@ -54,13 +70,21 @@ export class IdError extends Error {
 }
 /** Map any error to an HTTP answer. Unknown errors become 500 with no detail (no personal data in errors, rule 7). */
 export function toHttp(error) {
+  if (error instanceof IdError && error.status === 404) return { status: 404, body: { ...NOT_FOUND_BODY } };
   if (error instanceof IdError) return { status: error.status, body: { error: error.code, message: error.message } };
   if (error && Number.isInteger(error.status) && typeof error.code === "string")
     return { status: error.status, body: { error: error.code, message: String(error.message ?? "") } };
   return { status: 500, body: { error: "internal", message: "Internal error" } };
 }
 const bad = (code, message) => new IdError(400, code, message);
-const NOT_FOUND = () => new IdError(404, "not_found", "No such record");      // same answer for malformed, unknown, restricted
+/**
+ * 07's out-of-scope answer, exactly (access.mjs `NOT_FOUND_BODY`): an unknown, malformed or restricted ID gets the same
+ * status and body as a record outside the caller's scope (07 R11, 08 R20). Utilities import nothing at run time, so
+ * the shared `NotFoundBody` type (shared-bindings.d.mts) pins both constants to the one literal, and the tests compare
+ * the bodies byte for byte.
+ */
+export const NOT_FOUND_BODY = Object.freeze({ error: "not_found", message: "Not found." });
+const NOT_FOUND = () => new IdError(404, NOT_FOUND_BODY.error, NOT_FOUND_BODY.message);
 
 // ---- 1. Opaque IDs ----------------------------------------------------------------------------------------------
 
@@ -186,19 +210,42 @@ export function checkUrl(url, options = {}) {
   return hits;
 }
 
+function extraRules(extraPatterns) {
+  if (!Array.isArray(extraPatterns)) throw new Error("extraPatterns must be an array of { name, pattern }");
+  const builtIn = new Set(["email", "aadhaar", "phone", "redacted", ...KEY_FORMATS.map((k) => k.name)]);
+  return extraPatterns.map((p) => {
+    if (!PATTERN_NAME.test(p?.name ?? "") || builtIn.has(p.name))
+      throw new Error("extraPatterns: each name is a short lowercase word (a-z, 0-9, -) that is not a built-in name");
+    if (!(p.pattern instanceof RegExp)) throw new Error(`extraPatterns ${p.name}: pattern must be a RegExp`);
+    const flags = p.pattern.flags.includes("g") ? p.pattern.flags : `${p.pattern.flags}g`;
+    return { mask: `[${p.name}]`, pattern: new RegExp(p.pattern.source, flags) };
+  });
+}
+
 /**
- * R16, R17: the `redactionFilter` binding (the kit's one filter; 13, 14, 15 and 16 take it). `text` replaces emails,
- * Aadhaar-shaped numbers (39 R06; run before the phone rule, so any 12-digit Aadhaar shape reads `[aadhaar]`) and
- * phone numbers (and, with `secretStore`, 26's known secrets); `clean` returns a copy with PERSONAL_FIELDS and keys
- * starting "aadhaar" replaced, Aadhaar-shaped number leaves replaced, and every string passed through `text`.
+ * R16, R17: the `redactionFilter` binding (the kit's one filter; 13, 14, 15 and 16 take it). `text` replaces, in this
+ * order: 26's loaded secrets (with `secretStore`), KEY_FORMATS (`[private-key]`, `[secret-key]`, `[aws-key]`), emails,
+ * Aadhaar-shaped numbers (39 R06; before the phone rule, so any 12-digit Aadhaar shape reads `[aadhaar]`), Indian
+ * mobile numbers (and, with `phones: "e164"`, any E.164 number) as `[phone]`, then each of `extraPatterns` as
+ * `[<name>]`. `clean` returns a copy with PERSONAL_FIELDS and keys starting "aadhaar" replaced, Aadhaar-shaped number
+ * leaves replaced, and every string passed through `text`.
  */
-export function createRedactionFilter({ secretStore } = {}, { fields = PERSONAL_FIELDS } = {}) {
+export function createRedactionFilter({ secretStore } = {}, { fields = PERSONAL_FIELDS, extraPatterns = [], phones = "india" } = {}) {
   const deny = new Set(fields.map((f) => String(f).toLowerCase().replace(/[_-]/g, "")));
+  if (!PHONE_MODES.includes(phones)) throw new Error(`phones must be one of ${PHONE_MODES.join(", ")}`);
+  const extras = extraRules(extraPatterns);
+  const maskPart = (part) => {
+    let out = part.replace(EMAIL, "[email]").replace(AADHAAR, "[aadhaar]").replace(PHONE, "[phone]");
+    if (phones === "e164") out = out.replace(PHONE_E164, "[phone]");
+    for (const x of extras) out = out.replace(x.pattern, x.mask);
+    return out;
+  };
   const text = (s) => {
     let out = String(s);
     if (secretStore?.redact) out = String(secretStore.redact(out));
+    for (const k of KEY_FORMATS) out = out.replace(k.pattern, `[${k.name}]`);
     return out.split(UUID_SPLIT)                                                // odd parts are opaque IDs: kept as they are
-      .map((part, i) => (i % 2 ? part : part.replace(EMAIL, "[email]").replace(AADHAAR, "[aadhaar]").replace(PHONE, "[phone]"))).join("");
+      .map((part, i) => (i % 2 ? part : maskPart(part))).join("");
   };
   const clean = (obj, depth = 0) => {
     if (typeof obj === "string") return text(obj);
@@ -490,6 +537,18 @@ export function createIdentityMap(deps, options = {}) {
     }, tx);
   }
 
+  /**
+   * For output (a CSV, a list, a history): the person's public ID, or the literal "restricted" once 17 restricted the
+   * person, never the internal key. Decisions use `publicIdFor`, which throws 409 for a restricted person. Any other
+   * error (a bad key, the store down) still throws.
+   */
+  async function displayIdFor(namespace, internalKey, options = {}) {
+    try { return await publicIdFor(namespace, internalKey, options); } catch (e) {
+      if (e instanceof IdError && e.status === 409 && e.code === "restricted") return RESTRICTED_DISPLAY_ID;
+      throw e;
+    }
+  }
+
   /** The owning service's reverse step. Same 404 for a malformed, unknown or restricted ID (R20: an ID is no permission). */
   async function internalKeyFor(namespace, publicId, { tx } = {}) {
     const ns = namespaceOf(namespace);
@@ -530,7 +589,7 @@ export function createIdentityMap(deps, options = {}) {
     });
   }
 
-  return Object.freeze({ publicIdFor, internalKeyFor, recipientIdFor, subjectForRecipientId, whoIs });
+  return Object.freeze({ publicIdFor, displayIdFor, internalKeyFor, recipientIdFor, subjectForRecipientId, whoIs });
 }
 
 // ---- 5. Store eraser for 17 -------------------------------------------------------------------------------------

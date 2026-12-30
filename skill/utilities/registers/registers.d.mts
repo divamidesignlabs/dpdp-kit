@@ -221,3 +221,11 @@ export interface Registers {
 }
 
 export declare function loadRegisters(input: RegisterInputs, options?: LoadOptions): Registers;
+/**
+ * The dataInventory store holding a table (fields written `table.column`): `undefined` when no field names it; throws
+ * RegisterError 500 `table_in_two_stores` when two stores do.
+ */
+export declare function storeForTable(
+  dataInventory: { list(): readonly { readonly store: { readonly name: string }; readonly fields: readonly string[] }[] },
+  table: string,
+): string | undefined;

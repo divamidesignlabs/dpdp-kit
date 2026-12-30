@@ -127,7 +127,9 @@ export interface LogPlan {
 export interface RecipientLookup { get(recipientId: string): { readonly role: string } | undefined }
 export interface DataInventoryLookup { byClass(classId: string): readonly unknown[] }
 export declare function loadLogPlan(
-  input: { logInventory: LogInventoryInput | readonly LogStoreRow[]; retentionSchedule: readonly RetentionRow[] },
+  input: { logInventory: LogInventoryInput | readonly LogStoreRow[];
+    /** One flat list (rows with `classId` are 17's, rows with `logType` 15's), or the two lists apart. */
+    retentionSchedule: readonly RetentionRow[] | { readonly classes?: readonly RetentionRow[]; readonly logs: readonly RetentionRow[] } },
   options?: { certIn?: boolean; jobIntervalDays?: number; recipientRegister?: RecipientLookup; dataInventory?: DataInventoryLookup },
 ): LogPlan;
 

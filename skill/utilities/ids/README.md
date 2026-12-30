@@ -26,11 +26,12 @@ Run the tests: `node --test skill/utilities/ids/ids.test.mjs`
 | `checkOut` / `checkIn` of break-glass accounts: one staff holder at a time, recorded and alerted (D4) | The review of each use |
 | `disableInactive(ctx)`: staff and service accounts unused for D8 days are disabled; `markUsed` on each use; sessions ended through 09 (R07) | Running it daily as a job (`auditContext.forJob("job-inactive-sweep")`); calling `markUsed` on sign-in and on each service-credential use; the access review (07) |
 | Every create, change, disable and delete writes `data.create` / `data.update` / `data.delete` with `resourceType: "account"` in the same transaction: no change without its record (R08) | |
-| `publicIdFor(namespace, internalKey)`: a random public ID for an existing key (a sequential integer stays inside, D1), stored and stable; `internalKeyFor` reverses it with the same 404 for malformed, unknown and restricted IDs (R14, R20) | Using only public IDs in URLs, file names, cache keys and messages; 07's object check on every access (R15, R20) |
+| `publicIdFor(namespace, internalKey)`: a random public ID for an existing key (a sequential integer stays inside, D1), stored and stable; 409 `restricted` for a person 17 restricted. `internalKeyFor` reverses it; a malformed, unknown or restricted ID gets exactly 07's out-of-scope answer (404, `NOT_FOUND_BODY`, the same bytes) (R14, R20) | Using only public IDs in URLs, file names, cache keys and messages; 07's object check on every access (R15, R20) |
+| `displayIdFor(namespace, internalKey)`: the same public ID for output (a CSV, a list, a change history), or the literal `"restricted"` for a restricted person, never the internal key; other errors still throw | Using `publicIdFor` for decisions and `displayIdFor` for formatting |
 | `recipientIdFor(recipientId, subjectId)`: a different ID per recipient in `recipientRegister` (D6) (R18) | Sending recipients only that ID |
 | `whoIs(ctx, namespace, id)`: 07's guard (`identity:lookup`) first, then the lookup and its `data.read` commit together, or 503 and no answer (R19) | Granting `identity:lookup` to the D7 role only |
 | `findPersonalData`, `checkUrl`, `checkIdSample` for the T10–T12 checks; hits carry the kind and place, never the value | Running them over the access log, URLs, file names, cache keys and queue of a test run |
-| `createRedactionFilter`, the kit's one filter (13, 14, 15, 16 take it): emails, Aadhaar-shaped numbers (`[aadhaar]`, 39 R06, run before the phone rule) and phone numbers out of text (26's secrets too), personal fields and keys starting `aadhaar` out of objects (an external ID token's `email`, `name`), opaque IDs kept (R16, R17) | Putting every log writer through it, and passing it to 13's `createAuditRecorder` |
+| `createRedactionFilter`, the kit's one filter (13, 14, 15, 16 take it): 26's loaded secrets, key formats never loaded (`KEY_FORMATS`: PEM private keys, `sk_live_`/`sk_test_`/`rk_` keys, `AKIA`/`ASIA` keys), emails, Aadhaar-shaped numbers (`[aadhaar]`, 39 R06, run before the phone rule) and phone numbers out of text, then your `extraPatterns`; personal fields and keys starting `aadhaar` out of objects (an external ID token's `email`, `name`), opaque IDs kept (R16, R17) | Putting every log writer through it, and passing it to 13's `createAuditRecorder`; adding `extraPatterns` for its own identifier formats |
 | `createIdentityEraser`: 17's store eraser for this store: restrict, then erase the mapping and claims; audit records are never touched (R21, R22) | Listing the store in `dataInventory` and `storeErasers` |
 
 **Restrict on doubt.** If the identity store fails, every call is refused with 503 `store_unavailable` and
@@ -85,8 +86,45 @@ export async function lookup(req: Req, recipientId: string, id: string) {
 }
 ```
 
+**The redaction filter's options.** `createRedactionFilter({ secretStore }, { extraPatterns, phones, fields })`:
+
+| Option | Default | What it does |
+|---|---|---|
+| `extraPatterns` | `[]` | `[{ name: "employee-id", pattern: /EMP-\d{6}/ }]`: applied after every built-in rule, in order; each match becomes `[employee-id]` (the built-ins write `[email]`, `[phone]`, ...). Every match is replaced, with or without the `g` flag. A name is lowercase `a-z`, `0-9`, `-` and not a built-in name |
+| `phones` | `"india"` | `"india"`: Indian mobile numbers (`+91`, `0` or no prefix, first digit 6-9). `"e164"`: also any international number written E.164 style (`+`, country code, 8 to 15 digits, single spaces or hyphens allowed), for hosts with users outside India. A number without `+` is masked only if it is an Indian mobile |
+| `fields` | `PERSONAL_FIELDS` | Object keys `clean` replaces with `[redacted]` |
+
+Key formats are built in because 26 §8 step 8 names them; a process that never loaded the key still masks it. Formats
+of other vendors' keys go in `extraPatterns`.
+
+**Errors.** Answer an `IdError` with this utility's `toHttp`: its 404 is 07's out-of-scope answer, the same bytes as
+07's `toHttp` gives for an `AccessError` 404 (07's `toHttp` maps only its own errors; anything else is a 500 there). The
+two `NOT_FOUND_BODY` constants are pinned to one literal type (`NotFoundBody` in `shared-bindings.d.mts`), since
+utilities import nothing at run time.
+
 In 07's catalogue give the lookup permission `event: null` (the utility writes the one `data.read`):
 `"identity:lookup": { event: null, purposeId: "customer-support" }`, granted to the D7 role only.
+
+## Where the identity tables live in `dataInventory`
+
+One store name per physical store. If `actors`, `identifier_claims` and `public_ids` are tables in the same SQLite file
+or PostgreSQL database as the rest of the app, they belong to that database's store (`main-db`), not to a store of
+their own: write the mapping's columns as fields of that store and give them their own class.
+
+```yaml
+- class: account.identifiers          # 08's mapping: one class, the main database's store
+  store: { name: main-db, country: IN, region: ap-south-1, encrypted: true }
+  fields: [public_ids.public_id, public_ids.subject_id, identifier_claims.hash]
+  deletion: restricted, then erased by 08's identity eraser (17)
+```
+
+Use a separate store name only for a separate database, file or service. The other utilities then find the tables
+with 27's `storeForTable(registers.dataInventory, "public_ids")` (the store whose `table.column` fields name the
+table): 28's masker takes that store name for each table (`masker.maskRow(storeForTable(inventory, table), row, { table })`),
+05's `inventoryGaps` takes `{ store, field }` columns read from the schema, and 19 builds one reader per store, so the
+identity tables are read with the rest of that database. 17's `storeErasers` is keyed by store name: if the mapping
+shares `main-db`, compose 08's eraser with the main one (call both for `account.identifiers`), since there is one
+entry per store.
 
 ## TypeScript
 

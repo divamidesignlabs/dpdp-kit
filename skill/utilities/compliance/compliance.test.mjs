@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  CANONICAL_FIELDS, ComplianceError, DEFAULT_GATE, SCHEMA, auditEventProblems, checkFixtures, evaluate, idsInName,
+  CANONICAL_FIELDS, ComplianceError, DEFAULT_GATE, DEFAULT_SUITE_ARGS, SCHEMA, auditEventProblems, checkFixtures, evaluate, idsInName,
   kitSuites, loadControls, main, parseControl, parseJUnit, parseStatuses, parseTap, renderMarkdown, runSuites, toHttp,
   writeEvidence,
 } from "./compliance.mjs";
@@ -208,6 +208,62 @@ test("T10 names map by leading run only; describe blocks and vitest paths give t
     <testcase name="T08 restricted"><skipped message="19 is N/A"/></testcase></testsuite></testsuite></testsuites>`;
   assert.deepEqual(parseJUnit(xml).map((x) => [x.name, x.status, x.reason, x.ancestors.join("/")]),
     [["T01 only the caller's data", "pass", null, "19 access"], ["T07 recipients", "fail", null, "19 access"], ["T08 restricted", "skip", "19 is N/A", "19 access"]]);
+});
+
+test("T10 both name forms prove a case: the kit's T-ID form and \"NN Tnn ...\" (a control number, then its T-IDs)", () => {
+  assert.deepEqual(idsInName("17 T04 T05 restricted then erased"), [{ control: "17", test: "T04" }, { control: "17", test: "T05" }]);
+  assert.deepEqual(idsInName("17: T04, T05 x", [], "02"), [{ control: "17", test: "T04" }, { control: "17", test: "T05" }]);
+  assert.deepEqual(idsInName("Control 19 T01 only mine"), [{ control: "19", test: "T01" }]);
+  assert.deepEqual(idsInName("web > 19 T01 only mine"), [{ control: "19", test: "T01" }]);              // vitest path
+  assert.deepEqual(idsInName("T02 y", ["17 T04 block"]), [{ control: "17", test: "T02" }]);            // a block's prefix gives the control
+  assert.deepEqual(idsInName("17 erasure job runs"), []);                                                 // a control number alone proves nothing
+  assert.deepEqual(idsInName("T01 x", ["02 consent"], "13"), [{ control: "02", test: "T01" }]);
+  const results = ["02 T01 a", "02 T02 b", "02 T03 c"].map((n) => pass(n));
+  const report = evaluate({ controls: [fakeControl("02")], results }, { clockSource, gate: ["02"] });
+  assert.equal(report.ok, true, JSON.stringify(report.problems));
+  assert.deepEqual(report.controls[0].requirements.map((r) => r.status), ["met", "met", "manual"]);
+});
+
+test("T10 a suite runs with its own command and arguments (node --import ... --test), or is read from a TAP or JUnit file", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "compliance-"));
+  await mkdir(join(dir, "server"));
+  await writeFile(join(dir, "server", "setup.mjs"), "globalThis.LOADED_BY_IMPORT = true;\n");
+  await writeFile(join(dir, "server", "flows.test.mjs"), "import { test } from 'node:test';\nimport assert from 'node:assert';\n"
+    + "test('02 T01 loaded with --import', () => { assert.equal(globalThis.LOADED_BY_IMPORT, true); });\n");
+  await writeFile(join(dir, "web.xml"), '<testsuites><testsuite name="19 access"><testcase name="T01 mine"/></testsuite></testsuites>');
+  await writeFile(join(dir, "server.tap"), "TAP version 13\nok 1 - 02 T02 from a TAP file\n1..1\n");
+  const results = await runSuites([
+    { file: "flows.test.mjs", cwd: "server", args: ["--import", "./setup.mjs", "--test"] },
+    { file: "flows.test.mjs", cwd: "server" },                                         // without the import: the test fails
+    { junitFile: "web.xml" }, { tapFile: "server.tap", control: "02" }, { tapFile: "missing.tap" },
+  ], { cwd: dir });
+  assert.deepEqual(results.map((r) => [r.name, r.status]), [["02 T01 loaded with --import", "pass"], ["02 T01 loaded with --import", "fail"],
+    ["T01 mine", "pass"], ["02 T02 from a TAP file", "pass"], ["result file not found: missing.tap", "fail"]]);
+  assert.deepEqual(DEFAULT_SUITE_ARGS, ["--test", "--test-reporter=tap"]);
+  await assert.rejects(runSuites([{ tapFile: "a", junitFile: "b" }]), (e) => e.code === "bad_suite");
+  await assert.rejects(runSuites([{ file: "x", args: "--test" }]), (e) => e.code === "bad_suite");
+  const lines = [];
+  assert.equal(await main(["--controls", CONTROLS, "--suite", "02=server/flows.test.mjs", "--import", "./server/setup.mjs", "--gate", "none",
+    "--out", join(dir, "out")], { clockSource, log: (l) => lines.push(l), cwd: dir }), 0, lines.join("\n"));
+});
+
+test("T09 a T-case marked N/A with a reason counts as met and is listed; no reason, an unknown case, or a failing test is refused", async () => {
+  const controls = [fakeControl("02")];
+  const notApplicable = [{ control: "02", test: "T02", reason: "no browser: the end-to-end half runs in the host's own suite" }];
+  const results = [pass("T01 a", "02"), pass("T03 c", "02"), { name: "T02 b", status: "skip", reason: "N/A, see gate", control: "02" }];
+  const report = evaluate({ controls, results }, { clockSource, gate: ["02"], notApplicable });
+  assert.equal(report.ok, true, JSON.stringify(report.problems));
+  const t2 = report.controls[0].tests.find((t) => t.id === "T02");
+  assert.deepEqual([t2.status, t2.naReason, report.controls[0].requirements[0].status], ["n/a", notApplicable[0].reason, "met"]);
+  assert.deepEqual(report.notApplicable, notApplicable);
+  assert.match(renderMarkdown(report), /\| 02\/T02 \| no browser/);
+  const without = evaluate({ controls, results: results.slice(0, 2) }, { clockSource, gate: ["02"] });
+  assert.ok(codes(without).includes("missing-test"));                       // the same run without the N/A entry fails
+  const failing = evaluate({ controls, results: [...results.slice(0, 2), fail("T02 b", "02")] }, { clockSource, gate: ["02"], notApplicable });
+  assert.ok(codes(failing).includes("na-case-failing"));
+  assert.ok(codes(evaluate({ controls, results }, { clockSource, gate: [], notApplicable: [{ control: "02", test: "T99", reason: "x" }] })).includes("unknown-id"));
+  for (const bad of [{ control: "02", test: "T02", reason: " " }, { control: "02", test: "T02" }, { control: "2", test: "T02", reason: "x" }])
+    assert.throws(() => evaluate({ controls, results }, { clockSource, notApplicable: [bad] }), (e) => e.code === "bad_option");
 });
 
 test("T10 a test file that fails to load, or runs no tests, fails the job", async () => {

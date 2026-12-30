@@ -90,7 +90,7 @@ E examine, I interview (NIST SP 800-53A).
 | R11 | Only a role with `contact:manage` (07) changes the contact; each change is a new version with who and when, kept append-only, and one `config.change` record (13) naming the changed fields, never their values, in the same transaction; with the audit store down nothing changes | MUST | P1 | T11 |
 | R12 | A change is validated before it is saved: D3 fields present, a valid email, no control characters, lengths in bytes; only allow-listed fields are copied; a refused change leaves the published contact as it was | MUST | L1, P1 | T12 |
 | R13 | The contact is published in every D5 language; a language not offered gets the default one | SHOULD | P1 | T13 |
-| R14 | While no contact is decided (D1 `TBD`), the source publishes the fallback, marks itself provisional and raises an alert at start; it never invents a person | MUST | L1, P1 | T14 |
+| R14 | While no contact is decided (D1 `TBD`), the source publishes the fallback, marks itself provisional and raises an alert at start; it never invents a person. The fallback's postal address may itself still be `TBD`: it is then left out of what is published, never shown as an address | MUST | L1, P1 | T14 |
 | R15 | After a change, every stored copy that embeds the contact is republished: the notice of 01, whose release check reports a stale contact until then; replies read the contact when they are built | MUST | L2, P2 | T15 |
 | R16 | `contactSource.current()` returns exactly `{ role, name, email, phone?, address?, isDpo }` with `email` set (conventions); internal fields never leave it, and 01, 19, 30 and 31 take it unchanged | MUST | P2 | T16 |
 

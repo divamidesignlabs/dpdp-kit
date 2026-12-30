@@ -283,6 +283,23 @@ function lister(entries, name, extra) {
 }
 
 /**
+ * The dataInventory store that holds a table. Fields are written `table.column`; each physical store (one database,
+ * one bucket) is one store name, and several tables of one database are listed as classes of that store. 28's
+ * masker, 05's `inventoryGaps` and 19's readers take a store name: map a table to it with this. `undefined` when no
+ * field names the table; throws when two stores name it (a table lives in one physical store: fix the inventory).
+ * @param {{ list(): readonly { store: { name: string }, fields: readonly string[] }[] }} dataInventory
+ * @param {string} table
+ */
+export function storeForTable(dataInventory, table) {
+  if (typeof dataInventory?.list !== "function") throw new Error("storeForTable needs dataInventory (loadRegisters, 27)");
+  const stores = new Set();
+  for (const row of dataInventory.list())
+    for (const f of row.fields) if (typeof f === "string" && f.includes(".") && f.slice(0, f.indexOf(".")) === table) stores.add(row.store.name);
+  if (stores.size > 1) throw new RegisterError(500, "table_in_two_stores", `table ${table} is listed under ${stores.size} stores in dataInventory`);
+  return stores.size ? [...stores][0] : undefined;
+}
+
+/**
  * Load the three registers as frozen read-only lookups (R02). Throws RegisterError (500, "registers_invalid") with
  * every problem listed, so the app does not start on a wrong register.
  * @param {{ dataInventory: unknown, purposeRegister: unknown, recipientRegister: unknown }} input  already parsed

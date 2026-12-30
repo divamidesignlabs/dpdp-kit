@@ -167,6 +167,13 @@ export interface RateLimiter {
  * `email` always set, optional fields left off when absent. Every copy (notice, acknowledgement, reply, export,
  * breach notice) takes only these fields.
  */
+/**
+ * 07's one out-of-scope 404 body (access.mjs `NOT_FOUND_BODY`), which 08's unknown, malformed and restricted IDs
+ * answer with too (`ids.mjs` `NOT_FOUND_BODY`). Utilities import nothing at run time: this literal type keeps the two
+ * constants identical, and the tests compare the bodies byte for byte.
+ */
+export type NotFoundBody = Readonly<{ error: "not_found"; message: "Not found." }>;
+
 export interface Contact {
   role: string;
   name: string;
@@ -176,11 +183,12 @@ export interface Contact {
   isDpo: boolean;
 }
 /**
- * The read side of the one `contactSource` binding: what 01, 18, 19, 30 and 31 call. 20's `createContactSource(...)`
- * returns it (plus `update`, `history`, `status`, `provisional`), so the same object goes to each. `language` picks
+ * `ContactReader`: the read side of the one `contactSource` binding, what 01, 18, 19, 30 and 31 call. 20's
+ * `createContactSource(...)` returns its `ContactSource` (this plus `update`, `history`, `status`, `provisional`),
+ * so the same object goes to each. `language` picks
  * 20's D5 wording; a source that ignores it still fits.
  */
-export interface ContactSource {
+export interface ContactReader {
   current(language?: string | null): Contact | Readonly<Contact> | Promise<Contact | Readonly<Contact>>;
 }
 

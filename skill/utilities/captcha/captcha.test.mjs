@@ -304,6 +304,45 @@ test("T12 the verifier refuses to start unless the provider is a recipient of th
   assert.equal(setup().verifier.provider, "turnstile");
 });
 
+test("T12 a self-hosted provider needs no register entry, but only on your hostnames, loopback or in process; a stub is refused in production", async () => {
+  const s = setup();
+  const empty = loadRegisters(registerFiles({ listed: false })).recipientRegister;   // no recipient: a third-party provider is refused
+  const own = (extra) => ({ name: "own-captcha", tokenLifetimeSeconds: 300, returnsAction: true, selfHosted: true, ...extra });
+  const make = (provider, o = {}, hostnames = [HOST]) => createCaptchaVerifier({ ...s.all, recipientRegister: empty },
+    { provider, siteKey: SITE_KEY, hostnames, securityPurposeId: SECURITY, environment: "staging", ...o });
+  assert.throws(() => make({ ...own(), selfHosted: false, verifyUrl: `https://${HOST}/siteverify` }, { recipientId: "captcha-provider" }), /not in recipientRegister/);
+  // In process: the verify form goes to `siteverify`, never to fetch.
+  const forms = [];
+  const stub = own({ siteverify: async (form) => { forms.push(Object.fromEntries(form)); return { success: true, hostname: HOST, action: "signup",
+    challenge_ts: NOW.toISOString() }; } });
+  const v = createCaptchaVerifier({ ...s.all, fetch: undefined, recipientRegister: undefined }, { provider: stub, siteKey: SITE_KEY, hostnames: [HOST],
+    securityPurposeId: SECURITY, environment: "staging" });
+  assert.equal(v.selfHosted, true);
+  assert.equal(await v.verify("tok-in-process-1", "signup"), true);
+  assert.deepEqual(forms, [{ secret: SECRET, response: "tok-in-process-1" }]);
+  assert.equal(s.fake.calls.length, 0);
+  assert.throws(() => make(stub, { environment: "production" }), /stub and is refused in production/);
+  assert.throws(() => make(stub, { environment: undefined }), /needs options.environment/);
+  // A URL: one of your hostnames or loopback (http only there); a third-party host is refused.
+  assert.equal(make(own({ verifyUrl: `https://${HOST}/captcha/siteverify` })).selfHosted, true);
+  assert.equal(make(own({ verifyUrl: "http://127.0.0.1:8080/siteverify" })).selfHosted, true);
+  assert.throws(() => make(own({ verifyUrl: "https://captcha.vendor.example.net/siteverify" })), /hostnames or loopback/);
+  assert.throws(() => make(own({ verifyUrl: "http://captcha.internal/siteverify" })), /https verifyUrl/);
+  // Production: a real host and the software that runs there.
+  assert.equal(make(own({ verifyUrl: "http://127.0.0.1:8080/siteverify", software: "mCaptcha 0.1" }), { environment: "production" }).selfHosted, true);
+  assert.throws(() => make(own({ verifyUrl: `https://${HOST}/siteverify` }), { environment: "production" }), /provider.software/);
+  assert.throws(() => make(own({ verifyUrl: "https://captcha.app.invalid/siteverify", software: "mCaptcha" }), { environment: "production" },
+    ["captcha.app.invalid"]), /real host/);
+  // The self-hosted provider still answers through the same checks: a reply for another host fails.
+  const bad = createCaptchaVerifier({ ...s.all, recipientRegister: undefined }, { provider: own({ siteverify: async () => ({ success: true,
+    hostname: "evil.example", action: "signup", challenge_ts: NOW.toISOString() }) }), siteKey: SITE_KEY, hostnames: [HOST], securityPurposeId: SECURITY,
+    environment: "test" });
+  assert.equal(await bad.verify("tok-in-process-2", "signup"), false);
+  const down = createCaptchaVerifier({ ...s.all, recipientRegister: undefined }, { provider: own({ siteverify: async () => { throw new Error("down"); } }),
+    siteKey: SITE_KEY, hostnames: [HOST], securityPurposeId: SECURITY, environment: "test" });
+  await assert.rejects(down.verify("tok-in-process-3", "signup"), (e) => e.status === 503);
+});
+
 // ---- T13 R13 ----------------------------------------------------------------------------------------------------
 
 test("T13 the provider receives the secret and token only; the IP only when D4 says so; logs and alerts hold neither", async () => {

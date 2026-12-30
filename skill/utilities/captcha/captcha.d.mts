@@ -21,10 +21,8 @@ export interface ProviderAdapter {
   actionName(action: string): string;
 }
 /** A self-hosted provider (D1) with a siteverify-compatible endpoint. */
-export interface CustomProvider {
+interface CustomProviderBase {
   name: string;
-  /** Must start with https://. */
-  verifyUrl: string;
   tokenLifetimeSeconds: number;
   returnsAction?: boolean;
   /** true needs options.minScore (D3). */
@@ -34,6 +32,21 @@ export interface CustomProvider {
   actionName?(action: string): string;
   scriptSrc?: string | null;
 }
+/**
+ * A third-party provider (a recipientRegister entry is required, R12) or, with `selfHosted: true`, your own: no
+ * register entry, but its `verifyUrl` must be on one of your `hostnames` or loopback (http allowed only there), or it
+ * answers in process (`siteverify`, refused in production). In production a self-hosted provider needs a real host
+ * and `software` naming what runs there.
+ */
+export type CustomProvider =
+  | (CustomProviderBase & { verifyUrl: string; selfHosted?: boolean; software?: string; siteverify?: undefined })
+  | (CustomProviderBase & {
+    selfHosted: true;
+    /** In process: gets the form verify would POST and answers like a siteverify endpoint. A stub: never in production. */
+    siteverify(form: URLSearchParams): Promise<unknown>;
+    verifyUrl?: string;
+    software?: string;
+  });
 export declare const PROVIDERS: Readonly<Record<ProviderName, ProviderAdapter>>;
 /** Error codes treated as an outage (503), never as a failed check. */
 export declare const PROVIDER_FAULT_CODES: readonly string[];
@@ -110,14 +123,16 @@ export interface RecipientLookup {
 }
 
 export interface CaptchaVerifierDeps {
-  fetch: CaptchaFetch;
+  /** Required unless the provider answers in process (`siteverify`). */
+  fetch?: CaptchaFetch;
   secretStore: SecretReader;
   adapter: CaptchaTokenAdapter;
   clockSource: ClockSource;
   alertSink: AlertSink;
   eventLogger: EventLogger;
   auditRecorder: AuditWriter<any>;
-  recipientRegister: RecipientLookup;
+  /** Required unless the provider is `selfHosted`. */
+  recipientRegister?: RecipientLookup;
 }
 export interface CaptchaVerifierOptions {
   /** D1. */
@@ -127,7 +142,7 @@ export interface CaptchaVerifierOptions {
   /** Hostnames your pages are served from; the provider's `hostname` must be one (R02). */
   hostnames: readonly string[];
   /** The provider's recipientRegister id; it must be a recipient of `securityPurposeId` (R12). */
-  recipientId: string;
+  recipientId?: string;
   securityPurposeId: string;
   /** secretStore name of the secret key. Default "captcha-secret". */
   secretName?: string;
@@ -162,5 +177,7 @@ export interface CaptchaVerifierService {
   readonly provisional: boolean;
   readonly disabled: boolean;
   readonly provider: string;
+  /** The provider is your own (D1 self-hosted): no recipientRegister entry. */
+  readonly selfHosted: boolean;
 }
 export declare function createCaptchaVerifier(deps: CaptchaVerifierDeps, options: CaptchaVerifierOptions): CaptchaVerifierService;

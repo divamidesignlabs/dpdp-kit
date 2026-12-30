@@ -173,6 +173,19 @@ storeReaders["app-sqlite"] = multiTableReader({
 });
 ```
 
+**Keep the reader in step with `dataInventory`.** Every schema change touches three lists: the inventory's
+`table.column` fields, the reader's `tables` map (the person column per table, the "SUBJECT_COLUMN" map hosts keep),
+and `excludeFields`. A new table in the inventory with no entry in `tables` refuses the file (above), so add it in the
+same change; a new column is exported as soon as the inventory lists it, so decide then whether it belongs in
+`excludeFields`. Find a table's store with 27's `storeForTable(dataInventory, table)`.
+
+**06's secrets never go in the file.** 06 stores sealed TOTP seeds and hashed recovery codes and reset tokens (the
+`mfa_factor.data` and `mfa_token` columns of its tables). Their column names (`data`, `key`) do not match
+`SECRET_FIELD_PATTERN`; the sealed seed would be withheld and keys such as `secret` or `codeHash` dropped, but the
+recovery-code hashes sit under `codes`, which no rule catches. List `mfa_factor.data` and the `mfa_token` columns in
+`excludeFields` for that store (or keep `mfa_token` out of the export's scope): the file may say that a factor exists,
+its kind and dates, never a seed or a code hash.
+
 PostgreSQL: make DATE columns come back as text: `import pg from "pg"; pg.types.setTypeParser(1082, (v) => v);`.
 SQLite stores dates as text already; keep them that way.
 

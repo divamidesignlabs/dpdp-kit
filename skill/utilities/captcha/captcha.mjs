@@ -94,11 +94,47 @@ function providerOf(provider) {
     if (!Object.hasOwn(PROVIDERS, provider)) throw new Error(`provider must be one of ${Object.keys(PROVIDERS).join(", ")}, or an adapter object (D1)`);
     return { name: provider, ...PROVIDERS[provider] };
   }
-  const p = provider ?? {};                                         // self-hosted (D1): a siteverify-compatible endpoint
+  const p = provider ?? {};                                         // custom (D1): a siteverify-compatible endpoint
   if (typeof p.name !== "string" || !p.name) throw new Error("a custom provider needs a name");
-  if (typeof p.verifyUrl !== "string" || !p.verifyUrl.startsWith("https://")) throw new Error("a custom provider needs an https verifyUrl");
+  if (p.selfHosted !== undefined && typeof p.selfHosted !== "boolean") throw new Error("provider.selfHosted must be true or false");
+  if (p.siteverify !== undefined && (typeof p.siteverify !== "function" || p.selfHosted !== true))
+    throw new Error("provider.siteverify (an in-process provider) is only for selfHosted: true");
+  if (typeof p.siteverify !== "function") {
+    const loopbackHttp = p.selfHosted === true && typeof p.verifyUrl === "string" && p.verifyUrl.startsWith("http://") && isLoopback(hostOf(p.verifyUrl));
+    if (typeof p.verifyUrl !== "string" || !(p.verifyUrl.startsWith("https://") || loopbackHttp) || hostOf(p.verifyUrl) === null)
+      throw new Error("a custom provider needs an https verifyUrl (http only for a self-hosted provider on loopback)");
+  }
   if (!Number.isInteger(p.tokenLifetimeSeconds) || p.tokenLifetimeSeconds <= 0) throw new Error("a custom provider needs tokenLifetimeSeconds");
-  return { returnsAction: false, scores: false, sendSiteKey: false, maxTokenBytes: 4096, actionName: (a) => a, scriptSrc: null, ...p };
+  return { returnsAction: false, scores: false, sendSiteKey: false, maxTokenBytes: 4096, actionName: (a) => a, scriptSrc: null, selfHosted: false, ...p };
+}
+
+function hostOf(url) {
+  try { return new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, ""); } catch { return null; }
+}
+function isLoopback(host) {
+  return host === "localhost" || host === "::1" || (isIP(host) === 4 && host.startsWith("127."));
+}
+/** Names that never point at a real deployment (RFC 2606, RFC 6761). */
+const RESERVED_HOST = /(^|\.)(invalid|test|example|localhost)$|(^|\.)example\.(com|net|org)$/;
+
+/**
+ * D1 self-hosted (R12): nothing leaves your infrastructure, so no recipientRegister entry is needed, but only if the
+ * provider really is yours: its siteverify URL is one of your `hostnames` or loopback (a sidecar), or it answers in
+ * process (`siteverify`). In production it must be a real deployment: a URL endpoint (an in-process function is a
+ * stub), a host that is not a reserved test name, and `software` naming what runs there (for the review).
+ */
+function checkSelfHosted(p, hosts, environment) {
+  if (typeof environment !== "string" || !environment) throw new Error("a selfHosted provider needs options.environment (production is checked, R12)");
+  const production = PRODUCTION.test(environment);
+  if (typeof p.siteverify === "function") {
+    if (production) throw new Error("an in-process CAPTCHA provider is a stub and is refused in production (R12): bind a real self-hosted provider");
+    return;
+  }
+  const host = hostOf(p.verifyUrl);
+  if (!hosts.has(host) && !isLoopback(host))
+    throw new Error("a selfHosted provider's verifyUrl must be on one of your hostnames or loopback; a third-party provider needs a recipientRegister entry (R12)");
+  if (production && (RESERVED_HOST.test(host) || typeof p.software !== "string" || !p.software.trim()))
+    throw new Error("in production a selfHosted provider needs a real host (not .invalid, .test, .example) and provider.software naming what runs there (R12)");
 }
 
 /**
@@ -110,20 +146,27 @@ function providerOf(provider) {
  */
 export function createCaptchaVerifier(deps, options = {}) {
   const { fetch, secretStore, adapter, clockSource, alertSink, eventLogger, auditRecorder, recipientRegister } = deps ?? {};
-  for (const n of ["fetch", "secretStore", "adapter", "clockSource", "alertSink", "eventLogger", "auditRecorder", "recipientRegister"])
-    if (!deps?.[n]) throw new Error(`captchaVerifier needs ${n}`);
   const { siteKey, hostnames, recipientId, securityPurposeId, secretName = "captcha-secret", minScore, sendRemoteIp = false,
     timeoutMs = 3000, disabled = false, environment, serviceActorId = "captcha-verifier" } = options;
   const p = providerOf(options.provider);
+  const inProcess = typeof p.siteverify === "function";
+  for (const n of ["fetch", "secretStore", "adapter", "clockSource", "alertSink", "eventLogger", "auditRecorder", "recipientRegister"]) {
+    if ((n === "fetch" && inProcess) || (n === "recipientRegister" && p.selfHosted)) continue;
+    if (!deps?.[n]) throw new Error(`captchaVerifier needs ${n}`);
+  }
   if (typeof siteKey !== "string" || !siteKey) throw new Error("options.siteKey is required (the public key the widget uses)");
   if (!Array.isArray(hostnames) || hostnames.length === 0 || !hostnames.every((h) => typeof h === "string" && h))
     throw new Error("options.hostnames must list the hostnames your pages are served from (R02)");
   const hosts = new Set(hostnames.map((h) => h.toLowerCase()));
   if (!securityPurposeId) throw new Error("options.securityPurposeId is required: the purposeRegister id for security monitoring");
-  // R12: the provider receives users' IP and device signals, so it must be a listed recipient for the security purpose.
-  if (!recipientId || !recipientRegister.get(recipientId)) throw new Error(`CAPTCHA provider ${recipientId} is not in recipientRegister (see 27)`);
-  if (!recipientRegister.allowed(recipientId, securityPurposeId))
-    throw new Error(`CAPTCHA provider ${recipientId} is not a recipient of purpose ${securityPurposeId} (see 27)`);
+  // R12: a third-party provider receives users' IP and device signals, so it must be a listed recipient for the security
+  // purpose. A self-hosted one receives nothing outside your infrastructure, checked here.
+  if (p.selfHosted) checkSelfHosted(p, hosts, environment);
+  else {
+    if (!recipientId || !recipientRegister.get(recipientId)) throw new Error(`CAPTCHA provider ${recipientId} is not in recipientRegister (see 27)`);
+    if (!recipientRegister.allowed(recipientId, securityPurposeId))
+      throw new Error(`CAPTCHA provider ${recipientId} is not a recipient of purpose ${securityPurposeId} (see 27)`);
+  }
   if (minScore !== undefined && !(typeof minScore === "number" && minScore >= 0 && minScore <= 1)) throw new Error("minScore must be between 0 and 1 (D3)");
   if (typeof sendRemoteIp !== "boolean") throw new Error("sendRemoteIp must be true or false (D4)");
   if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) throw new Error("timeoutMs must be a positive integer");
@@ -182,12 +225,16 @@ export function createCaptchaVerifier(deps, options = {}) {
     if (sendRemoteIp && typeof ip === "string" && isIP(ip)) form.set("remoteip", ip);          // D4
     if (p.sendSiteKey) form.set("sitekey", siteKey);
     let res, reply;
-    try {
-      res = await fetch(p.verifyUrl, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: form.toString(), signal: AbortSignal.timeout(timeoutMs), redirect: "error" });
-    } catch { return outage("unreachable"); }                       // network error or timeout
-    if (!res.ok) return outage("http_status", { status: res.status });
-    try { reply = await res.json(); } catch { return outage("bad_response"); }
+    if (inProcess) {
+      try { reply = await p.siteverify(form); } catch { return outage("unreachable"); }   // self-hosted, in process
+    } else {
+      try {
+        res = await fetch(p.verifyUrl, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: form.toString(), signal: AbortSignal.timeout(timeoutMs), redirect: "error" });
+      } catch { return outage("unreachable"); }                     // network error or timeout
+      if (!res.ok) return outage("http_status", { status: res.status });
+      try { reply = await res.json(); } catch { return outage("bad_response"); }
+    }
     if (!reply || typeof reply !== "object" || typeof reply.success !== "boolean") return outage("bad_response");
     const codes = Array.isArray(reply["error-codes"]) ? reply["error-codes"].filter((c) => typeof c === "string") : [];
     const fault = codes.find((c) => PROVIDER_FAULT_CODES.includes(c));
@@ -212,5 +259,5 @@ export function createCaptchaVerifier(deps, options = {}) {
   /** Drop expired single-use records; run on a schedule. */
   const purgeExpired = async () => adapter.purge(clockSource.now());
 
-  return Object.freeze({ verify, widget, purgeExpired, ready, provisional, disabled, provider: p.name });
+  return Object.freeze({ verify, widget, purgeExpired, ready, provisional, disabled, provider: p.name, selfHosted: p.selfHosted === true });
 }

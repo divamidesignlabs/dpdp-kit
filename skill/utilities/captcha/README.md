@@ -48,6 +48,23 @@ error) returns `false`, not a throw, so it can never put 12 into degraded mode.
 `recipientRegister.allowed(recipientId, securityPurposeId)` is true: the provider receives addresses and device
 signals, so 27 must list it (country, contract, transfer check) as a recipient of the security-monitoring purpose.
 
+**Self-hosted (D1, R12).** A custom provider with `selfHosted: true` runs on your own infrastructure, so nothing goes to
+a recipient and no `recipientRegister` entry (or `recipientId`) is needed. The factory checks that it really is yours,
+and needs `environment` to do so:
+
+| Self-hosted provider | Outside production | Production |
+|---|---|---|
+| `verifyUrl` on one of your `hostnames` (https) | allowed | allowed with `software` set |
+| `verifyUrl` on loopback (`localhost`, `127.x`, `::1`; http allowed only here), e.g. a sidecar | allowed | allowed with `software` set |
+| `siteverify(form)`: answered in process (no `fetch` needed) | allowed (a stub for tests and local runs) | **refused**: an in-process answer is a stub, not a CAPTCHA |
+| any other host | refused: a third-party provider needs a register entry | refused |
+
+"A real self-hosted provider" in production means: a CAPTCHA service you deploy and run (for example a proof-of-work
+server such as mCaptcha or ALTCHA's server, or your own challenge service) answering a siteverify-compatible endpoint on
+your hostnames or loopback; a host that is not a reserved test name (`.invalid`, `.test`, `.example`, `.localhost`);
+and `software` naming what runs there, so the review can check it. The checks after the reply (success, hostname,
+action, age, single use, 503 on outage) are the same as for any provider. Third-party providers still need the register.
+
 **Kill switch (R09).** `disabled: true` needs `environment`, and is refused at start when that is missing or
 `production` / `prod`. When on, `verify` returns `true` without the provider (12's limits and lock still apply, T07),
 a `config.change` record is written by the service actor `captcha-verifier` (resourceId `captcha`, changedFields
@@ -61,7 +78,8 @@ a `config.change` record is written by the service actor `captcha-verifier` (res
 | `"hcaptcha"` | success, hostname, age (120 s) | No action is returned; `sitekey` is sent. The Enterprise `score` is a risk score (higher = bot) and is not read |
 | `"recaptcha-v3"` | success, hostname, action, score (D3), age (120 s) | reCAPTCHA actions allow letters, digits, `/` and `_` only: 12's `password-reset` becomes `password_reset` (use `widget(action).action`) |
 | `"recaptcha-v2"` | success, hostname, age (120 s) | Checkbox with an audio path |
-| `{ name, verifyUrl, tokenLifetimeSeconds, ... }` | as declared | Self-hosted (for example proof of work) behind a siteverify-compatible `https` endpoint; `scores: true` needs `minScore` |
+| `{ name, verifyUrl, tokenLifetimeSeconds, ... }` | as declared | A siteverify-compatible `https` endpoint; `scores: true` needs `minScore`. A third party needs its register entry |
+| `{ name, selfHosted: true, verifyUrl or siteverify, tokenLifetimeSeconds, software?, ... }` | as declared | Yours: no register entry; see "Self-hosted" above |
 
 ### Alerts
 

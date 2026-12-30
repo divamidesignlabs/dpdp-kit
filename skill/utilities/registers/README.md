@@ -151,6 +151,13 @@ copied, so changing them after the load changes nothing.
 | `dataInventory.list(filter?)`, `.classes()` | Rows; distinct data class ids |
 | `dataInventory.byClass(classId)`, `.byStore(storeName)` | Rows for a class (every store holding it), or for a store |
 | `dataInventory.field(storeName, fieldName)` | The row holding that column, or `undefined` (05's allow-list, the T01 schema walk) |
+| `storeForTable(dataInventory, table)` (a function, not a method) | The store name whose fields (`table.column`) name the table; `undefined` if none; throws `table_in_two_stores` if two stores name it |
+
+**Several tables in one database.** Name each physical store once (`main-db`, `identity-store` only if it is a
+separate database or file) and write fields as `table.column`. Tables that share a database share its store name;
+each table's columns are classes of that store. 28's masking plan (`stores.<store>`), 05's `inventoryGaps`
+(`{ store, field }`) and 19's readers (one reader per store) then find a table's store with
+`storeForTable(registers.dataInventory, "public_ids")`.
 
 A `list` filter on a field that does not exist throws, so a typo never quietly matches nothing. In TypeScript the
 filter is typed as `ListFilter<Entry>` (the entry's own fields), so `list({ grond: "consent" })` already fails in

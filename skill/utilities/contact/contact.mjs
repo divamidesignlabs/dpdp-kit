@@ -37,6 +37,10 @@ const PHONE = /^\+?[0-9][0-9 ()-]{4,30}[0-9]$/;
 const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f\u2028\u2029]/;      // line feed allowed (postal address lines)
 const LANG = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
 const bytes = (s) => Buffer.byteLength(s, "utf8");
+/** A placeholder the provisional fallback may carry for its postal address (D1 `TBD — owner`). */
+const TBD = /^TBD(\s*[—–-]\s*\S.*)?$/;
+/** Default life of `current()`'s cached read, in seconds; a saved change clears it at once. */
+export const DEFAULT_CACHE_SECONDS = 30;
 const isPlain = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 // ---- 2. Errors --------------------------------------------------------------------------------------------------
@@ -75,20 +79,28 @@ function text(v, field, problems, { multiline = false } = {}) {
  * Check a contact and copy only the allowed fields: never spread the input (R12). Returns `{ record, problems }`;
  * `record` is `{ contact, translations, basedInIndia }`. Problems name fields, never values.
  * @param {unknown} input
+ * `allowTbd` (the provisional fallback only): the address may be `TBD` / `TBD — owner`; it is then left off the record
+ * and reported in `tbd`. A decided contact with a TBD address is refused.
  * @param {{ fields?: readonly string[], significantDataFiduciary?: boolean, emailDomains?: readonly string[] | null,
- *   languages?: readonly string[], defaultLanguage?: string }} [options]
+ *   languages?: readonly string[], defaultLanguage?: string, allowTbd?: boolean }} [options]
  */
 export function validateContact(input, options = {}) {
-  const { fields = DEFAULT_FIELDS, significantDataFiduciary = false, emailDomains = null, languages = ["en"], defaultLanguage = "en" } = options;
+  const { fields = DEFAULT_FIELDS, significantDataFiduciary = false, emailDomains = null, languages = ["en"], defaultLanguage = "en",
+    allowTbd = false } = options;
   const problems = [];
-  if (!isPlain(input)) return { record: null, problems: ["contact is missing"] };
+  const tbd = [];
+  if (!isPlain(input)) return { record: null, problems: ["contact is missing"], tbd };
   const c = {};
   for (const f of ["role", "name", "phone"]) { const v = text(input[f], f, problems); if (v !== undefined) c[f] = v; }
   const email = text(input.email, "email", problems);
   if (email !== undefined) c.email = email.toLowerCase();
   const address = text(input.address, "address", problems, { multiline: true });
-  if (address !== undefined) c.address = address;
-  for (const f of new Set([...ALWAYS_REQUIRED, ...fields])) if (c[f] === undefined) problems.push(`${f} is required (D3)`);
+  const addressTbd = address !== undefined && TBD.test(address);
+  if (addressTbd) {
+    if (allowTbd) tbd.push("address");
+    else problems.push("address is TBD: a decided contact needs its real address (D3)");
+  } else if (address !== undefined) c.address = address;
+  for (const f of new Set([...ALWAYS_REQUIRED, ...fields])) if (c[f] === undefined && !(f === "address" && addressTbd)) problems.push(`${f} is required (D3)`);
   if (c.email !== undefined) {
     const domain = c.email.split("@")[1] ?? "";
     if (!EMAIL.test(c.email)) problems.push("email is not a valid address");
@@ -117,7 +129,7 @@ export function validateContact(input, options = {}) {
       translations[lang] = out;
     }
   }
-  return { record: problems.length ? null : { contact: pick(c), translations, basedInIndia }, problems };
+  return { record: problems.length ? null : { contact: pick(c), translations, basedInIndia }, problems, tbd };
 }
 
 /** The conventions shape only, in CONTACT_FIELDS order, optional fields left off when absent (R16). */
@@ -259,27 +271,41 @@ export function createContactSource(deps, options) {
   for (const [n, v] of Object.entries({ adapter, authorizationGuard, auditRecorder, alertSink, clockSource, eventLogger }))
     if (!v) throw new Error(`contactSource needs ${n}`);
   const { fallback, purposeId, fields = DEFAULT_FIELDS, languages = ["en"], defaultLanguage = "en", significantDataFiduciary = false,
-    emailDomains = null } = options ?? {};
+    emailDomains = null, cacheSeconds = DEFAULT_CACHE_SECONDS } = options ?? {};
+  if (!Number.isInteger(cacheSeconds) || cacheSeconds < 0 || cacheSeconds > 3600) throw new Error("options.cacheSeconds must be 0 to 3600");
   if (typeof purposeId !== "string" || !purposeId) throw new Error("contactSource needs options.purposeId (purposeRegister id for config.change)");
   if (purposeRegister && !purposeRegister.get(purposeId)) throw new Error(`purposeId "${purposeId}" is not in purposeRegister`);
   if (typeof significantDataFiduciary !== "boolean") throw new Error("options.significantDataFiduciary must be true or false (notified by the government, s.10)");
   if (!languages.includes(defaultLanguage) || !languages.every((l) => LANG.test(l))) throw new Error("options.languages must be language tags and include defaultLanguage (D5)");
   for (const f of fields) if (!CONTACT_FIELDS.includes(f) || f === "isDpo") throw new Error(`options.fields: unknown field "${f}" (D3)`);
   const rules = { fields, significantDataFiduciary, emailDomains, languages, defaultLanguage };
-  // R04: the fiduciary-level fallback from configuration. It must pass every rule, or the app does not start.
-  const fb = validateContact(fallback, rules);
+  // R04: the fiduciary-level fallback from configuration. It must pass every rule, or the app does not start; only its
+  // postal address may still be `TBD` (left off what is published, which stays provisional with its alert).
+  const fb = validateContact(fallback, { ...rules, allowTbd: true });
   if (!fb.record) throw new Error(`options.fallback is not a valid contact: ${fb.problems.join("; ")}`);
 
   let provisional = true;
   let lastVersion = null;
   let lastChangedAt = null;
-  const latest = () => adapter.transaction((tx) => adapter.latest(tx));
+  // Reads: `adapter.readLatest()` when the adapter has one (a plain SELECT, no write transaction); otherwise one
+  // transaction, cached for `cacheSeconds` and cleared by a saved change, so readers never queue a write lock per call.
+  let cache = null;                                                                                          // { row, at }
+  const read = () => (typeof adapter.readLatest === "function" ? adapter.readLatest() : adapter.transaction((tx) => adapter.latest(tx)));
+  async function latest() {
+    if (typeof adapter.readLatest === "function") return read();
+    const t = clockSource.now().getTime();
+    if (cache && t - cache.at < cacheSeconds * 1000) return cache.row;
+    const row = await read();
+    cache = { row, at: t };
+    return row;
+  }
   const ready = (async () => {                                                                                 // R14
     let row = null;
     try { row = await latest(); } catch { await eventLogger.warn("contact store unreadable at start; fallback shown", { reason: "store_unreadable" }); }
     provisional = !row;
     if (row) { lastVersion = row.version; lastChangedAt = row.changedAt; }
-    else await alertSink.raise(ALERTS.provisional, { reason: "no decided contact (D1 TBD — owner): the fiduciary-level fallback is published" });
+    else await alertSink.raise(ALERTS.provisional, { reason: "no decided contact (D1 TBD — owner): the fiduciary-level fallback is published",
+      ...(fb.tbd.length ? { tbdFields: [...fb.tbd] } : {}) });
   })();
 
   const localise = (record, language) => {
@@ -334,7 +360,7 @@ export function createContactSource(deps, options) {
       if (Number.isInteger(e?.status) && e.status < 500) throw e;
       throw new ContactError(503, "contact_store_unavailable", "The contact was not changed: the store or the audit trail is unavailable.");
     }
-    if (out.saved) { provisional = false; lastVersion = out.version; lastChangedAt = out.changedAt; }
+    if (out.saved) { provisional = false; lastVersion = out.version; lastChangedAt = out.changedAt; cache = null; }
     // R15: copies that embed the contact (01's published notice) must be republished; replies read current() live.
     return { ...out, republish: out.saved ? ["notice"] : [] };
   }

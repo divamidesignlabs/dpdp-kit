@@ -160,10 +160,12 @@ test("T04 an empty, unreadable or tampered contactSource serves the fallback wit
   assert.equal((await s.contactSource.current()).email, DPO.email);
   const before = s.warnings.length;
   s.adapter._tamper((r) => { r.contact.email = ""; });                                                    // invalid row
+  s.setNow("2026-12-29T10:01:00.000Z");                                                                   // past current()'s 30 s cache
   assert.deepEqual(await s.contactSource.current(), strip(FALLBACK));
   assert.equal(s.warnings.length, before + 1);
   assert.equal(s.warnings.at(-1).reason, "invalid");
   s.adapter._setDown(true);                                                                               // unreadable
+  s.setNow("2026-12-29T10:02:00.000Z");
   assert.deepEqual(await s.contactSource.current(), strip(FALLBACK));
   assert.equal(s.warnings.at(-1).reason, "store_unreadable");
   for (const w of s.warnings) for (const v of VALUES) assert.ok(!JSON.stringify(w).includes(v), "no contact values in a warning");
@@ -379,6 +381,49 @@ test("T13 the contact is published in every D5 language with the same email and 
 });
 
 // ---- T14 Provisional -----------------------------------------------------------------------------------------------------
+
+test("T14 a fallback may keep a TBD address: it starts, is published without it and stays provisional; a decided contact may not", async () => {
+  const s = setup({ options: { fallback: { ...FALLBACK, address: "TBD — company secretary" } } });
+  const shown = await s.contactSource.current();
+  assert.deepEqual(shown, { role: FALLBACK.role, name: FALLBACK.name, email: FALLBACK.email, isDpo: false });
+  assert.equal("address" in shown, false);                                                               // never "Address: TBD"
+  assert.equal(s.contactSource.provisional, true);
+  assert.deepEqual(s.alerts.map((a) => [a.name, a.tbdFields]), [[ALERTS.provisional, ["address"]]]);
+  await rejectsWith(s.contactSource.update("a1", { ...DPO, address: "TBD" }, s.ctx("a1")), 400, "invalid_contact");
+  assert.deepEqual(validateContact({ ...DPO, address: "TBD" }).problems, ["address is TBD: a decided contact needs its real address (D3)"]);
+  assert.throws(() => setup({ options: { fallback: { ...FALLBACK, email: "TBD" } } }), /fallback/);       // only the address may wait
+  await s.contactSource.update("a1", DPO, s.ctx("a1"));
+  assert.equal((await s.contactSource.current()).address, DPO.address);
+  assert.equal(s.contactSource.provisional, false);
+});
+
+test("T04 current() takes no write transaction per read: one cached read (cleared by a save), or the adapter's readLatest", async () => {
+  const adapter = createMemoryAdapter();
+  let txs = 0;
+  const counted = { ...adapter, transaction: (work) => { txs += 1; return adapter.transaction(work); } };
+  const s = setup({ adapter: counted });
+  await s.contactSource.status();
+  const atStart = txs;
+  for (let i = 0; i < 20; i += 1) await s.contactSource.current();
+  assert.ok(txs - atStart <= 1, `${txs - atStart} transactions for 20 reads`);
+  await s.contactSource.update("a1", DPO, s.ctx("a1"));
+  assert.equal((await s.contactSource.current()).email, DPO.email);                                    // a save clears the cache at once
+  const afterSave = txs;
+  await s.contactSource.current();
+  assert.equal(txs, afterSave);
+  s.setNow("2026-12-29T10:00:31.000Z");
+  await s.contactSource.current();
+  assert.equal(txs, afterSave + 1);                                                                     // re-read after the cache life
+  // An adapter with a plain read: current() never opens a transaction.
+  const plain = createMemoryAdapter();
+  let reads = 0, txs2 = 0;
+  const withRead = { ...plain, transaction: (w) => { txs2 += 1; return plain.transaction(w); },
+    readLatest: async () => { reads += 1; return plain.transaction((tx) => plain.latest(tx)); } };
+  const t = setup({ adapter: withRead });
+  await t.contactSource.current(); await t.contactSource.current();
+  assert.deepEqual([txs2, reads >= 2], [0, true]);                                                      // only readLatest, no transaction
+  assert.throws(() => setup({ options: { cacheSeconds: -1 } }), /cacheSeconds/);
+});
 
 test("T14 with no decided contact the source starts provisional on the fallback with one alert; a saved contact ends it", async () => {
   const s = setup();

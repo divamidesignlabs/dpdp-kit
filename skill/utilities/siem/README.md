@@ -48,6 +48,12 @@ quarterly path test (T21). Shipping files written by `eventLogger` is the node a
   the forwarder an outbox on **its own connection** (PostgreSQL: a separate pool; SQLite: a separate database file).
   Pass the forwarder as `alertSink` to the other utilities; give the shipper and collector your plain on-call sink, so
   pipeline alerts still reach people while the SIEM is down.
+- **One shipper for both:** `createSiemShipper({ outboxes: [siemOutbox, alertOutbox], ... })` reads each outbox in its own
+  order (none waits on the other) and acks, retries and dead-letters each entry in the outbox it came from. With more
+  than one outbox a record's `outboxId` is `<index>:<id>` (`0:17`, `1:17`), so the SIEM's dedupe never confuses two
+  entries; with `outbox` (one) it is the plain id.
+- **Non-production refresh (28):** create the trigger after the masked rows are loaded (28's `runRefresh` `postLoad`),
+  or drop or disable it during the load; otherwise every loaded audit row is shipped as a new event.
 
 ## Wire it up
 
@@ -66,7 +72,7 @@ type Req = Parameters<typeof auditContext.fromRequest>[0];
 export const alertSink = createAlertForwarder({ alertSink: onCallAlertSink, outbox: alertOutbox, clockSource }, { source: "api" });
 
 export const shipper = createSiemShipper(
-  { outbox: siemOutbox, siemStore: createHttpsSender({ fetch }, { url: "https://siem-collector.internal/ingest" }),
+  { outboxes: [siemOutbox, alertOutbox], siemStore: createHttpsSender({ fetch }, { url: "https://siem-collector.internal/ingest" }),
     secretStore, redactionFilter, alertSink: onCallAlertSink, clockSource, auditRecorder },
   { source: "api", keyName: "siem-sender-key", capacity: 2_000_000,                 // D6: one day of peak volume
     securityPurposeId: "security-monitoring", failClosedActions: ["role:assign", "role:revoke"] },   // D6
@@ -186,7 +192,13 @@ REVOKE ALL ON siem_outbox FROM PUBLIC;
 GRANT SELECT, UPDATE, DELETE ON siem_outbox TO siem_shipper;     -- the shipper's role; the app role only inserts via the trigger
 ```
 
-SQLite (13's SQLite table keeps the optional fields in `details`):
+SQLite. 13's SQLite table (audit/README.md, "Table (SQLite)") has the canonical columns, `rights_request_id`, and every
+other optional field as JSON in `details`; the trigger copies the columns and merges `details` over them, so every
+optional field reaches the outbox. `rightsRequestId` comes from its column; where an adapter written before that column
+existed still puts it in `details`, the merge picks it up from there. A table created before 13 added the column needs 13's
+`ALTER TABLE audit_records ADD COLUMN rights_request_id TEXT;` first: SQLite refuses a trigger that names a missing
+column. `siem.test.mjs` runs this block against 13's block (in `node:sqlite` where the runtime has it, otherwise it
+checks that every `NEW.` column exists in 13's table).
 
 ```sql
 CREATE TABLE IF NOT EXISTS siem_outbox (

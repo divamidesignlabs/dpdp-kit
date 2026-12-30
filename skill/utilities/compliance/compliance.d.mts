@@ -10,7 +10,7 @@ export declare const DEFAULT_GATE: readonly string[];
 /** 13's canonical audit fields (equal to audit.mjs CANONICAL_FIELDS). */
 export declare const CANONICAL_FIELDS: readonly string[];
 export type ProblemCode = "no-results" | "failing-test" | "unexplained-skip" | "unknown-id" | "missing-test" | "must-not-met"
-  | "na-without-reason" | "unknown-control" | "v1-control" | "unmapped-test" | "should-not-met";
+  | "na-without-reason" | "unknown-control" | "v1-control" | "unmapped-test" | "should-not-met" | "na-case-failing";
 export declare const PROBLEM_CODES: readonly ProblemCode[];
 
 // ---- Errors ---------------------------------------------------------------------------------------------------------
@@ -74,8 +74,25 @@ export declare function idsInName(name: string, ancestors?: readonly string[], c
 export declare function parseTap(text: string, options?: ReaderOptions): TestResult[];
 export declare function parseJUnit(xml: string, options?: ReaderOptions): TestResult[];
 
-export interface Suite { file: string; control?: string | null }
-export declare function kitSuites(controls: readonly ParsedControl[], utilitiesDir: string): Suite[];
+/** A node:test file run as `node --test --test-reporter=tap <file>`, or with your own `command` / `args` (it must print TAP). */
+export interface RunSuite {
+  file: string;
+  control?: string | null;
+  /** Default: the current node. */
+  command?: string;
+  /** Replaces DEFAULT_SUITE_ARGS before the file, e.g. `["--import", "tsx", "--test"]`; TAP is added for node. */
+  args?: readonly string[];
+  /** Relative to runSuites' cwd. */
+  cwd?: string;
+  tapFile?: undefined;
+  junitFile?: undefined;
+}
+/** Results another runner wrote: exactly one of `tapFile` or `junitFile`. */
+export type ReadSuite = { control?: string | null; file?: string; command?: undefined; args?: undefined; cwd?: undefined }
+  & ({ tapFile: string; junitFile?: undefined } | { junitFile: string; tapFile?: undefined });
+export type Suite = RunSuite | ReadSuite;
+export declare const DEFAULT_SUITE_ARGS: readonly string[];
+export declare function kitSuites(controls: readonly ParsedControl[], utilitiesDir: string): RunSuite[];
 export declare function runSuites(suites: readonly Suite[], options?: { cwd?: string; nodePath?: string; concurrency?: number; timeoutMs?: number }): Promise<TestResult[]>;
 
 // ---- Report ---------------------------------------------------------------------------------------------------------
@@ -94,9 +111,11 @@ export interface ReportTestCase {
   covers: string[];
   method: string;
   automated: boolean;
-  status: "pass" | "fail" | "skipped" | "missing" | "manual";
+  /** "n/a": listed in `notApplicable` (counts as met), with its reason in `naReason`. */
+  status: "pass" | "fail" | "skipped" | "missing" | "manual" | "n/a";
   /** "E3" (seen passing) for assess mode, or null. */
   evidence: "E3" | null;
+  naReason: string | null;
   results: Array<{ name: string; file: string | null; status: ResultStatus }>;
 }
 export interface ReportRequirement { id: string; level: string; status: "met" | "failing" | "missing" | "manual"; tests: string[] }
@@ -116,6 +135,7 @@ export interface ComplianceReport {
   generatedAt: string;
   commit: string | null;
   gate: string[];
+  notApplicable: NotApplicableCase[];
   totals: { results: number; passed: number; failed: number; skipped: number; unmapped: number };
   problems: Problem[];
   controls: ReportControl[];
@@ -123,8 +143,10 @@ export interface ComplianceReport {
 }
 export declare function evaluate(
   input: { controls: readonly ParsedControl[]; results: readonly TestResult[]; statuses?: Statuses; commit?: string | null },
-  options: { clockSource: ClockSource; gate?: readonly string[] },
+  options: { clockSource: ClockSource; gate?: readonly string[]; notApplicable?: readonly NotApplicableCase[] },
 ): ComplianceReport;
+/** One T-case that does not apply to this host (the control does): counts as met, listed in the evidence. */
+export interface NotApplicableCase { control: string; test: string; reason: string }
 
 // ---- Helpers and evidence -------------------------------------------------------------------------------------------
 

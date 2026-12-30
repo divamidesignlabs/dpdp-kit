@@ -1,6 +1,6 @@
 // Types for contact.mjs (control 20): the `contactSource` binding. No allowJs needed.
 
-import type { Contact, ContactSource as ContactReader } from "../shared-bindings.mjs";
+import type { Contact, ContactReader } from "../shared-bindings.mjs";
 export type { Contact, ContactReader };
 
 export type ContactField = "role" | "name" | "email" | "phone" | "address" | "isDpo";
@@ -15,6 +15,8 @@ export declare const RESOURCE_TYPE: "contact";
 export declare const ALERTS: Readonly<{ provisional: "contact-provisional" }>;
 export declare const SAFE_SCHEMES: readonly ("mailto:" | "tel:" | "https:")[];
 export declare const FREE_MAIL_DOMAINS: readonly string[];
+/** Life of `current()`'s cached read when the adapter has no `readLatest`; a saved change clears it. */
+export declare const DEFAULT_CACHE_SECONDS: 30;
 export declare const LIMITS: Readonly<{ role: number; name: number; email: number; phone: number; address: number }>;
 
 // Contact (what `current()` returns: exactly these fields, `email` always set) and the read side of ContactSource are
@@ -51,13 +53,15 @@ export interface ValidationRules {
   emailDomains?: readonly string[] | null;
   languages?: readonly string[];
   defaultLanguage?: string;
+  /** The provisional fallback only: the address may be `TBD` / `TBD — owner` (left off, listed in `tbd`). */
+  allowTbd?: boolean;
 }
 export interface StoredContact {
   contact: Readonly<Contact>;
   translations: Readonly<Record<string, ContactTranslation>>;
   basedInIndia: boolean | null;
 }
-export declare function validateContact(input: unknown, options?: ValidationRules): { record: StoredContact | null; problems: string[] };
+export declare function validateContact(input: unknown, options?: ValidationRules): { record: StoredContact | null; problems: string[]; tbd: string[] };
 
 export declare function escapeHtml(value: unknown): string;
 /** The href when it is mailto:, tel:, a valid https: URL or a same-site path; otherwise null (render the text). */
@@ -96,6 +100,11 @@ export interface ContactVersion extends StoredContact {
 export interface ContactAdapter<Tx = unknown> {
   transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T>;
   latest(tx: Tx): Promise<ContactVersion | null>;
+  /**
+   * Optional: the latest version with a plain read, no write transaction (PostgreSQL: a pooled SELECT; SQLite: the
+   * SELECT on the shared queue, without BEGIN IMMEDIATE). `current()` uses it on every call when present.
+   */
+  readLatest?(): Promise<ContactVersion | null>;
   /** Oldest first. */
   list(tx: Tx): Promise<readonly ContactVersion[]>;
   append(tx: Tx, row: ContactVersion): Promise<unknown>;
@@ -140,7 +149,10 @@ export interface ContactDeps<Tx = unknown> {
   purposeRegister?: { get(purposeId: string): unknown };
 }
 export interface ContactOptions {
-  /** R04: the fiduciary-level contact from configuration, served while none is saved or the store fails. Must pass every rule. */
+  /**
+   * R04: the fiduciary-level contact from configuration, served while none is saved or the store fails. Must pass every
+   * rule, except that its address may be `TBD` (published without it, provisional, alerted).
+   */
   fallback: ContactInput;
   /** purposeRegister id for the config.change records (e.g. the privacy duties purpose). */
   purposeId: string;
@@ -153,6 +165,8 @@ export interface ContactOptions {
   /** R08: notified by the government (s.10); a boolean, never TBD. Default false. */
   significantDataFiduciary?: boolean;
   emailDomains?: readonly string[] | null;
+  /** Without `adapter.readLatest`: how long `current()` reuses one read (0 to 3600). Default 30; a save clears it. */
+  cacheSeconds?: number;
 }
 export interface UpdateResult {
   version: number;
