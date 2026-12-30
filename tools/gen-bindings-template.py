@@ -30,7 +30,17 @@ Verified against: <branch>, <date>
 """
 
 
+def card_row(text: str, field: str) -> str | None:
+    """Value of a row in a v2 control card ("| Field | value |")."""
+    m = re.search(rf"^\| {re.escape(field)} \| (.*?) \|\s*$", text, re.M)
+    return m.group(1).strip() if m else None
+
+
 def bindings_of(text: str) -> list[str]:
+    v2 = card_row(text, "Bindings")
+    if v2 is not None:
+        names = re.findall(r"`([A-Za-z][A-Za-z0-9]*)`", re.sub(r"\(.*?\)", "", v2))
+        return list(dict.fromkeys(names))
     m = re.search(r"^\*\*Bindings:\*\*(.*)$", text, re.M)
     if not m:
         return []
@@ -68,7 +78,10 @@ def main() -> None:
         text = f.read_text()
         title = re.match(r"# Control (\d+): ([^(\n]+)", text)
         num, name = title.group(1), title.group(2).strip()
+        applies_v2 = card_row(text, "Applies when")
         applies = re.search(r"^\*\*Applies when:\*\*\s*(.*)$", text, re.M)
+        if applies_v2 is not None:
+            applies = re.match(r"(.*)", applies_v2)
         parts.append(f"## {num} {name}\n\n")
         if applies and applies.group(1).strip().lower() != "always":
             parts.append(f"Applies when: {applies.group(1).strip()}\n\n")
@@ -83,6 +96,8 @@ def main() -> None:
             for b in own:
                 parts.append(f"| `{b}` | |\n")
         decisions = re.findall(r"^- \*\*(D\d+) ([^*]+)\*\*", text, re.M)
+        if not decisions:  # v2: decisions table "| D1 | Question | ..."
+            decisions = re.findall(r"^\| (D\d+) \| ([^|]+?) \|", text, re.M)
         parts.append("\nDecisions:\n")
         for d, topic in decisions:
             parts.append(f"- {d} {topic.strip()}: \n")

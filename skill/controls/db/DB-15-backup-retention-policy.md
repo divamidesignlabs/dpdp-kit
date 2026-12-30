@@ -24,7 +24,7 @@ Ask the user; do not guess. Record the answer in `.dpdp-kit/project-bindings.md`
 - Every backup type in `backupInventory` has a retention period and an owner; unknown backups are a finding.
 - Expiry is enforced by the platform (RDS `backup_retention_period`, AWS Backup lifecycle, RMAN `RECOVERY WINDOW`, SQL Server maintenance cleanup), not by a person remembering.
 - Retention is the shortest period that meets recovery needs and legal duties. — why: each extra month of backups is personal data that s.8(7) says should be gone.
-- Erasures (DB-12) are recorded in `erasureReplayLog` (subject id, date, tables), kept at least as long as the longest backup retention.
+- Erasures (DB-12) are recorded in `erasureReplayLog` (subject id, date, tables), kept at least as long as the longest backup retention. With control 17's utility this log is its `erasureLedger` (`../../utilities/erasure/`: one entry per store per erasure, kept outside the backed-up database, replayed by `erasureQueue`'s replay after a restore); do not keep a second log.
 - After any restore, the erasure replay runs BEFORE the restored DB serves traffic or is copied anywhere.
 - Restored backups are NEVER used to recover data a user asked to erase.
 - Manual snapshots and exports carry an expiry tag and are swept; no manual snapshot older than its tag.
@@ -36,7 +36,7 @@ Ask the user; do not guess. Record the answer in `.dpdp-kit/project-bindings.md`
 1. Build `backupInventory`: every automated backup, snapshot, PITR window, export bucket, cross-region copy, and old dump on servers/laptops/S3.
 2. Settle the decisions; write `backupRetentionPolicy`.
 3. Configure expiry in `backupSystem` for each tier; tag manual snapshots with `expires-on`.
-4. Add `erasureReplayLog` writes to the deletion workflow (DB-12) and a replay script to the restore runbook (DB-14).
+4. Add `erasureReplayLog` writes to the deletion workflow (DB-12) and a replay script to the restore runbook (DB-14). With 17's utility, `erasureQueue` writes its `erasureLedger` and replays from it (`utilities/erasure/README.md`, "Replay after a restore").
 5. Delete backups already past the new retention, with a record.
 
 ## Deliverable

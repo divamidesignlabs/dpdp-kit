@@ -1,135 +1,262 @@
 # Control 11: OAuth2 and Token Protection (tokens that open personal data cannot be stolen, forged or reused)
 
-**DPDP:** s.8(4), s.8(5); r.6(1)(b), r.6(1)(g). A breach that results is notified under s.8(6) and r.7 (see 30).
-**Also:** RFC 9700 (OAuth 2.0 Security BCP), RFC 7636 (PKCE), RFC 8252 (native apps), RFC 9068 (JWT access tokens), RFC 8725 (JWT BCP), RFC 7518; OWASP ASVS 5.0 V9, V10
-**Type:** Feature
-**Applies when:** the product issues or accepts OAuth2 or OIDC tokens, or any signed token for API or mobile clients
-**Bindings:** `authFlowClient`, `tokenIssuer`, `tokenValidator`, `sessionStore`, `secretStore`, `eventLogger`, `clockSource`
-**Related controls:** 06 SSO and MFA, 08 Unique IDs, 09 Auto logout, 10 Injection, XSS and CSRF, 12 Rate limits, 13 CRUD logs, 15 Log retention, 25 TLS, 26 Secrets
+## 0. Control card
 
-## Requirement
+| Field | Value |
+|---|---|
+| Control ID | 11 |
+| Format | v2 (see `_TEMPLATE-v2.md`) |
+| Type | Feature |
+| Category | Security safeguards, tokens and sign-in flows |
+| DPDP | Act s.8(4), s.8(5); Rules r.6(1)(b), r.6(1)(g). A breach that results is notified under s.8(6) and r.7 (see 30). See `../reference/dpdp-law.md` |
+| Also | RFC 9700 (OAuth 2.0 Security BCP), RFC 7636 (PKCE), RFC 8252 (native apps), RFC 9068 (JWT access tokens), RFC 8725 (JWT BCP), RFC 7518, RFC 6749, RFC 6750, RFC 9207; OWASP ASVS 5.0 V9, V10, V16; OWASP MASVS |
+| Commencement | r.6 and r.7: 13 May 2027. Act sections: per the MeitY commencement notification. Build to both now (`../reference/dpdp-law.md`) |
+| Applies when | The product issues or accepts OAuth2 or OIDC tokens, or any signed token for API or mobile clients |
+| Not applicable when | Browser-only product with 09's server-side session and no tokens of its own or from a provider, recorded in `.dpdp-kit/project-bindings.md` |
+| Owner (control) | Security lead |
+| Owner (implementation) | Engineering lead of the product |
+| Bindings | `authFlowClient`, `tokenIssuer`, `tokenValidator`, `sessionStore`, `sessionGuard`, `secretStore`, `auditRecorder`, `auditContext`, `clockSource`, `alertSink` (resolved in `.dpdp-kit/project-bindings.md`; shared names in `../reference/conventions.md`) |
+| Reference utility | `../utilities/tokens/` (`tokens.mjs`, types in `tokens.d.mts`, tests in `tokens.test.mjs` named by T-ID) |
+| Related controls | 06 SSO and MFA, 08 Unique IDs, 09 Auto logout, 10 Injection, XSS and CSRF, 12 Rate limits, 13 CRUD logs, 14 Failed attempts, 15 Log retention, 25 TLS, 26 Secrets |
 
-What the law asks: "appropriate technical and organisational measures" (s.8(4)) and "reasonable security safeguards to prevent personal data breach" (s.8(5)), including measures "to control access to the computer resources" (r.6(1)(b)) and technical and organisational measures to make them work (r.6(1)(g)). The law does not name tokens; this control is one such safeguard.
-What the control means in the app: browsers never hold tokens; a backend-for-frontend keeps them and the browser holds only the session cookie (cookie and server-side session: see 09). API and mobile clients get short access tokens and rotating refresh tokens tracked in `sessionStore`, so idle timeout, logout and theft detection still work. A token is accepted only by the service, for the type and for the time it was made for.
+## 1. Objective
 
-## Decide before building
+A token is accepted only by the service, for the type and for the time it was made for, and a stolen or reused token
+stops working. Browsers never hold tokens; API and mobile clients get short access tokens and rotating refresh tokens
+tied to 09's session, so idle timeout, logout and theft detection still work. This is one of the "appropriate
+technical and organisational measures" (s.8(4)) and "reasonable security safeguards to prevent personal data breach"
+(s.8(5)), including measures "to control access to the computer resources" (r.6(1)(b)) and the measures that make them
+work (r.6(1)(g)). The law does not name tokens; this control is one such safeguard.
 
-Ask the user; do not guess. Record the answers in `.dpdp-kit/project-bindings.md` under "Decisions".
-- **D1 Access token format** — options: signed JWT (RFC 9068) / opaque token with introspection. Default: signed JWT, because a 5-minute life makes a per-request lookup unnecessary while `sessionStore` handles revocation at refresh.
-- **D2 Signing algorithm** — options: asymmetric (ES256 or EdDSA) / HS256 with one key per issuer–audience pair. Default: asymmetric, because a verifying service then holds only public keys and cannot mint tokens.
-- **D3 Sender-constrained tokens** — options: none (rotation and reuse detection) / DPoP or mutual TLS for high-risk APIs. Default: none, because rotation with reuse detection is accepted by RFC 9700 and needs no client key support.
-- **D4 Signing-key rotation** — options: every 90 days / every 12 months / on compromise only. Default: every 90 days and at once on compromise, with overlap through the JWKS, because routine rotation proves the procedure works. (policy)
-- **D5 Service-to-service calls** — options: workload identity / short-lived client-credentials tokens per audience / mutual TLS. Default: workload identity where the platform offers it, otherwise client-credentials tokens, because no long-lived secret is stored.
+## 2. Scope
 
-## Rules
+**In scope:** OAuth2 and OIDC client flows (PKCE, `state`, `nonce`, redirects), access tokens the product issues or
+accepts, refresh tokens, service-to-service tokens, signing keys and their JWKS, token storage on browsers and mobile
+devices, and the token records.
 
-**Clients and storage**
-- A browser client MUST use a backend-for-frontend: tokens stay on the server and the browser holds only the session cookie (see 09). (policy; RFC 9700)
-- API and mobile clients MUST send access tokens only in the `Authorization` header, never in a URL or query string. (RFC 6750; RFC 9700)
-- Mobile apps MUST keep refresh tokens only in the iOS Keychain or Android Keystore-backed storage, and delete them on logout. (OWASP MASVS)
-- Native apps MUST sign in through the system browser, not an embedded web view, and are public clients: no client secret is shipped in the app. Token responses MUST send `Cache-Control: no-store`. (RFC 8252; RFC 6749)
+**Owned elsewhere:** ID-token validation, MFA and account linking (see 06); opaque IDs in tokens (see 08); sessions,
+idle and absolute limits, logout and `terminateAllFor` (see 09); CSRF (see 10); rate limits on token endpoints (see
+12); canonical log fields and the event list (see 13); sign-in records (see 14); retention (see 15); TLS (see 25);
+key storage and rotation (see 26).
 
-**Sign-in flows and redirects**
-- Every flow MUST use the authorization code grant with PKCE `S256`; the implicit and password grants MUST NOT be used. A token request carrying a `code_verifier` for a code issued without a challenge MUST be refused (PKCE downgrade). (RFC 9700)
-- `state`, `nonce` and the PKCE verifier MUST be random, bound to the session that started the flow, and single-use. With more than one provider, the callback MUST check that the response `iss` is the provider the request went to. (RFC 9700; RFC 9207)
-- ID-token validation and account linking by issuer plus subject: see 06. External ID tokens are consumed at sign-in and never forwarded to other services. (policy)
-- Redirect URIs MUST match a registered value exactly and use `https`, except loopback (`http://127.0.0.1:{port}`) or a claimed scheme for native apps. Post-sign-in targets MUST NOT come from user input. The callback page MUST load no third-party resources and send `Referrer-Policy: no-referrer`. (RFC 8252; RFC 9700)
-- Authorisation codes MUST be single-use and expire within 10 minutes; a second use MUST revoke tokens already issued from that code. (RFC 6749)
+## 3. Legal and standards basis
 
-**Issuing tokens (`tokenIssuer`)**
-- Access tokens MUST live 5 minutes or less (policy), and MUST carry `iss`, `sub` (opaque, see 08), `aud`, `exp`, `iat`, `jti`, `client_id` and only the scopes the audience needs, with header `typ: at+jwt`. (RFC 9068)
-- Tokens the product issues MUST NOT contain email, name, phone or other direct identifiers. (policy; see 08)
-- The algorithm MUST come from an allow list and `none` MUST NOT be accepted; an HS256 key MUST be random and at least 256 bits; each key is used with exactly one algorithm. (RFC 7518 §3.2; RFC 8725)
+| Ref | Source | What it requires | Kind |
+|---|---|---|---|
+| L1 | s.8(4) | Appropriate technical and organisational measures | Law |
+| L2 | s.8(5) | Reasonable security safeguards to prevent personal data breach | Law |
+| L3 | r.6(1)(b) | Appropriate measures to control access to the computer resources | Rule |
+| L4 | r.6(1)(g) | Technical and organisational measures to ensure the safeguards work | Rule |
+| S1 | RFC 9700 | OAuth 2.0 Security BCP: PKCE, no implicit or password grant, refresh rotation, mix-up defence | Standard |
+| S2 | RFC 7636 | PKCE with `S256` | Standard |
+| S3 | RFC 8252 | Native apps: system browser, public clients, loopback and claimed-scheme redirects | Standard |
+| S4 | RFC 9068 | JWT access-token profile: claims and `typ: at+jwt` | Standard |
+| S5 | RFC 8725 | JWT BCP: algorithm from configuration, key sources, token-type confusion | Standard |
+| S6 | RFC 7518 §3.2 | HMAC key at least the hash size | Standard |
+| S7 | RFC 6749 | OAuth 2.0: codes, token responses (`no-store`) | Standard |
+| S8 | RFC 6750 | Bearer tokens in the `Authorization` header | Standard |
+| S9 | RFC 9207 | `iss` in the authorisation response | Standard |
+| S10 | OWASP ASVS 5.0 V9, V10 | Self-contained tokens; OAuth and OIDC | Standard |
+| S11 | OWASP MASVS | Mobile secure storage | Standard |
+| S12 | OWASP ASVS 5.0 V16 | Security logging without secrets | Standard |
+| P1 | policy | Kit default or team decision; not law | Policy |
 
-**Validating tokens (`tokenValidator`)**
-- Every service MUST verify the signature with an algorithm from its own configuration, never from the token header. Keys MUST come only from the configured JWKS URI, cached, with one rate-limited refresh on an unknown `kid`; `jku`, `x5u` and embedded `jwk` headers MUST be ignored. (RFC 8725)
-- A token MUST be rejected unless `iss`, `aud` and `typ` (`at+jwt` or `application/at+jwt`) match and `exp`, `nbf` and `iat` pass with at most 60 seconds of leeway on `clockSource` time. (RFC 9068)
-- ID, refresh and internal tokens MUST NOT be accepted as access tokens. A failure MUST return a generic `401` without saying which check failed. (RFC 8725)
+## 4. Decisions required before building
 
-**Refresh tokens and sessions**
-- Refresh tokens MUST be opaque, stored hashed in `sessionStore`, and bound to the client and session. A refresh token MUST be rotated on every use, and a reused one MUST revoke its whole family. Before rotating, refresh MUST pass the idle and absolute re-check in `sessionStore`, which 09 owns. (RFC 9700; see 09)
-- Logout, password change and account disable MUST revoke every refresh family of the session or user at once (see 09). (policy)
+Ask the user; do not guess. Record each answer in `.dpdp-kit/project-bindings.md` under "Decisions", with who decided
+and the date.
 
-**Keys, internal tokens and logging**
-- Signing keys MUST come from `secretStore` (see 26), never from code or a default; a service without its key MUST refuse to start. A service that only verifies MUST hold only public keys. (RFC 8725; see D2)
-- Internal tokens MUST be short-lived, name one service audience, carry a distinct `typ`, and be rejected by user-facing endpoints. (ASVS 5.0 V9; see D5)
-- Tokens, codes and secrets MUST NOT be logged. Every refresh MUST be logged as `token.refresh` (a refusal with `outcome: failure` and a `failureCategory`, see 14), and a reused refresh token as `token.reuse`, through `eventLogger` with the canonical fields (see 13). Sign-in: see 14; logout and session ends: see 09. Retention: see 15. Rate limits on token endpoints: see 12. TLS: see 25. (ASVS 5.0 V16)
+| ID | Question | Options | Default and reason | Decided by |
+|---|---|---|---|---|
+| D1 | Access token format | Signed JWT (RFC 9068) / opaque token with introspection | Signed JWT, because a 5-minute life makes a per-request lookup unnecessary while `sessionStore` handles revocation at refresh | Security lead |
+| D2 | Signing algorithm | Asymmetric (ES256 or EdDSA) / HS256 with one key per issuer–audience pair | Asymmetric, because a verifying service then holds only public keys and cannot mint tokens | Security lead |
+| D3 | Sender-constrained tokens | None (rotation and reuse detection) / DPoP or mutual TLS for high-risk APIs | None, because rotation with reuse detection is accepted by RFC 9700 and needs no client key support | Security lead |
+| D4 | Signing-key rotation | Every 90 days / every 12 months / on compromise only | Every 90 days and at once on compromise, with overlap through the JWKS, because routine rotation proves the procedure works (policy) | Security lead |
+| D5 | Service-to-service calls | Workload identity / short-lived client-credentials tokens per audience / mutual TLS | Workload identity where the platform offers it, otherwise client-credentials tokens, because no long-lived secret is stored | Security lead and platform owner |
 
-## Implementation steps
+## 5. Requirements
 
-1. Inspect the project and report: client types (browser, mobile, API, service), providers and flows, token libraries, format and algorithm, key source, where each token is stored. Resolve bindings in `.dpdp-kit/project-bindings.md`, then ask D1–D5.
-2. Build a token inventory: one row per kind (access, refresh, ID, internal, one-time code) with issuer, audience, lifetime, key, storage. Move browser clients to the backend-for-frontend pattern; delete any token from browser storage.
-3. Configure `authFlowClient` for PKCE, bound `state` and `nonce`, `iss` check and exact redirect matching.
-4. Make `tokenIssuer` and `tokenValidator` the only places that create and check tokens; load keys from `secretStore` with a start-up check and a JWKS for verifiers.
-5. Store refresh families in `sessionStore` with rotation and reuse detection, calling the 09 idle and absolute re-check before each rotation; hook logout, password change and disable. Add SAST rules (see 22) for tokens in URLs or logs, `decode` without verify, and secret fallbacks.
+**Level:** MUST is required by law or by a safety-critical default; SHOULD is strong practice. **Method:** T test,
+E examine, I interview (NIST SP 800-53A).
 
-## Correct pattern
+### 5.1 Clients and storage
 
-```typescript
-// Illustrative TypeScript: adapt to the host stack using the bindings.
-const POLICY = { algs: ["ES256"], iss: "https://auth.example.org", aud: "orders-api",
-                 typs: ["at+jwt", "application/at+jwt"], leeway: 60 };
-const reject = () => new Error("invalid_token"); // caller maps to a generic 401
-async function validateAccessToken(raw: string) {
-  const { header, payload } = tokenValidator.parseUnverified(raw);          // nothing trusted yet
-  if (!POLICY.algs.includes(header.alg)) throw reject();                   // config decides, not the token
-  if (!POLICY.typs.includes(String(header.typ).toLowerCase())) throw reject();
-  const key = (await tokenValidator.jwksKey(header.kid))                   // cached JWKS
-    ?? (await tokenValidator.refreshJwksOnce(header.kid));                 // unknown kid: one rate-limited refresh
-  if (!key || !tokenValidator.verifySignature(raw, key, header.alg)) throw reject();
-  const now = clockSource.nowSeconds();
-  if (payload.iss !== POLICY.iss || ![payload.aud].flat().includes(POLICY.aud)) throw reject();
-  if (typeof payload.exp !== "number" || payload.exp <= now - POLICY.leeway) throw reject();
-  if (payload.nbf !== undefined && payload.nbf > now + POLICY.leeway) throw reject();
-  if (typeof payload.iat !== "number" || payload.iat > now + POLICY.leeway) throw reject();
-  return payload;                                                          // claims usable only now
-}
-async function rotateRefresh(presented: string, clientId: string) {
-  const rec = await sessionStore.findRefresh(presented);                  // looked up by hash
-  if (!rec || rec.clientId !== clientId) throw reject();
-  if (rec.usedAt) {                                                        // reuse: assume theft
-    await sessionStore.revokeFamily(rec.familyId);
-    eventLogger.write({ eventType: "token.reuse", outcome: "denied", actorId: rec.actorId, actorType: rec.actorType });
-    throw reject();
-  }
-  if (!(await sessionStore.isActive(rec.sessionId))) throw reject();      // 09's idle and absolute re-check
-  return sessionStore.rotate(rec);                                         // marks old used, returns new pair
+| ID | Requirement | Level | Basis | Verified by |
+|---|---|---|---|---|
+| R01 | A browser client uses a backend-for-frontend: tokens stay on the server and the browser holds only the session cookie (see 09) | MUST | P1, S1 | T01 |
+| R02 | API and mobile clients send access tokens only in the `Authorization` header, never in a URL or query string | MUST | S8, S1 | T01 |
+| R03 | Token responses send `Cache-Control: no-store` | MUST | S7 | T01 |
+| R04 | Mobile apps keep refresh tokens only in the iOS Keychain or Android Keystore-backed storage, and delete them on logout | MUST | S11 | T02 |
+| R05 | Native apps sign in through the system browser, not an embedded web view, and are public clients: no client secret is shipped in the app | MUST | S3, S7 | T02 |
+
+### 5.2 Sign-in flows and redirects (`authFlowClient`)
+
+| ID | Requirement | Level | Basis | Verified by |
+|---|---|---|---|---|
+| R06 | Every flow uses the authorization code grant with PKCE `S256`; the implicit and password grants are not used; a token request carrying a `code_verifier` for a code issued without a challenge is refused (PKCE downgrade) | MUST | S1, S2 | T03 |
+| R07 | `state`, `nonce` and the PKCE verifier are random, bound to the session that started the flow, and single-use. With more than one provider, the callback checks that the response `iss` is the provider the request went to | MUST | S1, S9 | T04 |
+| R08 | ID-token validation and account linking by issuer plus subject: see 06. External ID tokens are consumed at sign-in and never forwarded to other services, which refuse them as access tokens | MUST | P1 | T11 |
+| R09 | Redirect URIs match a registered value exactly and use `https`, except loopback (`http://127.0.0.1:{port}`) or a claimed scheme for native apps. Post-sign-in targets do not come from user input. The callback page loads no third-party resources and sends `Referrer-Policy: no-referrer` | MUST | S3, S1 | T05 |
+| R10 | Authorisation codes are single-use and expire within 10 minutes; a second use revokes tokens already issued from that code | MUST | S7 | T06 |
+
+### 5.3 Issuing tokens (`tokenIssuer`)
+
+| ID | Requirement | Level | Basis | Verified by |
+|---|---|---|---|---|
+| R11 | Access tokens live 5 minutes or less and never past 09's absolute limit, and carry `iss`, `sub` (opaque, see 08), `aud`, `exp`, `iat`, `jti`, `client_id` and only the scopes the audience needs, with header `typ: at+jwt` | MUST | P1, S4 | T07, T09 |
+| R12 | Tokens the product issues do not contain email, name, phone or other direct identifiers (see 08) | MUST | P1 | T07 |
+| R13 | The algorithm comes from an allow list and `none` is never accepted; an HS256 key is random and at least 256 bits; each key is used with exactly one algorithm | MUST | S6, S5 | T08 |
+
+### 5.4 Validating tokens (`tokenValidator`)
+
+| ID | Requirement | Level | Basis | Verified by |
+|---|---|---|---|---|
+| R14 | Every service verifies the signature with an algorithm from its own configuration, never from the token header. Keys come only from the configured JWKS URI, cached, with one rate-limited refresh on an unknown `kid`; `jku`, `x5u` and embedded `jwk` headers are ignored | MUST | S5 | T08, T10 |
+| R15 | A token is rejected unless `iss`, `aud` and `typ` (`at+jwt` or `application/at+jwt`) match and `exp`, `nbf` and `iat` pass with at most 60 seconds of leeway on `clockSource` time | MUST | S4 | T09 |
+| R16 | ID, refresh and internal tokens are not accepted as access tokens. A failure returns a generic `401` without saying which check failed | MUST | S5 | T09, T11 |
+
+### 5.5 Refresh tokens and sessions
+
+| ID | Requirement | Level | Basis | Verified by |
+|---|---|---|---|---|
+| R17 | Refresh tokens are opaque, stored hashed, and bound to the client and the 09 session. A refresh token is rotated on every use, and a reused one revokes its whole family. Before rotating, refresh passes the idle and absolute re-check in `sessionStore` (`forRefresh`), which 09 owns; only a refresh the person caused resets the idle timer (`sessionGuard`) | MUST | S1, P1 | T12, T13 |
+| R18 | Logout, password change and account disable revoke every refresh family of the session or user at once (09's `logout` and `terminateAllFor`) | MUST | P1 | T13 |
+
+### 5.6 Keys, internal tokens and logging
+
+| ID | Requirement | Level | Basis | Verified by |
+|---|---|---|---|---|
+| R19 | Signing keys come from `secretStore` (see 26), never from code or a default; a service without its key refuses to start. A service that only verifies holds only public keys (see D2) | MUST | S5, P1 | T14 |
+| R20 | Internal tokens are short-lived, name one service audience, carry a distinct `typ`, and are rejected by user-facing endpoints (see D5) | MUST | S10 | T11 |
+| R21 | Tokens, codes and secrets are never logged. Every refresh is recorded as `token.refresh` (a refusal with `outcome: failure` and `failureCategory` `token_refused`, see 14), a reused refresh token as `token.reuse` and a revocation as `token.revoke`, through `auditRecorder` with the canonical fields (see 13) and `requestId` and `sourceAddress` from `auditContext`. Sign-in: see 14; logout and session ends: see 09; retention: see 15; rate limits on token endpoints: see 12; TLS: see 25 | MUST | S12 | T12, T15 |
+
+## 6. Record specification
+
+What `tokenIssuer` keeps per refresh token. Machine-readable copy: `RefreshRow` in `../utilities/tokens/tokens.d.mts`.
+
+| Field | Required | Set by | Notes |
+|---|---|---|---|
+| `tokenHash` | Yes | Server | SHA-256 of the refresh token. The token itself is never stored, logged or put in a URL |
+| `familyId` | Yes | Server | One per sign-in; every rotation stays in it; `resourceId` of the token records |
+| `clientId` | Yes | Server, from the client registration | A refresh from another client is refused (R17) |
+| `actorId`, `actorType` | Yes | 09's session | Never from the request |
+| `sessionRef` | Yes | 09's session | The opaque handle, never the session ID |
+| `audience`, `scope` | Yes | Server | Only scopes the audience needs (R11) |
+| `sealedSession` | Yes | Server | 09's session ID sealed in the kit's `v1:` format under a key derived from this refresh token: the table alone opens nothing |
+| `issuedAt`, `expiresAt` | Yes | Server, from `clockSource` | `expiresAt` is the session's absolute limit |
+| `usedAt`, `revokedAt` | When set | Server | A used token presented again is reuse (R17) |
+
+## 7. Refresh lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Current: issue after sign-in (09 session created)
+    Current --> Used: refresh passes 09's re-check (token.refresh); a new Current token in the family
+    Used --> Revoked: presented again (token.reuse): the whole family is revoked
+    Current --> Revoked: logout (token.revoke), 09 session ended or expired (token.refresh failure)
+    Revoked --> [*]
+```
+
+## 8. Implementation guidance
+
+### 8.1 Steps
+
+1. **Inspect** the project and report: client types (browser, mobile, API, service), providers and flows, token
+   libraries, format and algorithm, key source, where each token is stored. Resolve the bindings, then ask D1–D5.
+2. **Token inventory:** one row per kind (access, refresh, ID, internal, one-time code) with issuer, audience,
+   lifetime, key, storage. Move browser clients to the backend-for-frontend pattern; delete any token from browser
+   storage.
+3. **Flows:** configure `authFlowClient` for PKCE `S256`, bound single-use `state` and `nonce`, the `iss` check and
+   exact redirect matching; the callback sends `Referrer-Policy: no-referrer`.
+4. **Issue and validate:** make `tokenIssuer` and `tokenValidator` the only places that create and check tokens; load
+   keys from `secretStore` with a start-up check, and a JWKS for verifiers.
+5. **Refresh:** store refresh families with rotation and reuse detection, calling 09's `sessionStore.forRefresh` before
+   each rotation; hook logout, password change and disable through 09. Limit the token endpoint with 12. Table SQL
+   for PostgreSQL and SQLite: `../utilities/tokens/README.md`.
+6. **Records and SAST:** token events through `auditRecorder`; add SAST rules (see 22) for tokens in URLs or logs,
+   `decode` without verify, and secret fallbacks.
+7. **Tests:** turn each T-case in §9 into a test that keeps its T-ID. Report each R-ID as Met, Partly met or Not met.
+
+### 8.2 Reference pattern
+
+JavaScript or TypeScript projects can use `../utilities/tokens/` directly; other stacks port it with its tests.
+
+```js
+// Illustrative: wiring the reference utility. From server/src/dpdp/ the kit is ../../../ (see the utility README).
+import { createTokenIssuer, createTokenValidator, toHttp } from "../../../dpdp-kit/skill/utilities/tokens/tokens.mjs";
+
+export const tokenIssuer = createTokenIssuer(
+  { secretStore, sessionStore, sessionGuard, adapter: tokenAdapter, auditRecorder, clockSource },
+  { issuer: ISSUER, signingKey: { name: "token-signing-key", alg: "EdDSA" },        // D2; key only from secretStore (R19)
+    audiences: { "orders-api": ["orders:read"] }, securityPurposeId: "security-monitoring" });
+await tokenIssuer.checkKeys();                                                     // no key, no start (R19)
+export const tokenValidator = createTokenValidator({ keySource, clockSource, alertSink },
+  { issuer: ISSUER, audience: "orders-api", algorithms: ["EdDSA"] });               // config decides the algorithm (R14)
+
+app.post("/oauth/token", async (req, res) => {                                     // refresh: rotate, reuse = revoke family (R17)
+  const ctx = auditContext.fromRequest(req, { publicRoute: true });
+  try {
+    const r = await tokenIssuer.refresh(req.body.refresh_token, { clientId: req.body.client_id, active: req.body.active === true }, ctx);
+    res.set(r.headers).json({ access_token: r.access_token, refresh_token: r.refresh_token, expires_in: r.expires_in });   // no-store (R03)
+  } catch (e) { const { status, body, headers } = toHttp(e); res.status(status).set(headers).json(body); }
+});
+export async function requireToken(req, res, next) {
+  try { const t = await tokenValidator.fromRequest(req); req.session = { actorId: t.actorId, actorType: t.actorType }; next(); }   // header only (R02)
+  catch (e) { const { status, body, headers } = toHttp(e); res.status(status).set(headers).json(body); }   // one 401 body (R16)
 }
 ```
 
-## Bad pattern
+### 8.3 Anti-patterns
 
-```typescript
-// Illustrative TypeScript: adapt to the host stack using the bindings.
-// BAD: decoding is not verifying; anyone can edit the claims.
-const user = decodeJwt(token);
-// BAD: the token picks its own algorithm, and a missing secret falls back to a guessable one.
-verify(token, process.env.SIGNING_SECRET || "secret", { algorithms: [header.alg] });
-// BAD: tokens in the redirect URL end up in history, logs and referrers.
-res.redirect(`${appUrl}/callback?access_token=${access}&refresh_token=${refresh}`);
-// BAD: a browser app keeps tokens where any injected script can read them.
-localStorage.setItem("tokens", JSON.stringify({ access, refresh }));
-// BAD: a 30-day refresh token that is never rotated and never checked against the session.
-const refreshToken = sign({ sub: user.email }, SECRET, { expiresIn: "30d" });
-```
+| BAD: anti-pattern | Why it fails | Breaks |
+|---|---|---|
+| `const user = decodeJwt(token)` | Decoding is not verifying; anyone can edit the claims | R14 |
+| `verify(token, process.env.SIGNING_SECRET \|\| "secret", { algorithms: [header.alg] })` | The token picks its own algorithm, and a missing secret falls back to a guessable one | R13, R14, R19 |
+| ``res.redirect(`${appUrl}/callback?access_token=${access}&refresh_token=${refresh}`)`` | Tokens in the redirect URL end up in history, logs and referrers | R02, R09 |
+| `localStorage.setItem("tokens", JSON.stringify({ access, refresh }))` in a browser app | Any injected script can read them | R01 |
+| `sign({ sub: user.email }, SECRET, { expiresIn: "30d" })` as the refresh token | Never rotated, never checked against the session, and carries an email | R12, R17 |
+| `if (!flowState) return next()` in the callback | A missing `state` lets a forged callback sign someone into the attacker's account | R07 |
 
-## Verify
+## 9. Verification procedures
 
-- [ ] In a browser session, the storage inspector and JavaScript show no access or refresh token; only the session cookie exists. An API call with the token in `?access_token=` is refused; a token response has `Cache-Control: no-store`.
-- [ ] On a test mobile build, the refresh token is found only in the Keychain or Keystore and is gone after logout; sign-in opens the system browser; the app binary contains no client secret.
-- [ ] An authorisation request without PKCE, or with `plain`, is refused; implicit and password grants return `unsupported_grant_type`; a token request with a `code_verifier` for a code issued without a challenge is refused.
-- [ ] A callback with a missing, reused or foreign-session `state`, or a mismatched `iss`, is refused.
-- [ ] A redirect URI differing by one character is refused; a loopback URI is accepted only for a registered native client. The callback page's network log shows no third-party request and the response has `Referrer-Policy: no-referrer`.
-- [ ] A code used twice fails and the tokens from its first use stop working. A decoded access token has `exp − iat ≤ 300`, `typ: at+jwt`, all required claims, and no email, name or phone.
-- [ ] Tokens with `alg: none`, an edited payload, an HS256 signature made with the public key, or a `jku` header are refused.
-- [ ] Tokens with a wrong `iss`, `aud` or `typ`, an expired `exp`, a future `nbf` or a future `iat` are refused with the same `401` body. After key rotation, a token with the new `kid` validates on the first request; a random `kid` triggers at most one JWKS fetch.
-- [ ] A refresh token used twice fails and revokes the family; a `token.reuse` event is logged; a normal refresh logs `token.refresh`.
-- [ ] Refresh fails after the 09 idle or absolute timeout, and after logout, password change or account disable.
-- [ ] A service started without its signing key exits; a verifier's configuration has no private key. ID, refresh and internal tokens sent as access tokens are refused.
-- [ ] A log search after sign-in and refresh finds no token, code or secret; token events carry the canonical fields.
+Each case states its procedure and expected result exactly, so a test cannot pass without proving the requirement.
+Cases marked "unit" are implemented in `../utilities/tokens/tokens.test.mjs`.
 
-## Evidence for audit
+| ID | Covers | Procedure | Expected result | Method |
+|---|---|---|---|---|
+| T01 | R01, R02, R03 | In a browser session, inspect storage and JavaScript; call an API with the token in `?access_token=`; read a token response | No access or refresh token in the browser, only the session cookie; the URL token is refused; `Cache-Control: no-store` | T, unit and rendered UI |
+| T02 | R04, R05 | On a test mobile build, look for the refresh token, sign in and log out; inspect the binary | Refresh token only in the Keychain or Keystore and gone after logout; sign-in opens the system browser; no client secret in the binary | T, end to end; E |
+| T03 | R06 | Send an authorisation request without PKCE and with `plain`; try the implicit and password grants; send a `code_verifier` for a code issued without a challenge; read the client's request | Refused; `unsupported_grant_type`; downgrade refused; the client always sends `response_type=code` and `S256` | T, unit and end to end |
+| T04 | R07 | Send a callback with a missing, reused, expired or foreign-session `state`, and one with a mismatched or missing `iss` when two providers are configured | Each refused; the flow cannot be retried; `state`, verifier and nonce are not stored in clear | T, unit |
+| T05 | R09 | Present a redirect URI differing by one character, an `http` one, and a loopback one for a web and a native client; open the callback page | Refused, refused, accepted only for the native client; no third-party request; `Referrer-Policy: no-referrer` | T, unit and rendered UI |
+| T06 | R10 | Use an authorisation code twice; use one after 10 minutes | Both fail, and the tokens from the first use stop working | T, end to end |
+| T07 | R11, R12 | Decode an issued access token; ask for a scope outside the audience; configure 301 s; refresh two minutes before 09's absolute limit; sign in with a phone number as the account ID | `exp − iat ≤ 300`, `typ: at+jwt`, exactly the required claims, no email, name or phone; scope refused; config refused; `exp` equals the absolute limit; refused | T, unit |
+| T08 | R13, R14 | Send tokens with `alg: none`, an edited payload, an HS256 signature made with the public key, and a `jku` header to another key set; configure `none`; load an Ed25519 key as ES256 and a 128-bit HS256 key | All refused; the `jku` URL is never fetched; each configuration refused | T, unit |
+| T09 | R11, R15, R16 | Send tokens with a wrong `iss`, `aud` or `typ`, an expired `exp`, a future `nbf`, a future `iat` and a lifetime over 300 s; repeat inside 60 s of leeway | Each refused with the same `401` body; the leeway cases pass | T, unit |
+| T10 | R14 | Rotate the signing key and send a token with the new `kid`; send tokens with five random `kid`s; break the JWKS endpoint | The new `kid` validates on the first request; at most one JWKS fetch; cached keys kept, unknown `kid` refused, an alert | T, unit |
+| T11 | R08, R16, R20 | Send an ID token, a refresh token and an internal token as access tokens; inspect an internal token; send a user token to a service endpoint | All refused; internal token `typ: service+jwt`, one audience, `exp − iat ≤ 300`; refused | T, unit |
+| T12 | R17, R21 | Refresh; refresh with another client; reuse the first refresh token; refresh the same token twice in parallel; inspect the stored rows and the records | Rotated; refused; reuse refused and the whole family revoked with a `token.reuse` record; one parallel call wins and the family is revoked; rows hold only hashes and sealed values; `token.refresh` with canonical fields | T, unit |
+| T13 | R17, R18 | Refresh in the background past 09's idle timeout, actively until the absolute timeout, after logout through the token, and after `terminateAllFor` | Refused after idle (active refreshes keep the session to the absolute limit); refused after logout (09 records `auth.signout`) and at once after `terminateAllFor`; a store outage is `503` | T, unit and end to end |
+| T14 | R19 | Start the issuer without its key; give a verifier a JWKS holding a private key; read the verifier's configuration | The start-up check throws; the verifier refuses and alerts; no private key in the verifier | T, unit; E |
+| T15 | R21 | After sign-in, refresh, reuse and logout, search the audit records and application logs; take the audit store down and refresh | No token, code, session ID or key; token events carry the canonical fields and a `failureCategory` on failure; the refresh is refused and nothing rotates | T, unit; E |
 
-- The token inventory and the decisions D1–D5 from `.dpdp-kit/project-bindings.md`.
-- Test output for every Verify item (tokens and secrets removed), browser storage captures after sign-in, and the mobile secure-storage check.
-- The key inventory from `secretStore`, the rotation schedule, the last rotation record, and a sample of token event log lines (no token values).
+## 10. Audit evidence
+
+| Evidence | Where it comes from | Kept for |
+|---|---|---|
+| Token inventory and D1–D5 answers, with who decided and when | `.dpdp-kit/project-bindings.md` | Life of the product |
+| Test run for every T-case (tokens and secrets removed), browser storage captures after sign-in, the mobile secure-storage check | CI artefact | Period set in 15 |
+| Key inventory from `secretStore`, the rotation schedule and the last rotation record | 26's inventory and secret manager | Period set in 15 |
+| Sample `token.refresh`, `token.reuse` and `token.revoke` records (no token values) | `auditRecorder` store | Period set in 15 |
+| Test report mapping T01–T15 to R01–R21 | CI artefact | Period set in 15 |
+
+## 11. Known limitations and decisions for counsel
+
+1. **No legal number.** The Act and Rules do not name tokens; the 5-minute lifetime, 60-second leeway and D4 period are
+   policy backed by the RFCs and ASVS.
+2. **Revocation is at refresh (D1).** A JWT access token stays valid until it expires, at most 5 minutes after logout
+   or `terminateAllFor`. A team that needs instant cut-off picks opaque tokens with introspection (D1).
+3. **A reused refresh token ends the family, not the 09 session row.** The session is reachable only through the
+   family, so it can no longer be used and idles out under 09; it may show in the sessions list until then.
+4. **Authorisation-server duties (R06 server side, R10)** fall on the provider or the team's own authorisation server;
+   the reference utility is a client and an issuer of first-party tokens, not a full authorisation server.

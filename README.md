@@ -26,8 +26,41 @@ dpdp-kit/
   skill/SKILL.md                 skill index: work type -> control file; build and assess modes
   skill/dpdp-assessment-report-template.md  bundled report template for Assess mode (copied per-run, never edited in place)
   skill/master-checklist.md      source of truth: every DPDP item by stable ID, with legal source and control
-  skill/controls/_TEMPLATE.md    format every control file follows
+  skill/controls/_TEMPLATE-v2.md format for new and converted controls (02 is the worked example)
+  skill/controls/_TEMPLATE.md    format of controls not yet converted (v1)
   skill/controls/NN-*.md         one file per control (01–56) — same in every repo
+  skill/utilities/README.md      rules for reference utilities and their index
+  skill/utilities/consent/       control 02 utility: consent.mjs, consent.test.mjs, README.md
+  skill/utilities/access/        control 07 utility: permission guard, scope helpers, role assignment
+  skill/utilities/audit/         control 13 utility: auditRecorder and auditContext
+  skill/utilities/secrets/       control 26 utility: secretStore with inventory checks
+  skill/utilities/registers/     control 27 utility: register loader and lookups
+  skill/utilities/notice/        control 01 utility: noticeRegistry (versions, languages, markShown, re-notice)
+  skill/utilities/withdrawal/    control 03 utility: withdrawal, processor stops, erasure hand-over
+  skill/utilities/erasure/       control 17 utility: erasureQueue, retentionSchedule, legalHoldRegister
+  skill/utilities/corrections/   control 18 utility: corrections with review, history and propagation
+  skill/utilities/export/        control 19 utility: access summary and "download my data"
+  skill/utilities/requests/      control 31 utility: requestRegister (intake, identity check, deadlines)
+  skill/utilities/session/       control 09 utility: sessionStore and sessionGuard (timeouts, logout, end all)
+  skill/utilities/webguard/      control 10 utility: csrfGuard, securityHeaders, sql tag, input and output helpers
+  skill/utilities/ratelimit/     control 12 utility: rateLimiter, clientAddressResolver, sign-in and OTP flows
+  skill/utilities/attempts/      control 14 utility: identifierHasher and the failed-attempt recorder
+  skill/utilities/purpose/       control 04 utility: purposeCheck, disclosureLog, objections
+  skill/utilities/minimise/      control 05 utility: field allow-lists and the sealed field cipher
+  skill/utilities/masking/       control 28 utility: masking plan, masker, PII scanner, non-prod guard, refresh
+  skill/utilities/breach/        control 30 utility: breach incidents, affected set, approved notices, Board report
+  skill/utilities/guardian/      control 32 utility: age step, guardianVerifier, guardian orders, adults-only mode
+  skill/utilities/mfa/           control 06 utility: second factor, step-up, passwords, resets, SSO linking
+  skill/utilities/ids/           control 08 utility: random IDs, identifier claims, public-ID map, redactionFilter
+  skill/utilities/tokens/        control 11 utility: token issuer and validator, refresh rotation, PKCE sign-in flow
+  skill/utilities/logretention/  control 15 utility: log plan, expiry job, signed log batches, log reader
+  skill/utilities/siem/          control 16 utility: alert forwarder, outbox shipper, collector, detection rules
+  skill/utilities/contact/       control 20 utility: contactSource (privacy contact, history, languages)
+  skill/utilities/captcha/       control 29 utility: captchaVerifier for 12 (Turnstile, hCaptcha, reCAPTCHA)
+  skill/utilities/compliance/    control 37 utility: CI gate mapping test results to R-IDs and T-IDs, evidence file
+  skill/utilities/aadhaar/       control 39 utility: Aadhaar checks, vault, masking, OCR check, reveal
+  skill/utilities/shared-bindings.d.mts   shared TypeScript shapes used by several utilities
+  skill/utilities/integration.test.mjs    all utilities wired together on default options
   skill/controls/db/DB-NN-*.md    database controls (DB-01–28), index in skill/controls/db/README.md
   skill/reference/dpdp-law.md    Act and Rules provisions the controls cite (official text)
   skill/reference/conventions.md owner of each rule, shared binding names, default values
@@ -36,7 +69,7 @@ dpdp-kit/
   templates/claude-md-block.md   the CLAUDE.md block
   tools/gen-bindings-template.py regenerates templates/project-bindings.md from the control files
   tools/checklist-crosswalk.py   checks master-checklist coverage, regenerates its summary and crosswalk
-  tools/lint-controls.py         checks every control against the template and conventions
+  tools/lint-controls.py         checks every control (v1 and v2) against its template and the conventions
   docs/authoring-guide.md        rules for writing or changing a control
   install.sh                     wires the kit into a host repo
 
