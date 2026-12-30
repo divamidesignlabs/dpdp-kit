@@ -34,6 +34,7 @@ export const BIOMETRIC_FIELDS = Object.freeze(["biometric", "biometrics", "finge
 export const ALERTS = Object.freeze({
   basisUndecided: "aadhaar-basis-undecided",
   keyUnconfirmed: "aadhaar-vault-key-unconfirmed",
+  unrecorded: "aadhaar-vault-row-unrecorded",
 });
 export const MASK = "XXXX XXXX ";
 export const REDACTED = "[aadhaar]";
@@ -276,8 +277,9 @@ export function createAadhaarHandling(deps, options = {}) {
 
     /**
      * R01, R04, R11, R12: a full number for a purpose whose legal basis allows it. D2 "none": checked and dropped; the
-     * host may keep `last4`. D2 "vault": sealed by 05 BEFORE the transaction, stored in the vault with its
-     * `data.create` record in one transaction; the host keeps only `referenceKey` and `last4`.
+     * host may keep `last4`. D2 "vault": sealed by 05 BEFORE the vault transaction, stored, then the `data.create`
+     * record written with `onFailure: "closed"` after it commits (the vault is its own database, so 13's table is not
+     * in its transaction); no record, the row is deleted again and 503. The host keeps only `referenceKey` and `last4`.
      */
     async collect(ctx, input) {
       const actor = requireCtx(ctx);
@@ -295,11 +297,15 @@ export function createAadhaarHandling(deps, options = {}) {
       const sealed = (await fieldCipher.seal({ store: vaultStore, subjectId }, { [vaultField]: digits }))[vaultField];
       if (typeof sealed !== "string" || !sealed.startsWith("v1:")) throw fail(500, "not_sealed", "fieldCipher did not seal the number");
       const createdAt = at();
-      await adapter.transaction(async (tx) => {
-        await adapter.insert(tx, { referenceKey, subjectId, purposeId, sealed, createdAt, restricted: false });
-        await auditRecorder.write(tx, { ...actor, eventType: "data.create", outcome: "success", subjectId, resourceType,
-          resourceId: referenceKey, purposeId, dataClasses: [aadhaarClass] });
-      });
+      await adapter.transaction((tx) => adapter.insert(tx, { referenceKey, subjectId, purposeId, sealed, createdAt, restricted: false }));
+      try {
+        await auditRecorder.write({ ...actor, eventType: "data.create", outcome: "success", subjectId, resourceType,
+          resourceId: referenceKey, purposeId, dataClasses: [aadhaarClass] }, { onFailure: "closed" });
+      } catch {
+        try { await adapter.transaction((tx) => adapter.deleteRef(tx, referenceKey)); }
+        catch { await alertSink.raise(ALERTS.unrecorded, { resourceId: referenceKey }); }
+        throw fail(503, "audit_unavailable", "The audit trail is unavailable: the number was not kept");
+      }
       return { ...out, referenceKey };
     },
 
@@ -386,6 +392,7 @@ export function createMemoryVaultAdapter() {
     },
     async insert(tx, row) { inTx(tx); if (rows.has(row.referenceKey)) throw new Error("duplicate reference"); rows.set(row.referenceKey, { ...row }); },
     async get(tx, referenceKey) { inTx(tx); const r = rows.get(referenceKey); return r ? { ...r } : null; },
+    async deleteRef(tx, referenceKey) { inTx(tx); rows.delete(referenceKey); },
     async restrictSubject(tx, subjectId) { inTx(tx); for (const r of rows.values()) if (r.subjectId === subjectId) r.restricted = true; },
     async deleteSubject(tx, subjectId) { inTx(tx); for (const [k, r] of rows) if (r.subjectId === subjectId) rows.delete(k); },
     async countSubject(tx, subjectId) { inTx(tx); return [...rows.values()].filter((r) => r.subjectId === subjectId).length; },

@@ -377,6 +377,11 @@ export async function main(argv, { clockSource = { now: () => new Date() }, log 
       gate: { type: "string" }, out: { type: "string" }, commit: { type: "string" } } }));
   } catch (e) { log(`usage: ${e.message}`); return 2; }
   if (!v.controls) { log("usage: --controls <dir> is required"); return 2; }
+  try { return await gateRun(v, { clockSource, log, cwd }); }
+  catch (e) { log(`cannot run: ${e instanceof ComplianceError ? e.message : e.code === "ENOENT" ? `no such file ${e.path}` : "unexpected error"}`); return 2; }
+}
+
+async function gateRun(v, { clockSource, log, cwd }) {
   const at = (p) => resolve(cwd, p);
   const controls = await loadControls(at(v.controls));
   const statuses = v.bindings ? parseStatuses(await readFile(at(v.bindings), "utf8")) : {};

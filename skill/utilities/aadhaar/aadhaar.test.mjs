@@ -57,13 +57,13 @@ const registerFiles = ({ vaultRows = [row(CLS, vaultStore, ["aadhaarNumber"], [K
 const VAULT_OPTIONS = { need: "number", storage: "vault", reveal: "service-role", legalBasis: { [KYC]: "Statute X s.1 (counsel memo 7)" },
   identityDocuments: ["aadhaar", "passport", "voter-id"], keyProtection: HSM_PROTECTION };
 
-function setup({ options = VAULT_OPTIONS, files = registerFiles(), highRisk = { [CLS]: KEY }, sharedConnection = false } = {}) {
+function setup({ options = VAULT_OPTIONS, files = registerFiles(), highRisk = { [CLS]: KEY }, sharedConnection = false, failurePolicy } = {}) {
   const alerts = [];
   const alertSink = { raise: (name, details) => { alerts.push({ name, ...details }); } };
   const clockSource = { now: () => new Date("2026-12-29T10:00:00.000Z") };
   const registers = loadRegisters(files);
   const auditAdapter = createAuditAdapter();
-  const auditRecorder = createAuditRecorder({ adapter: auditAdapter, clockSource, alertSink });          // defaults
+  const auditRecorder = createAuditRecorder({ adapter: auditAdapter, clockSource, alertSink, ...(failurePolicy ? { failurePolicy } : {}) });   // defaults unless a test sets D2
   const secretStore = createSecretStore({ provider: createMemoryProvider({ [KEY]: "c3".repeat(32) }), clockSource, alertSink,
     inventory: [{ name: KEY, purpose: "aadhaar vault", owner: "security-lead", kind: "encryption-key", minBytes: 32, encoding: "hex", rotationDays: 365, required: false }] });
   const fieldCipher = createFieldCipher({ dataInventory: registers.dataInventory, secretStore, auditRecorder, alertSink }, { highRiskClasses: highRisk });
@@ -177,6 +177,17 @@ test("T04 the vault key must be held in an HSM: software refuses to start, TBD r
   assert.equal(adapter._rows().length, 0);
   assert.throws(() => setup({ highRisk: {} }).make(), /highRiskClasses/);           // not sealed by 05: refuses to start
   assert.throws(() => make({ ...VAULT_OPTIONS, need: "offline" }), /D2 vault needs D1 'number'/);
+});
+
+test("T04 no audit record, no kept number: with the audit store down a collect is 503 and the vault row is removed", async () => {
+  const { aadhaar, adapter, auditAdapter } = setup();
+  auditAdapter._setDown(true);
+  await rejectsWith(aadhaar.collect(user, { subjectId: "u1", purposeId: KYC, number: NUM }), 503, "audit_unavailable");
+  assert.equal(adapter._rows().length, 0);
+  const open = setup({ failurePolicy: "open" });                                    // even where 13's D2 buffers other events
+  open.auditAdapter._setDown(true);
+  await rejectsWith(open.aadhaar.collect(user, { subjectId: "u1", purposeId: KYC, number: NUM }), 503, "audit_unavailable");
+  assert.equal(open.adapter._rows().length, 0);
 });
 
 test("T04 D2 'do not store': the number is checked and dropped; nothing reaches the vault or the audit trail", async () => {

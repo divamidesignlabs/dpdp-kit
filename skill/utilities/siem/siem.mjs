@@ -48,8 +48,8 @@ export const LOGGING_RESOURCES = Object.freeze(["logging", "audit-config"]);
 export const LIMITS = Object.freeze({ valueBytes: 1024, alertValueBytes: 256, alertKeys: 30, listItems: 100, lineBytes: 65536 });
 /** D8 default for always-busy sources, and the gap after which the shipper writes log.pipeline.gap. */
 export const DEFAULT_GAP_SECONDS = 300;
-/** 15 owns the drift limit and gives no number: a "TBD — owner" value runs on this, marked provisional, with an alert. */
-export const PROVISIONAL_DRIFT_SECONDS = 2;
+/** 15 owns the drift limit (`maxDriftMs`): while it is "TBD — owner" the collector runs on 15's provisional 1000 ms, with an alert. */
+export const PROVISIONAL_DRIFT_MS = 1000;
 export const ALERTS = Object.freeze({
   bufferHigh: "siem-buffer-high", bufferFull: "siem-buffer-full", deliveryFailed: "siem-delivery-failed",
   dropped: "siem-record-dropped", deadLettered: "siem-record-dead-lettered", disabled: "siem-forwarding-disabled",
@@ -461,19 +461,20 @@ export function createHttpsSender({ fetch }, { url, headers = {}, timeoutMs = 10
 
 /**
  * The receiving side's checks, before the host writes records to the SIEM store: listed senders only, each batch's
- * hash and signature, every line one record of a known shape, redactionFilter again, clock drift and silent sources.
+ * digest and signature, every record of a known shape, redactionFilter again, clock drift and silent sources. Returns
+ * the records and their JSON lines for the SIEM store (dedupe on `outboxId` or `eventId`: delivery is at least once).
  */
 export function createCollector({ secretStore, redactionFilter, alertSink, clockSource }, options = {}) {
   if (!secretStore || !redactionFilter || !alertSink || !clockSource) throw new Error("createCollector needs secretStore, redactionFilter, alertSink and clockSource");
-  const { senders, maxClockDriftSeconds = "TBD — owner", defaultSilentSeconds = DEFAULT_GAP_SECONDS } = options;
+  const { senders, maxDriftMs = "TBD — owner", defaultSilentSeconds = DEFAULT_GAP_SECONDS } = options;
   if (!senders || typeof senders !== "object" || !Object.keys(senders).length) throw new Error("senders lists every allowed source");
   for (const [id, s] of Object.entries(senders))
     if (!TOKEN.test(id) || typeof s?.keyName !== "string" || (s.maxGapSeconds !== undefined && !(Number.isInteger(s.maxGapSeconds) && s.maxGapSeconds > 0)))
       throw new Error(`sender ${id} needs keyName and an optional positive maxGapSeconds`);
-  const provisional = typeof maxClockDriftSeconds === "string" && maxClockDriftSeconds.startsWith("TBD");
-  if (!provisional && !(typeof maxClockDriftSeconds === "number" && maxClockDriftSeconds > 0)) throw new Error("maxClockDriftSeconds must be positive or \"TBD — owner\"");
-  const driftMs = 1000 * (provisional ? PROVISIONAL_DRIFT_SECONDS : maxClockDriftSeconds);
-  if (provisional) void safeRaise(alertSink, ALERTS.driftProvisional, { seconds: PROVISIONAL_DRIFT_SECONDS, owner: "see 15" });
+  const provisional = typeof maxDriftMs === "string" && maxDriftMs.startsWith("TBD");
+  if (!provisional && !(Number.isInteger(maxDriftMs) && maxDriftMs > 0)) throw new Error('maxDriftMs is a number of milliseconds or "TBD — owner" (see 15)');
+  const driftMs = provisional ? PROVISIONAL_DRIFT_MS : maxDriftMs;
+  if (provisional) void safeRaise(alertSink, ALERTS.driftProvisional, { value: PROVISIONAL_DRIFT_MS });
   const startedAt = clockSource.now().getTime();
   const lastSeen = new Map();
   const silent = new Set();
@@ -483,18 +484,14 @@ export function createCollector({ secretStore, redactionFilter, alertSink, clock
     return new SiemError(400, "batch_forged", "The batch was refused.");
   };
 
-  function parse(line, source) {
-    if (/[\r\n\u2028\u2029]/.test(line)) return null;
-    let r;
-    try { r = JSON.parse(line); } catch { return null; }
-    if (!r || typeof r !== "object" || Array.isArray(r) || r.schema !== SCHEMA || r.source !== source) return null;
-    if (r.kind === "audit") {
-      if (!EVENT_TYPES.includes(r.eventType) || !Object.keys(r).every((k) => allowed.has(k))) return null;
-      if (!CANONICAL_FIELDS.every((f) => f in r)) return null;
-    } else if (r.kind === "alert") {
-      if (typeof r.name !== "string" || !ALERT_NAME.test(r.name) || !Object.keys(r).every((k) => ["schema", "kind", "source", "outboxId", "alertId", "name", "at", "details"].includes(k))) return null;
-    } else return null;
-    return r;
+  const ALERT_KEYS = ["schema", "kind", "source", "outboxId", "alertId", "name", "at", "details"];
+  /** One record of a known shape from this sender, of the batch's logType, with no extra keys. */
+  function wellFormed(r, source, logType) {
+    if (!r || typeof r !== "object" || Array.isArray(r) || r.schema !== SCHEMA || r.source !== source || r.kind !== logType) return false;
+    if (typeof r.at !== "string" || !ISO.test(r.at)) return false;
+    if (r.kind === "audit")
+      return EVENT_TYPES.includes(r.eventType) && Object.keys(r).every((k) => allowed.has(k)) && CANONICAL_FIELDS.every((f) => f in r);
+    return typeof r.name === "string" && ALERT_NAME.test(r.name) && Object.keys(r).every((k) => ALERT_KEYS.includes(k));
   }
 
   return {
@@ -510,9 +507,8 @@ export function createCollector({ secretStore, redactionFilter, alertSink, clock
       if (!v.ok) throw await forged(id, v.reason);
       const records = [];
       let hits = 0;
-      for (const line of batch.lines) {
-        const r = parse(line, id);
-        if (!r) throw await forged(id, "bad_record");
+      for (const r of batch.records) {
+        if (!wellFormed(r, id, batch.logType)) throw await forged(id, "bad_record");
         const red = redactRecord(r, redactionFilter);                          // R07, again at the collector
         if (red.hit) hits += 1;
         records.push(red.record);
@@ -523,7 +519,7 @@ export function createCollector({ secretStore, redactionFilter, alertSink, clock
       if (!(drift <= driftMs)) await safeRaise(alertSink, ALERTS.drift, { source: id, driftMs: Number.isFinite(drift) ? drift : null, limitMs: driftMs });
       lastSeen.set(id, now);
       silent.delete(id);
-      return { accepted: records.length, records };
+      return { accepted: records.length, records, lines: records.map(toLine) };   // one JSON line per record (R03, R06)
     },
     /** D8: a source silent for twice its normal maximum gap, or 5 minutes, raises one alert per silence. */
     async checkSilence() {

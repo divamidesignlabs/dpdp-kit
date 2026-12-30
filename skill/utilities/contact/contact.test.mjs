@@ -134,7 +134,7 @@ function neighbours(s) {
 
 const rejectsWith = (p, status, code) => assert.rejects(p, (e) => { assert.equal(e.status, status, `${e.status} ${e.code} ${e.message}`); if (code) assert.equal(e.code, code); return true; });
 const shapeOnly = (c) => Object.keys(c).every((k) => CONTACT_FIELDS.includes(k));
-const strip = ({ basedInIndia, translations, ...c }) => { const out = { ...c }; return out; };
+const strip = ({ basedInIndia, translations, ...c }) => c;                // the stored extras never leave current()
 const withTimeout = (p, ms = 2000) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("deadlock: timed out")), ms))]);
 
 // ---- T03 One source ----------------------------------------------------------------------------------------------
@@ -308,6 +308,19 @@ test("T11 with the audit store down nothing is saved (503) and the published con
   assert.equal((await s.contactSource.current()).email, DPO.email);
   assert.equal((await s.contactSource.history("a1", s.ctx("a1"))).length, 1);
   assert.deepEqual(toHttp(new ContactError(503, "contact_store_unavailable", "x")).body.error, "contact_store_unavailable");
+});
+
+test("T11 the version and its config.change record are written in the same transaction", async () => {
+  const inner = createMemoryAdapter();
+  const seen = { append: [], audit: [] };
+  const adapter = { ...inner, append: (tx, row) => { seen.append.push(tx); return inner.append(tx, row); } };
+  const s = setup({ adapter });
+  const insert = s.auditAdapter.insert.bind(s.auditAdapter);
+  s.auditAdapter.insert = (tx, record) => { seen.audit.push(tx); return insert(tx, record); };
+  await s.contactSource.update("a1", DPO, s.ctx("a1"));
+  assert.equal(seen.append.length, 1);
+  assert.ok(seen.append[0] && typeof seen.append[0] === "object", "append got the open transaction");
+  assert.deepEqual(seen.audit.filter((tx) => tx === seen.append[0]).length, 1, "config.change written with the same tx");
 });
 
 test("T11 no deadlock: guard, alert sink and logger on the same single connection as the contact store", async () => {

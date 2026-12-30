@@ -27,7 +27,12 @@ export declare const DEFAULTS: Readonly<{
   resourceType: "aadhaar";
 }>;
 export declare const BIOMETRIC_FIELDS: readonly string[];
-export declare const ALERTS: Readonly<{ basisUndecided: "aadhaar-basis-undecided"; keyUnconfirmed: "aadhaar-vault-key-unconfirmed" }>;
+export declare const ALERTS: Readonly<{
+  basisUndecided: "aadhaar-basis-undecided";
+  keyUnconfirmed: "aadhaar-vault-key-unconfirmed";
+  /** A vault row whose data.create could not be written and could not be deleted again: `{ resourceId }`. */
+  unrecorded: "aadhaar-vault-row-unrecorded";
+}>;
 export declare const MASK: "XXXX XXXX ";
 export declare const REDACTED: "[aadhaar]";
 
@@ -105,7 +110,7 @@ export interface RevealGuard {
   require(actor: { id: string; type?: ActorType }, permission: string, subjectId?: string | null,
     ctx?: { requestId?: string; sourceAddress?: string | null; purposeId?: string; resourceId?: string }): Promise<unknown>;
 }
-/** The one event this utility writes: `data.create` with the vault row, inside its transaction. */
+/** The one event this utility writes: `data.create` for a vault row, after its transaction commits. */
 export interface VaultAuditEvent {
   eventType: "data.create";
   outcome: "success";
@@ -119,8 +124,8 @@ export interface VaultAuditEvent {
   sourceAddress: string | null;
   dataClasses: string[];
 }
-/** 13's `createAuditRecorder(...)` fits (default options). Only `write(tx, event)` is used. */
-export interface AuditWriter<Tx = unknown> { write(tx: Tx, event: VaultAuditEvent): Promise<unknown> }
+/** 13's `createAuditRecorder(...)` fits (default options). Called outside any transaction, with `onFailure: "closed"`. */
+export interface AuditWriter { write(event: VaultAuditEvent, options?: { onFailure?: "closed" }): Promise<unknown> }
 export interface AlertSink { raise(name: string, details?: Record<string, unknown>): unknown }
 export interface ClockSource { now(): Date }
 
@@ -141,6 +146,8 @@ export interface VaultRow {
 export interface VaultAdapter<Tx = unknown> {
   transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T>;
   insert(tx: Tx, row: VaultRow): Promise<void>;
+  /** Undo an insert whose audit record could not be written. */
+  deleteRef(tx: Tx, referenceKey: string): Promise<void>;
   get(tx: Tx, referenceKey: string): Promise<VaultRow | null>;
   restrictSubject(tx: Tx, subjectId: string): Promise<void>;
   deleteSubject(tx: Tx, subjectId: string): Promise<void>;
@@ -210,7 +217,7 @@ export declare function createAadhaarHandling<Tx>(deps: {
   /** storage "vault". */
   adapter?: VaultAdapter<Tx>;
   fieldCipher?: FieldCipherBinding;
-  auditRecorder?: AuditWriter<Tx> | AuditWriter<any>;
+  auditRecorder?: AuditWriter;
   /** reveal "service-role". */
   authorizationGuard?: RevealGuard;
 }, options?: AadhaarOptions): AadhaarHandling;

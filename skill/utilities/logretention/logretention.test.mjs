@@ -31,10 +31,10 @@ const invRow = (cls, store) => ({
   store: { name: store, country: "IN", region: "ap-south-1", encrypted: true }, fields: [cls.split(".")[1]],
   purposeIds: ["learner-support"], retentionClass: "account", deletion: "hard delete by 17", codeRef: "src/db/schema.ts",
 });
-const purpose = (id, kind) => ({ id, description: id, ground: "s.7(a)", kind, dataClasses: ["contact.email"], recipients: [], exemption: null, owner: "DPO" });
+const purpose = (id, kind, recipients = []) => ({ id, description: id, ground: "s.7(a)", kind, dataClasses: ["contact.email", "learning.notes"], recipients, exemption: null, owner: "DPO" });
 const REGISTERS = {
   dataInventory: [invRow("contact.email", "postgres-main"), invRow("learning.notes", "postgres-main")],
-  purposeRegister: [purpose("learner-support", "service"), purpose(SECURITY, "legal"), purpose(RETENTION, "legal"), purpose(ANALYTICS, "analytics")],
+  purposeRegister: [purpose("learner-support", "service"), purpose(SECURITY, "legal", ["logs-saas"]), purpose(RETENTION, "legal"), purpose(ANALYTICS, "analytics")],
   recipientRegister: [{ id: "logs-saas", name: "Log SaaS", role: "processor", dataClasses: ["contact.email"], purposeIds: [SECURITY],
     ground: "s.7(a)", country: "IN", region: "ap-south-1", contract: { ref: "C-9", date: "2027-01-01", securityClauses: true, eraseOnInstruction: true }, codeRef: "src/log.ts" }],
 };
@@ -131,11 +131,10 @@ test("T02 each log type has minimum, ceiling, basis and owner; a longer ceiling 
 // ---- T03, T04: the one-year minimum ----------------------------------------------------------------------------------
 
 test("T03 no log type is kept under a year: minimum, short stores and ceilings are refused; oldest entries checked", () => {
-  assert.deepEqual(codes(() => plan({ input: { retentionSchedule: SCHEDULE.map((r) => (r.logType === "app" ? { ...r, minimumDays: 180 } : r)) } })), ["below_minimum"].concat([]).filter(Boolean).length ? codes(() => plan({ input: { retentionSchedule: SCHEDULE.map((r) => (r.logType === "app" ? { ...r, minimumDays: 180 } : r)) } })) : []);
   assert.ok(codes(() => plan({ input: { retentionSchedule: SCHEDULE.map((r) => (r.logType === "app" ? { ...r, minimumDays: 180 } : r)) } })).includes("below_minimum"));
   assert.ok(codes(() => plan({ input: { retentionSchedule: SCHEDULE.map((r) => (r.logType === "app" ? { ...r, ceilingDays: 200 } : r)) } })).includes("below_minimum"));
   const short = { ...INVENTORY, stores: INVENTORY.stores.map((s) => (s.store === "app-logs" ? { ...s, periodDays: 30 } : s)) };
-  assert.deepEqual(codes(() => plan({ input: { logInventory: short } })).sort(), ["no_full_period_copy", "store_under_minimum"]);
+  assert.deepEqual(codes(() => plan({ input: { logInventory: short }, options: { certIn: false } })).sort(), ["no_full_period_copy", "store_under_minimum"]);
   const hot = { ...INVENTORY, stores: [...INVENTORY.stores, store("audit-hot", { periodDays: 90, tier: "search" })] };
   const p = plan({ input: { logInventory: hot, retentionSchedule: SCHEDULE.map((r) => (r.logType === "audit" ? { ...r, stores: [...r.stores, "audit-hot"] } : r)) } });
   assert.equal(p.type("audit").stores.length, 5);                                                       // D4: a 90-day search tier is allowed
@@ -213,10 +212,12 @@ test("T18 just inside survives, just outside is erased, a held entry is skipped,
   assert.deepEqual([erase.actorId, erase.actorType, erase.purposeId, erase.subjectId, erase.requestId], ["svc-log-expiry", "service", RETENTION, null, run.runId]);
 
   const dry = setup();                                                                                 // dry run changes nothing
-  await seedAll(dry, [entry("outside", ago(400))]);
+  await seedAll(dry, [entry("outside", ago(400)), entry("recent", ago(3))]);
+  const all = dry.logStores["audit-db"];
+  all.expired = async () => all.all().map((e) => ({ id: e.eventId, at: e.at, subjectId: e.subjectId }));   // a store that returns too much
   const r = await dry.job.run({ dryRun: true });
   assert.equal(r.results[0].count, 1);
-  assert.equal(dry.logStores["audit-db"].all().length, 1);
+  assert.equal(dry.logStores["audit-db"].all().length, 2);
   assert.equal((await dry.adapter.disposals()).length, 0);
 });
 
@@ -332,7 +333,7 @@ test("T13 a retention setting or hold change without the admin role is refused; 
   const hold = await s.admin.placeHold(s.ctx("sec1"), { subjectId: "u1", classId: "contact.email", reason: "Case 1", endsAt: "2029-01-01T00:00:00.000Z", placedBy: "mkt1" });
   assert.equal(hold.placedBy, "sec1");                                                                   // never the body's
   await s.admin.releaseHold(s.ctx("sec2"), hold.id);
-  const holds = records(s).filter((r) => r.resourceType === "legal-hold").map((r) => [r.actorId, r.changedFields[0]]);
+  const holds = records(s).filter((r) => r.eventType === "config.change" && r.resourceType === "legal-hold").map((r) => [r.actorId, r.changedFields[0]]);
   assert.deepEqual(holds, [["sec1", "placed"], ["sec2", "releasedAt"]]);
 });
 
@@ -362,7 +363,7 @@ test("T11 a changed record, a removed record, a changed manifest or a removed ba
   assert.deepEqual((await s.integrity.verifyBatch(changed, m1)).problems, ["digest_mismatch"]);
   const removed = structuredClone(b1); removed.records.pop();
   assert.deepEqual((await s.integrity.verifyBatch(removed, m1)).problems.sort(), ["count_mismatch", "digest_mismatch"]);
-  assert.deepEqual((await s.integrity.verifyBatch(b1, { ...m1, count: 2, digest: s.integrity.digestOf(removed.records) })).problems, ["manifest_changed", "count_mismatch"]);
+  assert.deepEqual((await s.integrity.verifyBatch(b1, { ...m1, count: 2, digest: s.integrity.digestOf(removed.records) })).problems, ["manifest_changed", "digest_mismatch"]);
   assert.ok((await s.integrity.verifyBatch(b2, { ...m2, signature: "0".repeat(64) })).problems.includes("bad_signature"));
   s.adapter._editManifests((list) => list.filter((m) => m.batchId !== m2.batchId));                     // remove the middle batch
   const chain = await s.integrity.verifyChain({ logType: "audit", store: "audit-archive" });

@@ -260,7 +260,7 @@ test("T11 the evidence JSON and Markdown carry the commit, clock time, gate and 
   assert.match(md, /failing-test: failing test: T02 b/);
 });
 
-test("T11 the command line reads TAP and JUnit, writes the evidence, and exits 0 on pass, 1 on fail, 2 on bad usage", async () => {
+test("T11 the command line reads TAP and JUnit, writes the evidence, and exits 0 on pass, 1 on fail, 2 on bad usage or a missing input", async () => {
   const dir = await mkdtemp(join(tmpdir(), "compliance-cli-"));
   const controlsDir = join(dir, "controls");
   await mkdir(controlsDir);
@@ -278,6 +278,13 @@ test("T11 the command line reads TAP and JUnit, writes the evidence, and exits 0
   assert.equal(ev.commit, "c1");
   assert.equal(await main(["--controls", "controls", "--tap", "host.tap", "--junit", "02=host.xml", "--gate", "02", "--out", "ev"], { clockSource, log, cwd: dir }), 1);
   assert.ok(lines.some((l) => l.startsWith("FAIL failing-test")));
+  await mkdir(join(dir, "utilities", "consent"), { recursive: true });                 // --kit: the card's utility folder
+  await writeFile(join(dir, "utilities", "consent", "consent.test.mjs"), "import { test } from 'node:test';\ntest('T09 kit half', () => {});\n");
+  assert.equal(await main(["--controls", "controls", "--kit", "--gate", "none", "--out", "kit"], { clockSource, log, cwd: dir }), 0);
+  const kitEv = JSON.parse(await readFile(join(dir, "kit", "compliance-evidence.json"), "utf8"));
+  assert.deepEqual(kitEv.controls[0].tests.find((t) => t.id === "T09").results.map((r) => r.name), ["T09 kit half"]);
+  assert.equal(await main(["--controls", "controls", "--junit", "never-written.xml", "--out", "ev"], { clockSource, log, cwd: dir }), 2);
+  assert.ok(lines.some((l) => l.startsWith("cannot run: no such file") && l.endsWith("never-written.xml")));
   assert.equal(await main(["--tap", "host.tap"], { clockSource, log, cwd: dir }), 2);
   assert.equal(await main(["--nope"], { clockSource, log, cwd: dir }), 2);
 });
