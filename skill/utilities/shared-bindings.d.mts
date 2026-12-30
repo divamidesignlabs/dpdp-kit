@@ -1,6 +1,7 @@
 // Shared binding shapes (../reference/conventions.md, "Standard calls"), declared once. Types only: no utility imports
-// anything at run time. 02, 03, 12, 17, 18, 19, 31 and 32 re-export these from their own .d.mts, so a host writes one
-// `processorNotifier`, one `disclosureLog` and one `rateLimiter` and passes the same object to each. Copying a utility into a project?
+// anything at run time. The utilities that use a shape re-export it from their own .d.mts, so a host writes one
+// `processorNotifier`, one `disclosureLog`, one `rateLimiter`, one `contactSource` and one `piiScanner` and passes the
+// same object to each. Copying a utility into a project?
 // Copy this file beside its folder too (the .d.mts files import it as `../shared-bindings.mjs`).
 
 /** What every processorNotifier call returns. "Not confirmed" is `confirmed: false`, never a throw; a throw is a transport error. */
@@ -157,4 +158,90 @@ export interface RateLimiter {
   readonly provisional: ProvisionalEntry[];
   /** Settles once `policyStore.load()` has been applied (at once without a policyStore). Every call waits for it. */
   readonly ready: Promise<void>;
+}
+
+// ---- contactSource (owner 20; 01, 18, 19, 30 and 31 read it) -------------------------------------------------------
+
+/**
+ * What `contactSource.current(language?)` returns (conventions "Standard calls", owner 20): exactly these fields,
+ * `email` always set, optional fields left off when absent. Every copy (notice, acknowledgement, reply, export,
+ * breach notice) takes only these fields.
+ */
+export interface Contact {
+  role: string;
+  name: string;
+  email: string;
+  phone?: string;
+  address?: string;
+  isDpo: boolean;
+}
+/**
+ * The read side of the one `contactSource` binding: what 01, 18, 19, 30 and 31 call. 20's `createContactSource(...)`
+ * returns it (plus `update`, `history`, `status`, `provisional`), so the same object goes to each. `language` picks
+ * 20's D5 wording; a source that ignores it still fits.
+ */
+export interface ContactSource {
+  current(language?: string | null): Contact | Readonly<Contact> | Promise<Contact | Readonly<Contact>>;
+}
+
+// ---- piiScanner (owner 28; 37 uses it) -----------------------------------------------------------------------------
+
+/** One scanner hit: kind and position, never the value. */
+export interface PiiScanHit { kind: string; line: number; column: number }
+/** The one `piiScanner` binding: 28's `scanText` (`{ scanText }` from utilities/masking) fits as it is. */
+export interface PiiScanner { scanText(text: string): readonly PiiScanHit[] }
+
+// ---- Exported log batches (15 seals and archives them, 16 ships them) -----------------------------------------------
+
+/** What 15 reads from a log entry. 13's `AuditRecord` fits; app log entries need `at` and an id (`eventId` or `id`). */
+export interface LogEntry {
+  readonly at: string;
+  readonly eventId?: string;
+  readonly id?: string;
+  readonly subjectId?: string | null;
+  readonly actorId?: string;
+  readonly dataClasses?: readonly string[];
+}
+/** 16's transport signature: HMAC over the batch header with the sender's key from `secretStore`. */
+export interface LogBatchSignature { alg: "HMAC-SHA256"; keyName: string; value: string }
+/**
+ * One exported log batch: JSON lines of records from one log type and store (15's `buildBatch`). 16's batches carry
+ * the transport fields too (`source`, `createdAt`, `digest`, `signature`); 15 seals either as it is.
+ */
+export interface LogBatch<R = LogEntry> {
+  format: "dpdp-log-batch/1";
+  batchId: string;
+  logType: string;
+  store: string;
+  /** Earliest and latest `at` in the batch. */
+  from: string;
+  to: string;
+  count: number;
+  records: R[];
+  /** 16: the sending service. */
+  source?: string;
+  /** 16: when the batch was built (clockSource), ISO-8601 UTC. */
+  createdAt?: string;
+  /** SHA-256 hex of the records' canonical JSON joined by "\n": the same value as 15's manifest `digest`. */
+  digest?: string;
+  signature?: LogBatchSignature;
+}
+/** 15's sealed manifest of a batch: its digest, chained per logType and store, signed. No personal data. */
+export interface LogBatchManifest {
+  format: "dpdp-log-batch/1";
+  batchId: string;
+  logType: string;
+  store: string;
+  from: string;
+  to: string;
+  count: number;
+  /** SHA-256 hex of the records' canonical JSON joined by "\n". */
+  digest: string;
+  seq: number;
+  prevManifestHash: string | null;
+  keyId: string;
+  sealedAt: string;
+  manifestHash: string;
+  /** HMAC-SHA256 (key from secretStore) of manifestHash. */
+  signature: string;
 }

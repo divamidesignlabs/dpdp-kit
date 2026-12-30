@@ -1,5 +1,8 @@
 // Types for contact.mjs (control 20): the `contactSource` binding. No allowJs needed.
 
+import type { Contact, ContactSource as ContactReader } from "../shared-bindings.mjs";
+export type { Contact, ContactReader };
+
 export type ContactField = "role" | "name" | "email" | "phone" | "address" | "isDpo";
 export type TranslatableField = "role" | "name" | "address";
 
@@ -14,18 +17,8 @@ export declare const SAFE_SCHEMES: readonly ("mailto:" | "tel:" | "https:")[];
 export declare const FREE_MAIL_DOMAINS: readonly string[];
 export declare const LIMITS: Readonly<{ role: number; name: number; email: number; phone: number; address: number }>;
 
-/**
- * What `contactSource.current()` returns (conventions "Standard calls", owner 20): exactly these fields, `email`
- * always set, optional fields left off when absent. 01, 18, 19, 30 and 31 take it as it is.
- */
-export interface Contact {
-  role: string;
-  name: string;
-  email: string;
-  phone?: string;
-  address?: string;
-  isDpo: boolean;
-}
+// Contact (what `current()` returns: exactly these fields, `email` always set) and the read side of ContactSource are
+// declared once in ../shared-bindings.d.mts; 01, 18, 19, 30 and 31 take the object this factory returns.
 /** D5: per language, the fields that are worded differently. Email and phone are the same in every language. */
 export type ContactTranslation = Partial<Record<TranslatableField, string>>;
 /** What `update` takes. Only these keys are read; anything else in the object is ignored. */
@@ -180,7 +173,8 @@ export interface ContactHistoryEntry {
   translations: Record<string, ContactTranslation>;
   basedInIndia: boolean | null;
 }
-export interface ContactSource {
+/** 20's `contactSource`: the shared read side (`current`) plus the management calls. */
+export interface ContactSource extends ContactReader {
   /** The published contact in `language` (D5; the default language when not offered). Never empty: the fallback otherwise. */
   current(language?: string | null): Promise<Readonly<Contact>>;
   update(actor: string | { id: string; type?: ActorType }, input: ContactInput, ctx?: RequestContext): Promise<UpdateResult>;

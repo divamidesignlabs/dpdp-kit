@@ -234,6 +234,7 @@ test("T07 every event carries the canonical fields, the base type and a category
     assert.ok(Object.values(FLOWS).includes(r.eventType));
   }
   assert.equal(s.records()[0].subjectId, null, "subjectId only when the account exists");
+  assert.deepEqual([s.records()[1].actorId, s.records()[1].subjectId], ["u1", "u1"], "after a correct password the proved account is the actor (06)");
   await assert.rejects(s.attempts.record(s.anon(), { flow: "signin", outcome: "failure", channel: "web" }), { code: "invalid_attempt" });
   await assert.rejects(s.attempts.record(s.anon(), { flow: "login", outcome: "failure", category: "bad_credential", channel: "web" }), { code: "invalid_attempt" });
 });

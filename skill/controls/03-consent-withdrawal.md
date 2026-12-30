@@ -83,7 +83,7 @@ E examine, I interview (NIST SP 800-53A).
 | R04 | No feature flag or build setting can remove the withdraw route while consents exist | MUST | L1 | T04 |
 | R05 | A withdraw link in a message is signed, tied to the person and purpose, and expires | MUST | P1 | T05 |
 | R06 | An assisted withdrawal passes `identityVerifier`, records the actor and has the same effect as the in-app route; no other staff role may withdraw or grant for a person (see 07) | MUST | P1 | T06 |
-| R07 | For a child or guarded adult, the parent or guardian can withdraw: the one on the consent row (`guardianSubjectId`), or one that 32's `guardianVerifier` verifies now for this person (including consent the person gave herself). Recorded as the actor with `proxy: true` and, when verified, the guardian fields (see 32) | MUST | L1, L10 | T07 |
+| R07 | For a child or guarded adult, the parent or guardian can withdraw once 32's `guardianVerifier` verifies her now for this person (including consent the person gave herself). Being named on the consent row (`guardianSubjectId`) is not enough: a guardian whose status has ended (a revoked order) is refused. Recorded as the actor with `proxy: true` and the guardian fields (see 32) | MUST | L1, L10 | T07 |
 | R08 | Withdrawals from a registered Consent Manager are accepted as in 02 D7 (see 02) | MUST | L9 | T08 |
 
 ### 5.2 Record
@@ -130,7 +130,7 @@ The `withdrawn` record has every field of 02 §6. The person chooses only `purpo
 | `state` | Server | `withdrawn` |
 | `noticeVersion`, `noticeHash`, `language` | Server, from the grant being withdrawn | The notice that consent was given under. Copied field by field, never by spreading the grant |
 | `source`, `consentManagerId` | Server | `direct`, null; `consentManager` only through intake (R08) |
-| guardian fields | Server, from 32's `guardianVerifier` result | Copied when a verified guardian withdraws (R07), as 02 does on a grant; otherwise null, and a guardian named on the grant appears as `actorId` |
+| guardian fields | Server, from 32's `guardianVerifier` result | Copied when a verified guardian withdraws (R07), as 02 does on a grant; otherwise null |
 | `at` | Server, from `clockSource` | ISO-8601 UTC string |
 | `id`, `prevHash`, `rowHash` | `consentStore` | New values; never the grant's |
 
@@ -204,7 +204,7 @@ export async function postWithdraw(req, res) {
   }
 }
 // withdraw(): guard "consent:write" -> newest record per item (409 if not granted) -> actor check (self, guardian
-// on the grant or verified now by 32's guardianVerifier in ctx.guardian, staff with identity check) -> consentStore.appendAll(withdrawn rows) with auditRecorder.write(tx, { eventType:
+// verified now by 32's guardianVerifier in ctx.guardian, staff with identity check) -> consentStore.appendAll(withdrawn rows) with auditRecorder.write(tx, { eventType:
 // "consent.withdraw" }) and the tasks in the same transaction -> processorNotifier.stop, erasureQueue.request,
 // notifier.send after commit; open tasks retried by withdrawal.retryOpen(auditContext.forJob(...)).
 ```
@@ -233,7 +233,7 @@ Cases marked "unit" are implemented in `../utilities/withdrawal/withdrawal.test.
 | T04 | R04 | Turn every feature flag off and call the withdraw route | 200 or 201; the route is still listed | T, end to end |
 | T05 | R05 | Use a valid link; then one with a changed payload, a changed signature, another key's signature, and an expired one | Valid link withdraws; every other link 403 and nothing changes | T, unit |
 | T06 | R06 | Withdraw as staff without an identity check, with one for another person, with one for this person; as an HR role; with D6 off | Refused; refused; stored with the staff actor and `proxy: true`; refused by the guard; refused | T, unit |
-| T07 | R07 | The guardian on a child's consent row withdraws it; another adult tries; a guardian verified by 32 for person A withdraws A's consent, then tries B's with A's result; a proxy with no guardian result tries | Stored with the guardian as actor, `proxy: true` and, when verified, the guardian fields; the other adult, the B attempt and the plain proxy are refused | T, unit |
+| T07 | R07 | The guardian named on a child's consent row withdraws with no current guardian result, then with one; another adult tries; a guardian verified by 32 for person A withdraws A's consent, then tries B's with A's result; a proxy with no guardian result tries | The named guardian without a result is refused and nothing changes; with it, stored with the guardian as actor, `proxy: true` and the guardian fields; the other adult, the B attempt and the plain proxy are refused | T, unit |
 | T08 | R08 | Send a withdrawal from a registered Consent Manager | A `withdrawn` record with `source: consentManager` and the manager's id | T, end to end |
 | T09 | R09 | Withdraw a granted item, then read both records and run `verifyChain` | A new record; the `granted` one byte-for-byte unchanged; new id and hashes linked to it; `at` from the clock; chain valid | T, unit |
 | T10 | R10 | Withdraw an item that is denied, never given, already withdrawn; "withdraw all" with nothing granted | 409 each time; no record, no audit event, no task | T, unit |

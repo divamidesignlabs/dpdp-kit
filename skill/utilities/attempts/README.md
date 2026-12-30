@@ -35,8 +35,10 @@ Lock and unlock records (R04) are 12's: `authThrottle.signin` writes `auth.lock`
 and `authThrottle.unlock` writes `auth.unlock` (actor: the staff member, after `account:unlock`).
 
 **Actor.** A failure keeps the session's actor: `anonymous` on a public sign-in, recovery or token-refresh route, and
-on a `rate_limited` refusal there (13 allows it), the signed-in person for `mfa` / `stepup` / `refresh`. The account
-an attacker typed is `subjectId`, never the actor, because nothing proved who was typing. A failure with no session
+on a `rate_limited` refusal there (13 allows it), the signed-in person for `mfa` / `stepup` / `refresh`. A
+second-factor or step-up failure after a correct password names the account the password proved (06 passes it as the
+`ctx` actor), never `anonymous`. The account an attacker typed is `subjectId`, never the actor, because nothing proved
+who was typing. A failure with no session
 on a flow where 13 does not allow `anonymous` (a step-up with no session) is `system` / `unattributed`, which 13
 alerts on. A success names the account (`actorType` `user`, or `staff` when you say so).
 

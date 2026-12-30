@@ -61,7 +61,10 @@ Use this when asked "how DPDP compliant is this", "which controls exist", or bef
 4. Grade the evidence for each Verify item (v2: each T-case in section 9), and say which level you reached:
    - **E1 code**: the code or config that does it exists, and you read it.
    - **E2 test**: an automated test or CI job checks it.
-   - **E3 run**: you saw the test or job pass, or ran it.
+   - **E3 run**: you saw the test or job pass, or ran it. 37's gate writes `compliance-evidence.json` (`utilities/compliance/`;
+     default folder `dpdp-kit-scans/`, kept as a CI artefact): a T-case it lists as `pass` with `evidence: "E3"`, from
+     the latest run on the main branch, counts as E3 without running it again. Check the commit and date; an older file
+     or another branch is E2 at most.
    - **Not static**: the item needs a running system or a person (for example "move the clock"). Mark it as
      not run; it does not lower the status.
 5. Set a status for each control:
@@ -92,11 +95,12 @@ For large repos, assess in groups (01–05, 06–12, 13–18, 19–24, 25–32, 
 
 `utilities/` holds working code for controls whose rules are easy to get subtly wrong, with tests named by T-ID.
 Index and rules: `utilities/README.md`. Current utilities: `notice/` (01), `consent/` (02), `withdrawal/` (03),
-`purpose/` (04), `minimise/` (05), `access/` (07), `session/` (09), `webguard/` (10), `ratelimit/` (12), `audit/`
-(13), `attempts/` (14), `erasure/` (17), `corrections/` (18), `export/` (19), `secrets/` (26), `registers/` (27),
-`masking/` (28), `breach/` (30), `requests/` (31) and `guardian/` (32). Utilities call each other only through
-bindings and work together with their default options (`utilities/integration.test.mjs` wires all twenty and must
-pass). A utility is a reference for
+`purpose/` (04), `minimise/` (05), `mfa/` (06), `access/` (07), `ids/` (08), `session/` (09), `webguard/` (10),
+`tokens/` (11), `ratelimit/` (12), `audit/` (13), `attempts/` (14), `logretention/` (15), `siem/` (16), `erasure/`
+(17), `corrections/` (18), `export/` (19), `contact/` (20), `secrets/` (26), `registers/` (27), `masking/` (28),
+`captcha/` (29), `breach/` (30), `requests/` (31), `guardian/` (32), `compliance/` (37) and `aadhaar/` (39).
+Utilities call each other only through bindings and work together with their default options
+(`utilities/integration.test.mjs` wires all twenty-nine and must pass). A utility is a reference for
 the control, not a replacement for it: the control file stays the source of the duties.
 
 ## Master checklist
@@ -122,21 +126,21 @@ load it by default; read only the section you need when the user asks a legal or
 | 03 | `03-consent-withdrawal.md` | withdraw or revoke consent, stopping processing and processors after withdrawal (v2; utility `utilities/withdrawal/`) | Feature |
 | 04 | `04-enforce-purpose-restriction.md` | using data for a new purpose; notifications, reminders, SMS/email/push sends; marketing, analytics, sharing; legitimate-use grounds (v2; utility `utilities/purpose/`) | Feature |
 | 05 | `05-remove-unnecessary-fields.md` | new form fields (sign-up, profile, booking), DTOs, API responses, exports, outbound payloads, field-level encryption (v2; utility `utilities/minimise/`) | Feature |
-| 06 | `06-integrate-sso-mfa.md` | sign-up and login, passwords, SSO/IdP, OTP, second factor, step-up, account recovery, account linking | Feature |
+| 06 | `06-integrate-sso-mfa.md` | sign-up and login, passwords, SSO/IdP, OTP, second factor, step-up, account recovery, account linking (v2; utility `utilities/mfa/`) | Feature |
 | 07 | `07-implement-role-based-access.md` | roles, permissions, guards, list/search scoping, staff access to records (v2; utility `utilities/access/`) | Feature |
-| 08 | `08-unique-ids-only.md` | user/actor identifiers, shared or service accounts, IDs in URLs, logs and tokens | Feature |
+| 08 | `08-unique-ids-only.md` | user/actor identifiers, shared or service accounts, IDs in URLs, logs and tokens, log redaction (v2; utility `utilities/ids/`) | Feature |
 | 09 | `09-auto-logout-control.md` | session timeout, idle logout, logout, session cookies (v2; utility `utilities/session/`) | Feature |
 | 10 | `10-sqli-xss-protection.md` | queries, rendering user content, HTML/URL output, CSP, CSRF, CSV exports (v2; utility `utilities/webguard/`) | Feature |
-| 11 | `11-oauth2-token-protection.md` | OAuth2/OIDC flows, JWT issue and verify, refresh tokens, token storage | Feature |
+| 11 | `11-oauth2-token-protection.md` | OAuth2/OIDC flows, JWT issue and verify, refresh tokens, token storage (v2; utility `utilities/tokens/`) | Feature |
 | 12 | `12-enable-rate-limits.md` | rate limits, lockout, throttling, OTP limits, CAPTCHA triggers (v2; utility `utilities/ratelimit/`) | Feature |
 | 13 | `13-enable-crud-logs.md` | audit trail of create/read/update/delete on personal data, log fields (v2; utility `utilities/audit/`) | Feature |
 | 14 | `14-track-failed-attempts.md` | failed logins, failed OTP or permission checks, attempt records (v2; utility `utilities/attempts/`) | Feature |
-| 15 | `15-retain-logs-12-months.md` | log retention, archive, expiry jobs, log location, clock sync | Infra |
-| 16 | `16-forward-logs-to-siem.md` | log shipping, central log store, SIEM, detection alerts | Infra |
+| 15 | `15-retain-logs-12-months.md` | log retention, archive, expiry jobs, log location, clock sync, log integrity (v2; utility `utilities/logretention/`) | Infra |
+| 16 | `16-forward-logs-to-siem.md` | log shipping, central log store, SIEM, detection alerts (v2; utility `utilities/siem/`) | Infra |
 | 17 | `17-enable-delete-pipeline.md` | erasure, account deletion, retention schedules, the one-year minimum, inactivity erasure, backups (v2; utility `utilities/erasure/`) | Feature |
 | 18 | `18-allow-user-corrections.md` | users editing their own data, correction or completion requests (v2; utility `utilities/corrections/`) | Feature |
 | 19 | `19-downloadable-data.md` | "download my data", access requests, summary of data and sharing (v2; utility `utilities/export/`) | Feature |
-| 20 | `20-show-dpo-details.md` | DPO or contact display, contact in rights responses | Feature |
+| 20 | `20-show-dpo-details.md` | DPO or contact display, contact in rights responses (v2; utility `utilities/contact/`) | Feature |
 | 21 | `21-secure-sdlc.md` | CI pipelines, branch protection, PR template, pre-commit hooks | Process |
 | 22 | `22-enable-sast.md` | SAST tools and scan gates | Process |
 | 23 | `23-app-vulnerability-scans.md` | dependency/SCA, container and DAST scans, SBOM, scan schedule | Process |
@@ -145,7 +149,7 @@ load it by default; read only the section you need when the user asks a legal or
 | 26 | `26-store-secrets-securely.md` | API keys, passwords, env files, CI credentials, signing keys, secret stores (v2; utility `utilities/secrets/`) | Infra |
 | 27 | `27-document-data-flows.md` | new store, integration, SDK, SMS/email/push vendor, processor or recipient; transfers outside India (v2; utility `utilities/registers/`) | Process |
 | 28 | `28-mask-pii-non-prod.md` | seeding or refreshing dev/QA/UAT data, prod copies, test fixtures (v2; utility `utilities/masking/`) | Process |
-| 29 | `29-add-captcha.md` | CAPTCHA on login, OTP, sign-up, public forms | Feature |
+| 29 | `29-add-captcha.md` | CAPTCHA on login, OTP, sign-up, public forms (v2; utility `utilities/captcha/`) | Feature |
 | 30 | `30-notify-breach.md` | breach notices to affected users, incident affected-set queries (v2; utility `utilities/breach/`) | Feature |
 | 31 | `31-rights-grievance-desk.md` | rights request intake, grievances, nomination, deadlines, acknowledgements (v2; utility `utilities/requests/`) | Feature |
 | 32 | `32-children-and-guardians.md` | users under 18, dependants, age checks, parental consent, guardian of a person with disability, ads or tracking for minors (v2; utility `utilities/guardian/`) | Feature |
@@ -153,9 +157,9 @@ load it by default; read only the section you need when the user asks a legal or
 | 34 | `34-exemptions-and-regulator-tracking.md` | s.17 exemptions, new MeitY or Board notifications, SDF status, Board orders and undertakings, IT Act s.43A / SPDI until May 2027 | Process |
 | 35 | `35-significant-data-fiduciary.md` | the client is notified as an SDF: DPO in India, independent audit, yearly DPIA, algorithm review, localisation | Process |
 | 36 | `36-incident-response-cert-in.md` | incident runbook, CERT-In 6-hour report, processor breach clauses, evidence hold, forensics, incident drills | Process |
-| 37 | `37-compliance-tests-in-ci.md` | automated tests for consent, withdrawal, erasure and access flows | Feature |
+| 37 | `37-compliance-tests-in-ci.md` | automated tests for consent, withdrawal, erasure and access flows, the CI compliance gate and its evidence file (v2; utility `utilities/compliance/`) | Feature |
 | 38 | `38-consent-manager-operator.md` | the product is itself a Consent Manager: registration, First Schedule duties | Process |
-| 39 | `39-aadhaar-handling.md` | Aadhaar numbers, e-KYC, Aadhaar document uploads, masking | Feature |
+| 39 | `39-aadhaar-handling.md` | Aadhaar numbers, e-KYC, Aadhaar document uploads, masking (v2; utility `utilities/aadhaar/`) | Feature |
 | 40 | `40-insurance-irdai.md` | insurer or insurance intermediary clients: IRDAI cyber and record rules | Process |
 | 41 | `41-health-sebi-telecom.md` | health, SEBI-regulated or telecom clients: sector consent, retention, localisation | Process |
 | 42 | `42-encrypt-cloud-storage.md` | cloud volumes, buckets, file shares, queues; key service, key rotation | Infra |

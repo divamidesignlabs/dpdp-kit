@@ -14,7 +14,7 @@ number; the other control writes "see NN" and does not restate it.
 | Data minimisation, field allow-lists and unknown-field handling, field-level encryption of high-risk fields | 05 | 07, 08, 19, 28 |
 | Authentication: passwords, MFA, step-up, account recovery, account linking (issuer+subject), session ID renewal at login | 06 | 09, 11, 12 |
 | Authorisation: deny by default, object and query scoping, **object-level** denials answered with the same 404 as missing (function-level denials are 403), least-privilege database accounts, self vs on-behalf access | 07 | 08, 10, 19 |
-| Identifiers: one ID per actor, no shared human accounts, opaque IDs in URLs, logs and tokens; audit records about erased people | 08 | 07, 11, 13 |
+| Identifiers: one ID per actor, no shared human accounts, opaque IDs in URLs, logs and tokens; audit records about erased people; the kit's one `redactionFilter` | 08 | 07, 11, 13, 14, 15, 16, 39 |
 | Session lifetime: idle and absolute timeouts, logout, cookie flags | 09 | 06, 11 |
 | Injection, XSS, CSRF, CSP, CSV/formula injection, request body limits | 10 | 09, 11, 12, 19 |
 | OAuth/OIDC client flow (PKCE, state, redirects), token format, lifetime, storage, claims in tokens the product issues | 11 | 06, 08, 09, 26 |
@@ -87,14 +87,17 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `recipientRegister` | Register: processors and other fiduciaries that receive data: what, why, country, contract with security clauses. Owner 27 |
 | `disclosureLog` | Runtime: one row per actual disclosure of a person's data to a recipient (subjectId, recipientId, purposeId, data classes, at, `lawfulRequest` flag for s.11(2), `suppressed` flag for r.23(2)). Written by the purpose check at sharing time (04's `createDisclosureLog`, fed by `purposeCheck.disclose`); read by 18 (which recipients to tell of a correction), 19 and 30 (a suppressed row holds a breach notice). One row shape for both: `DisclosureRow` in `utilities/shared-bindings.d.mts`, with `dataClasses` |
 | `subjectProfile` | Runtime: per-person attributes the controls need: `preferredLanguage` (01); `isChild` (a boolean on every profile: 04 and 32 refuse an unknown value, 30 tells the guardian on file too), `adultOn` (the 18th birthday, never the date of birth), `guardedAdult`, `guardianSubjectId` (32); `registeredChannels` (the channels the person registered, primary first; 30) |
-| `retentionSchedule` | Register: retention per data class (owner 17) and per log type (owner 15): legal minimum, ceiling, owner |
+| `retentionSchedule` | Register: retention per data class (owner 17) and per log type (owner 15): legal minimum, ceiling, owner. One file: rows with `classId` are 17's (`createRetentionSchedule` reads only those), rows with `logType` are 15's (`loadLogPlan` reads those) |
 | `erasureQueue` | Hand-over to 17: an erasure job per subject, data class and trigger. 17 applies holds and the r.8(3) minimum, and closes the 31 row a job carries |
 | `legalHoldRegister` | Runtime: holds per subject and ONE data class that block erasure, with reason and end date (owner 17) |
 | `processingLog` | When a person's data class was last processed, other than the r.8(3) retention itself: the start of the r.8(3) year (owner 17, D8). Can be read from the audit trail with 17's `processingLogFromAudit`, from events that carry `dataClasses` (see "Processing events" below) |
-| `storeErasers` | One restrict / erase / holds helper per store in `dataInventory`, database stores first (owner 17) |
+| `storeErasers` | One restrict / erase / holds helper per store in `dataInventory`, database stores first (owner 17); 08's `createIdentityEraser` and 39's `storeEraser` are entries |
+| `erasureLedger` | Append-only record of each erasure per store, kept outside the backed-up database, at least as long as the longest backup; 17 writes it and replays from it after a restore (owner 17; DB-15's `erasureReplayLog` is this ledger) |
 | `requestRegister` | Runtime: one row per rights request or grievance (owner 31) |
 | `nominationStore` | Runtime: nominees per person and the reviewed proof of death or incapacity (owner 31, s.14) |
-| `contactSource` | The one source of the DPO or contact details (owner 20) |
+| `contactSource` | The one source of the DPO or contact details, per language (owner 20). Its read side is typed once as `ContactSource` (and `Contact`) in `utilities/shared-bindings.d.mts` |
+| `contactDisplayPages` | The pages that show the contact block beside the rights-desk link, signed in or not (owner 20) |
+| `rightsResponseTemplates` | The templates of every rights and grievance reply; each renders `contactSource.current()` when the reply is built (owner 20) |
 | `identityVerifier` | Re-checks who is asking before a rights action or sensitive change, at a named strength (owner 31 for the levels) |
 | `correctionFieldRules` | Register: per correctable field, its route (direct or review), validation, reviewers, evidence and key ID; covers every `dataInventory` field (owner 18) |
 | `correctionStore` | Runtime: corrected values in every inventory copy, pending reviews, append-only encrypted history, propagation results (owner 18) |
@@ -110,7 +113,7 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `maskingTool` | The masking job that runs inside production (SQL, PostgreSQL Anonymizer, a tool, or 28's masker) (owner 28) |
 | `seedDataSource` | Factories that produce synthetic seed data with the D5 values (owner 28) |
 | `refreshProcedure` | The documented refresh: snapshot, mask, delete the unmasked copy, move, re-encrypt, scan, record (owner 28) |
-| `piiScanner` | Scans fixtures, seeds and non-prod copies for real-looking personal data; hits carry kind and position, never the value (owner 28) |
+| `piiScanner` | Scans fixtures, seeds and non-prod copies for real-looking personal data; hits carry kind and position, never the value (owner 28; 37 and 39 use it). Typed once as `PiiScanner` in `utilities/shared-bindings.d.mts`; 28's `{ scanText }` fits |
 | `storeScanners` | One query per store in `dataInventory` that finds the people with data in given classes and a time window (owner 30) |
 | `breachTemplates` | Register: the approved, versioned breach notice templates per language (owner 30) |
 | `auditLogReader` | Reads 13's records to narrow a breach's affected set; only narrows, never adds (owner 30) |
@@ -124,12 +127,24 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `sessionGuard` | Checks the presented session on every authenticated request: idle and absolute limits, user-initiated activity only (owner 09) |
 | `timeoutConfig` | Idle and absolute timeouts per tier (`user`, `staff`) and the warning lead time; validated at start-up (owner 09) |
 | `tokenIssuer` / `tokenValidator` | Issue and verify tokens the product issues (owner 11) |
+| `authPolicy` | The validated sign-in route inventory and 06's decisions: who needs MFA, allowed factors, step-up actions, identity providers (owner 06) |
+| `secondFactorService` | The second step after the password, step-up, factor enrolment and recovery, password rules and reset links, federated sign-in (owner 06; `createMfa` in `utilities/mfa/`) |
+| `credentialStore` | Host: `isBreached(password)` (a throw refuses with 503) and `setPasswordHash(accountId, hash)` (06) |
+| `webauthnVerifier` | Host, over a WebAuthn library: verifies passkey assertions and registrations (06) |
+| `identityProviderClient` | Host: `jwks(issuer)`, the identity provider's keys, cached from discovery (06) |
+| `actorRegistry` | One opaque ID per actor (user, staff, service); login names, contacts and business codes held only as 14's keyed hash; break-glass check-out; inactive-account sweep (owner 08) |
+| `identifierIssuer` | Issues actor IDs and claims identifiers for them: 08's `actorRegistry` (`register`, `changeIdentifier`) (owner 08) |
+| `identityMappingStore` | Public IDs for internal keys, per-recipient IDs, and the guarded `whoIs` lookup (owner 08) |
 | `secretStore` | Vault or secret manager, including signing and hashing keys (owner 26) |
 | `secretInventory` | Register: every secret's name, store, owner, consumers, purpose, kind, minimum bytes, encoding and rotation period; never values (owner 26) |
 | `rateLimiter` | Counters, limits and locks (owner 12). One object, typed once as `RateLimiter` in `utilities/shared-bindings.d.mts`; other controls use only `consume` |
 | `clientAddressResolver` | The real client address behind trusted proxies, and its counting bucket (IPv4 address or IPv6 /64) (owner 12) |
 | `identifierHasher` | Normalises a typed identifier (NFKC, trim, lowercase) and returns a keyed HMAC, key from `secretStore` (owner 14; 08 and 12 use it) |
+| `attempts` | 14's recorder: `record(ctx, attempt, { tx? })` for sign-in, second-factor, step-up, recovery and identity-check attempts (owner 14; 06 and the sign-in route call it) |
+| `eventBuffer` | 14's durable spool for attempt records while the audit store is down, replayed in order (owner 14) |
 | `captchaVerifier` | Server-side CAPTCHA token check (owner 29) |
+| `captchaPolicy` | Which endpoints need CAPTCHA and when: 12's policy table (`captcha: "always" \| "after" \| "never"`) (owner 12; 29 holds no endpoint list) |
+| `captchaWidget` | The front-end CAPTCHA widget, configured from `captchaVerifier.widget(action)` (owner 29) |
 | `csrfGuard` | Origin and synchroniser-token check for cookie-session routes; records refusals (owner 10) |
 | `securityHeaders` | Response headers: strict CSP with a nonce, `nosniff`, safe downloads (owner 10) |
 | `htmlSanitizer` | The project's HTML sanitiser for user rich text (DOMPurify, sanitize-html, bleach); checked at start-up by 10 |
@@ -137,7 +152,10 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `auditRecorder` | Writes audit events with the canonical fields; fills `eventId` and `at` itself (owner 13) |
 | `auditContext` | Builds the actor part of an audit event (`actorId`, `actorType`, `requestId`, `sourceAddress`) from the server session, `clientAddressResolver` and the server's request ID; carries it into jobs and queues (owner 13) |
 | `eventLogger` | Application security-event logger |
-| `redactionFilter` | Removes secrets and personal data from logs, errors and outbound payloads |
+| `redactionFilter` | Removes secrets and personal data from logs, errors and outbound payloads (owner 08: `createRedactionFilter` is the kit's one filter; 13, 14, 15 and 16 take it) |
+| `logInventory` | Register: every log store with its content, owner, location, kind, retention period and disposal method (owner 15) |
+| `logShipper` | Ships 13's records and the alert stream from a durable outbox to the SIEM, at least once (owner 16; `createSiemShipper`) |
+| `siemStore` | The transport to the SIEM collector: `send(batch)` (owner 16) |
 | `alertSink` | Where alerts go (on-call, SIEM, chat) |
 | `clockSource` | Trusted, synchronised time |
 | `ciSystem` | The CI the project already uses |
@@ -145,7 +163,10 @@ Use these exact names. A control may add its own bindings, but must not rename t
 | `sectorRuleRegister` | Register: each sector instrument that applies, its version, duties and the control that meets each (owner 41; 40 uses it) |
 | `cloudAccounts` | The cloud accounts, subscriptions or projects the product runs in, per environment |
 | `iacRepo` | The infrastructure-as-code repository or folder (owner 52) |
-| `securityGate` | The required CI status check that blocks merge on failed security jobs (owner 21; 22 and 23 feed it) |
+| `securityGate` | The required CI status check that blocks merge on failed security jobs (owner 21; 22, 23 and 37 feed it) |
+| `complianceTestSuite` | The host's flow tests for the gated controls (02, 03, 13, 17, 19 by default), named by T-ID and run by 37's gate (owner 37) |
+| `testAccounts` | Synthetic accounts the compliance tests use; never a real person's (owner 37) |
+| `aadhaarVault` | The separate store for Aadhaar numbers where storage is permitted, sealed by 05's `fieldCipher`; other tables hold only its reference or the last four digits (owner 39) |
 
 ## Standard calls in patterns
 
@@ -157,7 +178,10 @@ Use these exact signatures so the same call reads the same everywhere:
   null when there is no usable one (never a shared "unknown"); `.bucket(req)` returns that address, or its IPv6 /64
   (owner 12). 13's `auditContext` takes the same resolver, so records and counters see one address.
 - `redactionFilter.text(string)` returns the string, and `redactionFilter.clean(object)` a copy of the object, with
-  secrets and personal data removed.
+  secrets and personal data removed (owner 08). 08's `createRedactionFilter({ secretStore })` masks emails,
+  Aadhaar-shaped numbers (`[aadhaar]`, before the phone rule), phone numbers and 26's loaded secrets, and in objects
+  the personal field names and keys starting `aadhaar`; 39's `withAadhaarRedaction(filter)` adds biometric keys. Pass
+  the same object to 13, 14, 15 and 16.
 - `authorizationGuard.require(actorId, permission, subjectId?, ctx?)` throws (403 function-level, 404 object-level, 401
   no actor); `.allows(actorId, permission, subjectId?, ctx?)` returns a boolean. `permission` is `"resource:action"`;
   `ctx` is `{ requestId?, sourceAddress?, resourceId?, purposeId? }`. `.findInScope(actorId, permission, id, { findOne,
@@ -173,7 +197,9 @@ Use these exact signatures so the same call reads the same everywhere:
   `roleAdmin` passes the admin as `ctx`; a store that takes only `(actorId)` still fits. Also `.create({ actorId,
   actorType }, ctx?, { onCreated? }?)` after sign-in (a new ID every time; `onCreated(tx, session)` runs inside its
   transaction, where 14 writes the one `auth.signin`; 09 writes none), `.setCsrfToken(sessionId, token, ctx?)` (10's
-  token, kept on the session row and returned by `check` as `csrfToken`), `.forRefresh(sessionId, { lifetimeSeconds }, ctx?)` for 11 before every refresh,
+  token, kept on the session row and returned by `check` as `csrfToken`), `.forRefresh(sessionId, { lifetimeSeconds }, ctx?)` for 11 before every refresh (a refresh is not
+  activity: 11's `refresh(token, { active: true })`, sent only when the person used the app since the last refresh,
+  first calls `sessionGuard.check(sessionId, { userInitiated: true })`; a background refresh never resets the idle timer),
   `.logout(sessionId, ctx?)` (ends only the presented session; returns the clearing headers and a fixed redirect),
   `.list(actorId, { currentSessionId? })` and `.endSession(ctx, sessionRef)` (the owner, or staff with
   `session:terminate`) (owner 09).
@@ -268,8 +294,11 @@ Use these exact signatures so the same call reads the same everywhere:
   instance (owner 12).
 - `notifier.send(subjectId, templateId, data, { channels? })`. It may return `{ status?, ok?, ref? }`: a throw, `ok:
   false` or `status: "failed"` is a failed send (30 records it and tries the next channel).
-- `contactSource.current()` returns `{ role, name, email, phone?, address?, isDpo }`; `email` is required, and every
-  copy (notice, acknowledgement, reply, export) takes only these fields (owner 20). **Migrating from batch 1:** a host
+- `contactSource.current(language?)` returns `{ role, name, email, phone?, address?, isDpo }`; `email` is required, and every
+  copy (notice, acknowledgement, reply, export) takes only these fields (owner 20). In a D5 language the role, name
+  and address are that language's; 01 asks once per notice language. 20's `contactSource` also has
+  `.update(actor, input, ctx?)` (`contact:manage`; one `config.change`, `resourceType: "contact"`; `republish:
+  ["notice"]` after a saved change) and `.history(actor, ctx?)` (`contact:manage`). **Migrating from batch 1:** a host
   that bound a `{ name, email }` contact for 01 or 02 adds `role` and `isDpo` (and `phone`/`address` if published);
   tests that compared the old object compare the full shape.
 - `noticeRegistry.current(language)` and `.get(version, language)` return `{ version, hash, language, publishedAt,
@@ -296,7 +325,30 @@ Use these exact signatures so the same call reads the same everywhere:
 - `identifierHasher.hash(typedIdentifier)`. One object is passed to 12 (which counts on `id:<hash>`) and 14 (which
   records `identifierHash`), so counters and records match; 12 never keys on the raw identifier (owner 14).
 - `captchaVerifier.verify(token, action, ip?)` returns true on a pass and false on a failed check, and throws an error
-  with status 503 when the provider cannot be reached, so 12 can apply its D7 outage rule (owner 29).
+  with status 503 when the provider cannot be reached, so 12 can apply its D7 outage rule (owner 29). 29's
+  `createCaptchaVerifier` is that verifier; `.widget(action)` returns `{ provider, siteKey, scriptSrc, action }` for
+  the form (never the secret).
+- `secondFactorService` (06's `createMfa`): `.afterPassword(ctx, { route, accountId, identifierHash, priorFailures,
+  channel? })` once 12's `authThrottle.signin` returned 200: a 09 session (200) or a single-use challenge (202);
+  `.complete(ctx, { challenge, method, code? | credentialId?, assertion? })` creates the 09 session;
+  `.requireStepUp(session, action)` throws 401 `step_up_required` unless the session passed a second factor within
+  D7's minutes (`.beginStepUp` / `.completeStepUp`). `mfa.identityVerifier` is the conventions `identityVerifier` for
+  strength `step-up` (pass it to 19 and 31); other strengths go to the host's own. A second-factor or step-up failure
+  after a correct password is recorded with the account the password proved as the actor (owner 06).
+- `tokenIssuer.issue(sessionId, { clientId, audience, scope }, ctx)`, `.refresh(refreshToken, { clientId, active? },
+  ctx)` (09's `forRefresh` before every rotation; a used token presented again revokes the family, `token.reuse`),
+  `.revoke(refreshToken, ctx)` (ends the 09 session); `tokenValidator.fromRequest(req)` reads only `Authorization:
+  Bearer` and returns `{ actorId, actorType, ... }` (owner 11).
+- `actorRegistry.register(ctx, input)` issues an opaque actor ID; `identityMappingStore.publicIdFor(namespace, key)`,
+  `.recipientIdFor(recipientId, subjectId)`, `.whoIs(ctx, namespace, id)` (`identity:lookup`, one `data.read`) (owner 08).
+- `piiScanner.scanText(text)` returns `[{ kind, line, column }]`, never the value (owner 28).
+- `logIntegrity.seal(batch)` stores a signed, chained manifest of an exported `LogBatch` (`utilities/shared-bindings.d.mts`);
+  `.shipped({ logType, store, digest })` is true once the central store holds that batch; `logExpiryJob.run({ dryRun? })`
+  daily, skipping entries under a 17 hold, one disposal record per store per run (owner 15).
+- `siemStore.send(batch)` returns `{ acknowledged, ref? }`; the shipper deletes outbox entries only on `acknowledged:
+  true`. `createAlertForwarder({ alertSink, outbox, clockSource }, { source })` returns an `alertSink` that calls yours
+  and queues the alert for the SIEM without waiting: pass it as `alertSink` to every utility, with its outbox on its
+  own connection (owner 16).
 - `csrfGuard.issue(session, { rotate? }?)` returns the session's token (09 stores it: `sessionStore.setCsrfToken`);
   `.verify(req, session, ctx)` resolves for safe methods and good requests, otherwise records `authz.denied`
   (`failureCategory` `csrf_...`) and throws 403. With no session (`null` or `undefined`) the origin is checked alone
@@ -332,7 +384,8 @@ use 07's finer categories, which refine `forbidden`: `no_permission`, `out_of_sc
 `DENIAL_CATEGORIES`: `unclassified_flow`, `reason_missing`, `reason_not_permitted`, `class_outside_purpose`,
 `ground_undecided`, `ground_basis_missing`, `not_a_disclosure`, `recipient_not_allowed`, `recipient_contract_undecided`, `recipient_class`,
 `no_permission`, `no_consent`, `objected`, `child_restricted`, `check_error`. A breach notice that could not be
-delivered on a channel (`breach.notice.sent`, outcome `failure`) is `delivery_failed` (30).
+delivered on a channel (`breach.notice.sent`, outcome `failure`) is `delivery_failed` (30); so is 16's
+`log.pipeline.gap` record when the SIEM could not be reached past the gap limit.
 
 **Alert names (batch 3).** Raised through `alertSink.raise(name, details)`; thresholds and routing: see 16.
 - 09: `session-store-unavailable`, `session-timeout-provisional`.
@@ -350,8 +403,32 @@ delivered on a channel (`breach.notice.sent`, outcome `failure`) is `delivery_fa
   `breach-guardian-missing`, `breach-notice-held`, `breach-narrowing-failed`, `breach-scope-unresolved`.
 - 32: `child-profile-in-adults-only-mode`.
 
+**Alert names (batch 5).**
+- 06: `mfa-provisional`, `mfa-notice-failed`, `mfa-audit-failed`, `mfa-step-up-unrecorded`.
+- 08: `ids-store-unavailable`, `ids-session-end-failed`, `service-identity-interactive-signin`, `break-glass-signin`,
+  `break-glass-checkout`.
+- 11: `token-jwks-unavailable`, `token-verifier-private-key`.
+- 14: as batch 3 (`attempt-buffer-not-durable` when `eventBuffer` is not durable).
+- 15: `log-retention-provisional`, `log-expiry-blocked`, `log-expiry-failed`, `log-expiry-leftover`,
+  `log-expiry-hold-check-failed`, `log-integrity-failed`, `log-config-changed`, `log-clock-drift`,
+  `log-clock-drift-provisional`, `log-storage-high`, `log-review-due`.
+- 16: `siem-buffer-high`, `siem-buffer-full`, `siem-delivery-failed`, `siem-record-dropped`,
+  `siem-record-dead-lettered`, `siem-forwarding-disabled`, `siem-sender-refused`, `siem-batch-forged`,
+  `siem-redaction-hit`, `siem-clock-drift`, `siem-drift-limit-provisional`, `siem-source-silent`, `siem-detection`,
+  `siem-rule-owner-missing`.
+- 17: `erasure-needs-decision`, `erasure-step-failed`, `erasure-ledger-failed`, `erasure-request-update-failed`,
+  `erasure-abnormal-count`, `erasure-replay-failed`.
+- 20: `contact-provisional`.
+- 28: as batch 4 (`nonprod-refresh-scan-failed` also when `runRefresh` cannot discard a failed output).
+- 29: `captcha-provider-unreachable`, `captcha-store-unavailable`, `captcha-provisional`, `captcha-disabled`.
+- 39: `aadhaar-basis-undecided`, `aadhaar-vault-key-unconfirmed`, `aadhaar-vault-row-unrecorded`.
+
 **Notifier templates (batch 3).** `account-locked` (data `{ lockedUntil }`) and `account-unlocked` (12), sent to the
 account holder on a registered channel; each carries the recovery path.
+
+**Notifier templates (batch 5, 06).** `mfa-code` (`{ code }`, `channels: ["sms"]`), `mfa-factor-changed` (`{ kind,
+change }`), `password-changed` (`{}`), `password-reset` (`{ resetToken, expiresAt }`; the host builds the link from the
+token) and `identity-linked` (`{ issuer }`), sent to the account holder.
 
 **Permissions hosts add to 07's catalogue (batch 3).** Each with `event: null`, because the utility writes its own
 record: `account:unlock` (12, staff unlock), `rate-limit:configure` (12, limit changes), `session:terminate` (09,
@@ -365,6 +442,16 @@ and every 04 flow permission (04 writes the use record). A parent or guardian ne
 `guardianConsentGuard` grants her `consent:write` and `consent:read` on her own ward only, from
 `subjectProfile.guardianSubjectId` (and an approved order for a guarded adult). 28's refresh record is a `data.create`
 with `resourceType: "nonprod-refresh"` (no event type of its own).
+
+**Permissions hosts add to 07's catalogue (batch 5).** Each with `event: null`, because the utility writes its own
+record: `mfa:revoke` (06, `self: true`: the person revokes her own factor; staff for others), `mfa:reset` (06, support
+reset), `mfa:link` (06, staff pre-linking an identity), `identity:lookup` (08, the D7 role only), `logs:read` (15, the
+roles in each log type's `readers`), `logs:configure` and `legal-hold:manage` (15), `contact:manage` (20, the contact
+admin role) and `aadhaar:reveal` (39, a service role only).
+
+**Resource types (batch 5).** `mfa-factor`, `identity-link`, `account` (06, 08), `identity-mapping` (08),
+`refresh-token` (11), `log-store`, `log-record`, `log-retention`, `legal-hold` (15), `log-pipeline`, `logging` (16),
+`contact` (20), `config` (29's kill switch, `resourceId: "captcha"`), `aadhaar` (39).
 
 Retired names (do not use): `noticeStore`, `purposeCatalog`, `captchaGuard`, `keyStore`, `recipientRegistry`,
 `sharedWithSources`, `thirdPartyRecipients`, `personalDataSources`, `dataInventoryRegistry`, `piiFieldList`,
@@ -387,8 +474,10 @@ Fields:
 - `actorId: "anonymous"` with `actorType: "user"`: a request with no session on a route in 07's D3 public list, for a
   failed `auth.signin`, `auth.recovery` or `token.refresh` (a refresh token sent with no session), a refused sign-up
   (`data.create`, outcome `failure`), and any event with outcome `denied` and `failureCategory` `rate_limited` (12) or
-  `csrf_...` (10). It is not alerted and may carry `identifierHash`. A success names the real account; any other
-  write with no actor is `system` / `unattributed`.
+  `csrf_...` (10). It is not alerted and may carry `identifierHash`. A success names the real account; so does a
+  second-factor or step-up failure after a correct password (`auth.mfa` / `auth.stepup`, outcome `failure`): the
+  password proved the account, so 06 names it, never `anonymous`. Any other write with no actor is `system` /
+  `unattributed`.
 - `subjectId`: opaque, the person whose data it is.
 - `resourceType`, `resourceId`, `purposeId`, `requestId` and `sourceAddress`. Access-control records with no purpose
   of their own (denials, role changes) use the team's security-monitoring purpose (07's `securityPurposeId`), which

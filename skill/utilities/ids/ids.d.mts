@@ -70,6 +70,10 @@ export interface RedactionFilter {
 }
 /** 26's `createSecretStore(...)` fits: its `redact` removes the secrets it has loaded. */
 export interface SecretRedactor { redact<T>(text: T): T }
+/**
+ * The kit's one `redactionFilter`: `text` masks emails, Aadhaar-shaped numbers (`[aadhaar]`, 39) and phone numbers, and
+ * 26's loaded secrets; `clean` also replaces PERSONAL_FIELDS and keys starting "aadhaar", and Aadhaar-shaped number leaves.
+ */
 export declare function createRedactionFilter(deps?: { secretStore?: SecretRedactor }, options?: { fields?: readonly string[] }): RedactionFilter;
 
 // ---- Bindings -----------------------------------------------------------------------------------------------------

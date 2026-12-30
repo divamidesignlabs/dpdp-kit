@@ -136,9 +136,10 @@ export function assertNoAadhaar(value, options) {
 export function redactAadhaar(text) { return String(text).replace(SHAPE, REDACTED); }
 
 /**
- * R06: wraps the project's `redactionFilter` (08's `createRedactionFilter` fits) so it also masks Aadhaar numbers:
- * `text` masks them before the base filter runs; `clean` replaces keys starting "aadhaar" and biometric keys, and masks
- * numbers in every string and number leaf, then hands the copy to the base `clean`.
+ * R06: wraps the project's `redactionFilter`. 08's `createRedactionFilter` already masks Aadhaar numbers, keys starting
+ * "aadhaar" and number leaves; this adds biometric keys, and the same masking for a filter that is not 08's:
+ * `text` masks numbers before the base filter runs; `clean` replaces keys starting "aadhaar" and biometric keys, and
+ * masks numbers in every string and number leaf, then hands the copy to the base `clean`.
  */
 export function withAadhaarRedaction(redactionFilter) {
   if (typeof redactionFilter?.text !== "function" || typeof redactionFilter?.clean !== "function")

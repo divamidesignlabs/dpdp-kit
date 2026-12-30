@@ -371,6 +371,10 @@ test("T13 the contact is published in every D5 language with the same email and 
   assert.deepEqual(await s.contactSource.current("ta"), strip(DPO));
   assert.deepEqual(await s.contactSource.current(), strip(DPO));
   assert.ok(shapeOnly(hi));
+  const { noticeRegistry } = neighbours(s);                                                                 // 01 asks once per language variant
+  await noticeRegistry.publish("ed1", { en: NOTICE_TEXT, hi: NOTICE_TEXT }, s.ctx("ed1"));
+  assert.deepEqual((await noticeRegistry.current("hi")).document.contact, hi);
+  assert.deepEqual((await noticeRegistry.current("en")).document.contact, strip(DPO));
   assert.throws(() => setup({ options: { languages: ["en", "hi"] } }), /fallback/);                       // the fallback needs Hindi too
 });
 

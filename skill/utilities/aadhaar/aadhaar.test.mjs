@@ -219,11 +219,12 @@ test("T05 display shows at most the last 4 digits, and the masked form is not an
   assert.equal(scanText(`Aadhaar ${NUM}`)[0].kind, "aadhaar");
 });
 
-test("T06 logs, errors and payloads never carry the number: the real 08 filter wrapped, toHttp, and the payload check", async () => {
+test("T06 logs, errors and payloads never carry the number: the real 08 filter, wrapped for biometric keys, toHttp, and the payload check", async () => {
   const base = createRedactionFilter();
   const filter = withAadhaarRedaction(base);
   const spaced = `${NUM.slice(0, 4)} ${NUM.slice(4, 8)} ${NUM.slice(8)}`;
-  assert.ok(base.text(`kyc for ${NUM}`).includes(NUM), "08's filter alone leaves it (see Shared-file changes)");
+  assert.equal(base.text(`kyc for ${NUM}`), `kyc for ${REDACTED}`, "08's one filter masks the number itself");
+  assert.deepEqual(base.clean({ fingerprint: "x" }), { fingerprint: "x" }, "biometric keys are the wrapper's addition");
   for (const s of [NUM, spaced, NUM.replace(/(\d{4})(?=\d)/g, "$1-"), BAD]) assert.equal(filter.text(`kyc for ${s} done`), `kyc for ${REDACTED} done`);
   const cleaned = filter.clean({ aadhaarNumber: NUM, Aadhaar_No: "x", note: `n ${spaced}`, num: Number(NUM), email: "a@b.in", list: [NUM2] });
   assert.deepEqual(cleaned, { aadhaarNumber: "[redacted]", Aadhaar_No: "[redacted]", note: `n ${REDACTED}`, num: REDACTED, email: "[redacted]", list: [REDACTED] });

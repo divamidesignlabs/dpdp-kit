@@ -175,17 +175,17 @@ test("T05 line breaks, DEL, C1 controls and U+2028/U+2029 in any value cannot st
 
 // ---- Content protection -------------------------------------------------------------------------------------------
 
-test("T06 tokens, passwords, OTPs, emails and phone numbers are removed at the source and again at the collector", async () => {
+test("T06 tokens, passwords, OTPs, emails, phone and Aadhaar numbers are removed at the source and again at the collector", async () => {
   const s = setup();
   s.forwarder.raise("probe-alert", { token: TOKEN, password: "hunter2-secret", otp: "482913", contact: `${EMAIL} / ${PHONE}`,
-    key: KEY, nested: { email: EMAIL } });
+    key: KEY, nested: { email: EMAIL }, note: "kyc 2341 2341 2346" });                       // 08's one filter masks Aadhaar too
   await s.forwarder.flush();
   await s.auditRecorder.write({ ...actor, userAgent: `curl ${EMAIL}`, eventType: "data.read", outcome: "success", subjectId: "u-1001",
     resourceType: "contact", resourceId: "u-1001", purposeId: "account" });                  // 13 without a redactionFilter keeps it
   await enqueue(s.outbox, "audit", auditPayload({ eventId: "e-phone", subjectId: "9876543210" }));   // a phone number used as an ID
   await s.shipper.drain();
   const all = s.siem.lines.join("\n");
-  for (const v of [TOKEN, "hunter2-secret", "482913", EMAIL, "98765 43210", "9876543210", KEY]) assert.ok(!all.includes(v), v);
+  for (const v of [TOKEN, "hunter2-secret", "482913", EMAIL, "98765 43210", "9876543210", KEY, "2341 2341 2346"]) assert.ok(!all.includes(v), v);
   assert.equal(s.siem.records.length, 3);
   assert.ok(s.named(ALERTS.redactionHit).some((a) => a.side === "source"));
   // A sender that skipped redaction: the collector removes the value and alerts.

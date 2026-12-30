@@ -261,7 +261,7 @@ export interface AuthThrottleOptions {
   captcha?: "bound";
 }
 export declare function createAuthThrottle<Req = any>(deps: AuthThrottleDeps<Req>, options: AuthThrottleOptions): AuthThrottle<Req>;
-/** No CAPTCHA provider bound yet (control 29 not built): the CAPTCHA steps are skipped and the D7 degraded limits apply. */
+/** No CAPTCHA provider bound yet (29's `createCaptchaVerifier` not wired): the CAPTCHA steps are skipped and the D7 degraded limits apply. */
 export declare function createAuthThrottle<Req = any>(
   deps: Omit<AuthThrottleDeps<Req>, "captchaVerifier"> & { captchaVerifier: null },
   options: Omit<AuthThrottleOptions, "captcha"> & { captcha: "none" },

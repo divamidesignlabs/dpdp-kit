@@ -2,7 +2,8 @@
 // Keep in step with breach.mjs. breach.test.mjs does not check this file: run the command in README.md,
 // section "TypeScript", after changing either file.
 
-import type { DisclosureLog, DisclosureRow } from "../shared-bindings.mjs";
+import type { Contact, ContactSource, DisclosureLog, DisclosureRow } from "../shared-bindings.mjs";
+export type { Contact, ContactSource };
 export type { DisclosureLog, DisclosureRow } from "../shared-bindings.mjs";
 
 export type ActorType = "user" | "staff" | "service" | "system";
@@ -227,8 +228,7 @@ export interface BreachTemplates {
   get(templateId: string, language: string): unknown;
 }
 /** 20's contact (conventions `contactSource.current()`). */
-export interface Contact { role: string; name: string; email: string; phone?: string; address?: string; isDpo: boolean }
-export interface ContactSource { current(): Contact | Promise<Contact> }
+// Contact and ContactSource: the one shape, in ../shared-bindings.d.mts (owner 20).
 /** What the notifier receives: never an address, never breached values. */
 export interface NoticeData extends Facts {
   incidentRef: string;

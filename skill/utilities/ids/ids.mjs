@@ -42,6 +42,8 @@ const UUID_ANY = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g
 const UUID_SPLIT = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const PHONE = /(?<![\d])(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)/g;
+/** 12 digits, first 2-9, optional space or hyphen between groups of four: 39's shape, checksum or not (masking more is safe). */
+const AADHAAR = /(?<!\d)[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}(?!\d)/g;
 const NAMESPACE = /^(?:recipient:)?[A-Za-z][A-Za-z0-9._-]{0,63}$/;
 const REASON = /^[a-z][a-z-]{0,39}$/;
 
@@ -185,8 +187,10 @@ export function checkUrl(url, options = {}) {
 }
 
 /**
- * R16, R17: the `redactionFilter` binding. `text` replaces emails and phone numbers (and, with `secretStore`, 26's
- * known secrets); `clean` returns a copy with PERSONAL_FIELDS replaced and every string passed through `text`.
+ * R16, R17: the `redactionFilter` binding (the kit's one filter; 13, 14, 15 and 16 take it). `text` replaces emails,
+ * Aadhaar-shaped numbers (39 R06; run before the phone rule, so any 12-digit Aadhaar shape reads `[aadhaar]`) and
+ * phone numbers (and, with `secretStore`, 26's known secrets); `clean` returns a copy with PERSONAL_FIELDS and keys
+ * starting "aadhaar" replaced, Aadhaar-shaped number leaves replaced, and every string passed through `text`.
  */
 export function createRedactionFilter({ secretStore } = {}, { fields = PERSONAL_FIELDS } = {}) {
   const deny = new Set(fields.map((f) => String(f).toLowerCase().replace(/[_-]/g, "")));
@@ -194,14 +198,18 @@ export function createRedactionFilter({ secretStore } = {}, { fields = PERSONAL_
     let out = String(s);
     if (secretStore?.redact) out = String(secretStore.redact(out));
     return out.split(UUID_SPLIT)                                                // odd parts are opaque IDs: kept as they are
-      .map((part, i) => (i % 2 ? part : part.replace(EMAIL, "[email]").replace(PHONE, "[phone]"))).join("");
+      .map((part, i) => (i % 2 ? part : part.replace(EMAIL, "[email]").replace(AADHAAR, "[aadhaar]").replace(PHONE, "[phone]"))).join("");
   };
   const clean = (obj, depth = 0) => {
     if (typeof obj === "string") return text(obj);
+    if ((typeof obj === "number" || typeof obj === "bigint") && String(obj).replace(AADHAAR, "") !== String(obj)) return "[aadhaar]";
     if (obj === null || typeof obj !== "object" || depth > 20) return obj;
     if (Array.isArray(obj)) return obj.map((x) => clean(x, depth + 1));
     const out = {};
-    for (const [k, v] of Object.entries(obj)) out[k] = deny.has(k.toLowerCase().replace(/[_-]/g, "")) ? "[redacted]" : clean(v, depth + 1);
+    for (const [k, v] of Object.entries(obj)) {
+      const n = k.toLowerCase().replace(/[_-]/g, "");
+      out[k] = deny.has(n) || n.startsWith("aadhaar") ? "[redacted]" : clean(v, depth + 1);
+    }
     return out;
   };
   return Object.freeze({ text, clean: (obj) => clean(obj) });

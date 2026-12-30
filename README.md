@@ -45,6 +45,22 @@ dpdp-kit/
   skill/utilities/webguard/      control 10 utility: csrfGuard, securityHeaders, sql tag, input and output helpers
   skill/utilities/ratelimit/     control 12 utility: rateLimiter, clientAddressResolver, sign-in and OTP flows
   skill/utilities/attempts/      control 14 utility: identifierHasher and the failed-attempt recorder
+  skill/utilities/purpose/       control 04 utility: purposeCheck, disclosureLog, objections
+  skill/utilities/minimise/      control 05 utility: field allow-lists and the sealed field cipher
+  skill/utilities/masking/       control 28 utility: masking plan, masker, PII scanner, non-prod guard, refresh
+  skill/utilities/breach/        control 30 utility: breach incidents, affected set, approved notices, Board report
+  skill/utilities/guardian/      control 32 utility: age step, guardianVerifier, guardian orders, adults-only mode
+  skill/utilities/mfa/           control 06 utility: second factor, step-up, passwords, resets, SSO linking
+  skill/utilities/ids/           control 08 utility: random IDs, identifier claims, public-ID map, redactionFilter
+  skill/utilities/tokens/        control 11 utility: token issuer and validator, refresh rotation, PKCE sign-in flow
+  skill/utilities/logretention/  control 15 utility: log plan, expiry job, signed log batches, log reader
+  skill/utilities/siem/          control 16 utility: alert forwarder, outbox shipper, collector, detection rules
+  skill/utilities/contact/       control 20 utility: contactSource (privacy contact, history, languages)
+  skill/utilities/captcha/       control 29 utility: captchaVerifier for 12 (Turnstile, hCaptcha, reCAPTCHA)
+  skill/utilities/compliance/    control 37 utility: CI gate mapping test results to R-IDs and T-IDs, evidence file
+  skill/utilities/aadhaar/       control 39 utility: Aadhaar checks, vault, masking, OCR check, reveal
+  skill/utilities/shared-bindings.d.mts   shared TypeScript shapes used by several utilities
+  skill/utilities/integration.test.mjs    all utilities wired together on default options
   skill/controls/db/DB-NN-*.md    database controls (DB-01–28), index in skill/controls/db/README.md
   skill/reference/dpdp-law.md    Act and Rules provisions the controls cite (official text)
   skill/reference/conventions.md owner of each rule, shared binding names, default values

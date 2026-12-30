@@ -86,7 +86,7 @@ import { loadLogPlan, createLogExpiryJob, createLogReader, createLogAdmin, creat
 import { createRetentionSchedule } from "../../../dpdp-kit/skill/utilities/erasure/erasure.mjs";
 import { auditRecorder, authorizationGuard, registers, legalHoldRegister, redactionFilter, secretStore, alertSink,
   clockSource } from "./bindings.js";
-import { logAdapter, auditDbStore, archiveStore, backupStore, siemStore, appLogStore } from "./log-adapters.js";   // yours
+import { logAdapter, auditDbStore, archiveStore, backupStore, siemLogStore, appLogStore } from "./log-adapters.js";   // yours
 import logInventory from "../../../docs/dpdp/log-inventory.json" with { type: "json" };
 import retentionRows from "../../../docs/dpdp/retention-schedule.json" with { type: "json" };
 
@@ -95,7 +95,7 @@ export const retentionSchedule = createRetentionSchedule(retentionRows.filter((r
 export const logPlan = loadLogPlan({ logInventory, retentionSchedule: retentionRows },
   { certIn: true, jobIntervalDays: 1, recipientRegister: registers.recipientRegister, dataInventory: registers.dataInventory });
 const logStores: LogStores = { "audit-db": auditDbStore, "audit-archive": archiveStore, "audit-backup": backupStore,
-  siem: siemStore, "app-logs": appLogStore };
+  siem: siemLogStore, "app-logs": appLogStore };   // siemLogStore reads the SIEM's copy (not 16's siemStore transport)
 export const logExpiryJob = createLogExpiryJob({ logPlan, logStores, legalHoldRegister, adapter: logAdapter, auditRecorder,
   alertSink, clockSource, purposeId: "retention-and-erasure" });                    // daily scheduler only
 export const logReader = createLogReader({ logPlan, logStores, authorizationGuard, purposeRegister: registers.purposeRegister,

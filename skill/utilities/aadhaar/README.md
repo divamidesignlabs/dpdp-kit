@@ -32,7 +32,7 @@ refuses storing (503 `vault_key_unconfirmed`, alert `aadhaar-vault-key-unconfirm
 | `checkDocument({ ocrText })` (also on the handler) | R07 | D3 "masked": 422 `document_not_masked` when the OCR text of the stored image shows any Aadhaar-shaped number (checksum or not); 400 with no OCR text. D3 "none": 403, nothing kept |
 | `storeEraser` | (see 17) | 17's `storeErasers` entry for the vault store: `restrict` hides the person's rows from `reveal`, `erase` deletes them, `holds` searches again. Other classes are ignored |
 | `maskAadhaar(numberOrLast4)`, `last4(number)` | R05 | `XXXX XXXX 1234`, the only display form; 400 for anything else |
-| `withAadhaarRedaction(redactionFilter)` | R06 | Wraps the project's `redactionFilter` (08's fits): `text` replaces every Aadhaar-shaped number (checksum or not) with `[aadhaar]`; `clean` also replaces keys starting `aadhaar` and biometric keys, and 12-digit number leaves |
+| `withAadhaarRedaction(redactionFilter)` | R06 | 08's `createRedactionFilter` (the kit's one filter) already masks every Aadhaar-shaped number (checksum or not) as `[aadhaar]`, keys starting `aadhaar` and 12-digit number leaves. This thin wrapper adds biometric keys, and gives the same masking to a project filter that is not 08's |
 | `findAadhaar(value, { checksum? })`, `assertNoAadhaar(value)` | R03, R06 | Hits `{ kind: "aadhaar" \| "biometric", where }` (a JSON path, never the value) in a log line, URL, analytics event or outbound payload; `assertNoAadhaar` throws 422. Default `checksum: true` counts Verhoeff-valid numbers only, like 28's scanner |
 | `isAadhaarNumber`, `verhoeffValid` | R10, R12 | The same shape and check digit as 28's `scanText`: the test compares both on 3000 numbers |
 
@@ -65,7 +65,7 @@ export const aadhaar = createAadhaarHandling(
     legalBasis: { "kyc-check": "TBD — legal owner" },                                       // refused until decided
     identityDocuments: ["aadhaar", "passport", "voter-id", "driving-licence"],
     keyProtection: "hsm-fips-140-2-level-3" });                                             // R04: the security lead's statement
-export const redactionFilter = withAadhaarRedaction(createRedactionFilter({ secretStore }));  // give this one to 13 and the logger
+export const redactionFilter = withAadhaarRedaction(createRedactionFilter({ secretStore }));  // 08's one filter + biometric keys: give it to 13, 14, 15, 16 and the logger
 if (aadhaar.provisional) console.warn("aadhaar provisional:", aadhaar.provisionalReasons.join(", "));
 
 type Req = { body: unknown };
@@ -119,7 +119,7 @@ catalogue (05's `open` writes the one `data.read`) and grant it to the KYC servi
 | `authorizationGuard` | 07: `require(actor, "aadhaar:reveal", null, ctx)` before the vault read. Needed for D4 service-role |
 | `auditRecorder` | 13: `write(event, { onFailure: "closed" })`, the `data.create` after the vault insert |
 | `purposeRegister`, `dataInventory` | `loadRegisters(...)` (27), as they are |
-| `redactionFilter` | Not a dependency: `withAadhaarRedaction` wraps yours |
+| `redactionFilter` | Not a dependency: 08's filter masks Aadhaar numbers; `withAadhaarRedaction` wraps it (or yours) for biometric keys |
 | `alertSink` | `aadhaar-basis-undecided` `{ purposeIds }`, `aadhaar-vault-key-unconfirmed`, `aadhaar-vault-row-unrecorded` `{ resourceId }` |
 | `clockSource` | `createdAt`, `verifiedAt` |
 

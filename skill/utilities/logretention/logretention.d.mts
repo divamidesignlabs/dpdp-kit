@@ -2,6 +2,9 @@
 // Keep in step with logretention.mjs. logretention.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
+import type { LogBatch, LogBatchManifest, LogBatchSignature, LogEntry } from "../shared-bindings.mjs";
+export type { LogBatch, LogBatchManifest, LogBatchSignature, LogEntry };
+
 export type Tbd = `TBD — ${string}`;
 export type StoreKind = "live" | "archive" | "backup" | "siem" | "file" | "processor";
 export type LogKind = "audit" | "security" | "access" | "app" | "processor";
@@ -135,46 +138,7 @@ export declare function checkOldestEntries(logPlan: LogPlan, oldest: Readonly<Re
 
 // ---- Log entries and batches (shared with 16) -----------------------------------------------------------------------
 
-/** What 15 reads from a log entry. 13's `AuditRecord` fits; app log entries need `at` and an id (`eventId` or `id`). */
-export interface LogEntry {
-  readonly at: string;
-  readonly eventId?: string;
-  readonly id?: string;
-  readonly subjectId?: string | null;
-  readonly actorId?: string;
-  readonly dataClasses?: readonly string[];
-}
-/** One exported batch: JSON lines of records from one log type and store. */
-export interface LogBatch<E extends LogEntry = LogEntry> {
-  format: "dpdp-log-batch/1";
-  batchId: string;
-  logType: string;
-  store: string;
-  /** Earliest and latest `at` in the batch. */
-  from: string;
-  to: string;
-  count: number;
-  records: E[];
-}
-/** The sealed manifest of a batch: digest of its canonical JSON lines, chained per logType and store, signed. No personal data. */
-export interface LogBatchManifest {
-  format: "dpdp-log-batch/1";
-  batchId: string;
-  logType: string;
-  store: string;
-  from: string;
-  to: string;
-  count: number;
-  /** SHA-256 hex of the records' canonical JSON joined by "\n". */
-  digest: string;
-  seq: number;
-  prevManifestHash: string | null;
-  keyId: string;
-  sealedAt: string;
-  manifestHash: string;
-  /** HMAC-SHA256 (key from secretStore) of manifestHash. */
-  signature: string;
-}
+// LogEntry, LogBatch and LogBatchManifest live in ../shared-bindings.d.mts (16 ships the same batch).
 export declare function buildBatch<E extends LogEntry>(input: { logType: string; store: string; records: readonly E[] }, options?: { idFactory?: () => string }): LogBatch<E>;
 
 // ---- Bindings -------------------------------------------------------------------------------------------------------

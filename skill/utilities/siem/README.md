@@ -215,7 +215,8 @@ Each send is one batch in 15's format, so 15's `logIntegrity.seal(batch)` takes 
 `shipped({ digest })` matches: `format: "dpdp-log-batch/1"`, `batchId`, `logType` (`audit` or `alert`), `store`,
 `from`, `to`, `count`, `records`, plus 16's `source`, `createdAt` (from `clockSource`), `digest` (sha256 of each
 record's canonical JSON, one per line) and `signature` (HMAC-SHA256 over the header with the sender's key). The
-collector picks the key from its own sender list, never from the batch.
+collector picks the key from its own sender list, never from the batch. The type is the shared `LogBatch` of
+`../shared-bindings.d.mts` (15 uses the same one); `SiemBatch` is that type with 16's transport fields always set.
 
 ## Alerts
 

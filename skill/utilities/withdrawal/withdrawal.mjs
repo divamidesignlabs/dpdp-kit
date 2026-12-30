@@ -234,16 +234,16 @@ export function createWithdrawal(deps, options) {
 
   /**
    * Self; a guardian verified now for this person by 32's guardianVerifier (`ctx.guardian`, already checked by
-   * pickGuardian) or named on the grant (R07); or staff after an identity check, if D6 allows it (R06).
+   * pickGuardian) (R07); or staff after an identity check, if D6 allows it (R06). Being named on the grant is not
+   * enough: a guardian whose status has ended since (a revoked order, a child now adult) must not withdraw on it.
    */
-  function checkActor(session, grant, ctx, guardian) {
+  function checkActor(session, ctx, guardian) {
     if (session.actorId === session.subjectId) return;
     if (guardian) return;
-    if (grant.guardianSubjectId && grant.guardianSubjectId === session.actorId) return;
     const id = ctx.verifiedIdentity;
     if (allowAssisted && session.actorType === "staff" && id?.verified === true && (id.subjectId ?? session.subjectId) === session.subjectId) return;
     throw new WithdrawalError(403, "proxy_not_allowed",
-      "only the person, the guardian on the consent record, or staff after an identity check may withdraw");
+      "only the person, a guardian verified now by guardianVerifier, or staff after an identity check may withdraw");
   }
 
   /** Granted items for a purpose: one channel, or every channel when none is named. */
@@ -278,7 +278,7 @@ export function createWithdrawal(deps, options) {
 
   async function commit(session, trace, grants, ctx) {
     const guardian = ctx.guardian ? pickGuardian(ctx.guardian, session.actorId, session.subjectId) : null;   // R07
-    grants.forEach((g) => checkActor(session, g, ctx, guardian));
+    checkActor(session, ctx, guardian);
     await checkRightsRequest(session, ctx);
     const at = clockSource.now().toISOString();
     const proxy = session.actorId !== session.subjectId;

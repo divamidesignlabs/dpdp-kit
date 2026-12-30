@@ -2,6 +2,10 @@
 // Keep in step with masking.mjs. masking.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
+import type { PiiScanHit, PiiScanner } from "../shared-bindings.mjs";
+/** The `piiScanner` binding (37 and others take it): `{ scanText }` from this module fits as it is. */
+export type { PiiScanHit, PiiScanner };
+
 export type MaskRule = "keep" | "id" | "shift" | "name" | "email" | "phone" | "birthDate" | "pincode" | "token" | "null" | "text" | "file" | "constant" | "json";
 /** `keep` for a dataInventory field: the reviewed reason it holds no personal data. Every kept value is scanned. */
 export interface KeepNonPersonal { rule: "keep"; nonPersonal: string }

@@ -2,7 +2,8 @@
 // Keep in step with corrections.mjs. corrections.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
-import type { DisclosureLog, DisclosureRow, ProcessorNotifier as SharedProcessorNotifier, ProcessorReceipt, CorrectNotice, RateLimiter } from "../shared-bindings.mjs";
+import type { Contact, ContactSource, DisclosureLog, DisclosureRow, ProcessorNotifier as SharedProcessorNotifier, ProcessorReceipt, CorrectNotice, RateLimiter } from "../shared-bindings.mjs";
+export type { Contact, ContactSource };
 export type { DisclosureLog, DisclosureRow, ProcessorReceipt, CorrectNotice, RateLimiter };
 /** The shared processorNotifier (conventions): 18 calls only `correct`, which goes to every recipient of the class. */
 export type ProcessorNotifier = Pick<SharedProcessorNotifier, "correct">;
@@ -249,8 +250,7 @@ export interface RecipientLookup {
 }
 
 /** The contact block of 20 (conventions `contactSource.current()`). */
-export interface Contact { role: string; name: string; email: string; phone?: string; address?: string; isDpo: boolean }
-export interface ContactSource { current(): Contact | Promise<Contact> }
+// Contact and ContactSource: the one shape, in ../shared-bindings.d.mts (owner 20).
 /** The shared identityVerifier contract (conventions). The proof is never stored. */
 export interface IdentityVerifier {
   verify(input: { subjectId: string | null; strength: string; proof?: unknown; session?: unknown }): Promise<{

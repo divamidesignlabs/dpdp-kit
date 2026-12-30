@@ -83,7 +83,7 @@ E examine, I interview (NIST SP 800-53A).
 | R05 | The notice gives a direct link, and any other means, to withdraw consent | MUST | L6, P1 | T03 |
 | R06 | The notice gives a direct link, and any other means, to exercise rights and to raise a grievance (see 31) | MUST | L6, P1 | T03 |
 | R07 | The notice says how to complain to the Data Protection Board | MUST | L1, L6 | T04 |
-| R08 | The notice shows the DPO or authorised contact read from `contactSource` (see 20) | MUST | L8 | T05 |
+| R08 | The notice shows the DPO or authorised contact read from `contactSource` (see 20), in each language variant's wording (`current(language)`, 20 D5) | MUST | L8 | T05 |
 | R09 | Recipient lists are generated from `recipientRegister`, and retention periods are read per data class from `retentionSchedule` (17); neither is typed per purpose by hand, and a changed period fails the release check until republished | MUST | P1 | T06 |
 | R10 | The notice names no right, route, recipient or retention rule the system does not implement | MUST | P1 | T07 |
 

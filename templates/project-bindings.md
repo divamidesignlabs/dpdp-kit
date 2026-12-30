@@ -30,9 +30,12 @@ Verified against: <branch>, <date>
 | `legalHoldRegister` | |
 | `processingLog` | |
 | `storeErasers` | |
+| `erasureLedger` | |
 | `requestRegister` | |
 | `nominationStore` | |
 | `contactSource` | |
+| `contactDisplayPages` | |
+| `rightsResponseTemplates` | |
 | `identityVerifier` | |
 | `correctionFieldRules` | |
 | `correctionStore` | |
@@ -63,12 +66,24 @@ Verified against: <branch>, <date>
 | `timeoutConfig` | |
 | `tokenIssuer` | |
 | `tokenValidator` | |
+| `authPolicy` | |
+| `secondFactorService` | |
+| `credentialStore` | |
+| `webauthnVerifier` | |
+| `identityProviderClient` | |
+| `actorRegistry` | |
+| `identifierIssuer` | |
+| `identityMappingStore` | |
 | `secretStore` | |
 | `secretInventory` | |
 | `rateLimiter` | |
 | `clientAddressResolver` | |
 | `identifierHasher` | |
+| `attempts` | |
+| `eventBuffer` | |
 | `captchaVerifier` | |
+| `captchaPolicy` | |
+| `captchaWidget` | |
 | `csrfGuard` | |
 | `securityHeaders` | |
 | `htmlSanitizer` | |
@@ -77,6 +92,9 @@ Verified against: <branch>, <date>
 | `auditContext` | |
 | `eventLogger` | |
 | `redactionFilter` | |
+| `logInventory` | |
+| `logShipper` | |
+| `siemStore` | |
 | `alertSink` | |
 | `clockSource` | |
 | `ciSystem` | |
@@ -85,6 +103,9 @@ Verified against: <branch>, <date>
 | `cloudAccounts` | |
 | `iacRepo` | |
 | `securityGate` | |
+| `complianceTestSuite` | |
+| `testAccounts` | |
+| `aadhaarVault` | |
 
 ## 01 Show Privacy Notice
 
@@ -197,20 +218,14 @@ Gaps:
 
 ## 06 Integrate SSO/MFA
 
-Applies when: The product has accounts that people (users or staff) sign in to.
+Applies when: The product has accounts that people (users or staff) sign in to
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `identityVerifier`, `sessionStore`, `rateLimiter`, `identifierHasher`, `notifier`, `eventLogger`, `clockSource`
+Shared: `authPolicy`, `secondFactorService`, `credentialStore`, `identityProviderClient`, `webauthnVerifier`, `identityVerifier`, `sessionStore`, `rateLimiter`, `identifierHasher`, `attempts`, `authorizationGuard`, `roleStore`, `secretStore`, `notifier`, `auditRecorder`, `auditContext`, `alertSink`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `credentialStore` | |
-| `authPolicy` | |
-| `secondFactorService` | |
-| `identityProviderClient` | |
 
 Decisions:
 - D1 Who must use MFA: 
@@ -249,19 +264,12 @@ Gaps:
 
 ## 08 Unique IDs Only
 
-Applies when: Always.
-
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `sessionStore`, `redactionFilter`, `auditRecorder`, `identifierHasher`
+Shared: `actorRegistry`, `identifierIssuer`, `identityMappingStore`, `sessionStore`, `redactionFilter`, `auditRecorder`, `identifierHasher`
 
-| Binding | Use in this repo |
-|---|---|
-| `actorRegistry` | |
-| `identifierIssuer` | |
-| `identityMappingStore` | |
 
 Decisions:
 - D1 ID format outside the service: 
@@ -321,13 +329,13 @@ Gaps:
 
 ## 11 OAuth2 and Token Protection
 
-Applies when: the product issues or accepts OAuth2 or OIDC tokens, or any signed token for API or mobile clients
+Applies when: The product issues or accepts OAuth2 or OIDC tokens, or any signed token for API or mobile clients
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `tokenIssuer`, `tokenValidator`, `sessionStore`, `secretStore`, `eventLogger`, `clockSource`
+Shared: `tokenIssuer`, `tokenValidator`, `sessionStore`, `sessionGuard`, `secretStore`, `auditRecorder`, `auditContext`, `clockSource`, `alertSink`
 
 | Binding | Use in this repo |
 |---|---|
@@ -387,11 +395,8 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `auditRecorder`, `auditContext`, `identifierHasher`, `secretStore`, `clientAddressResolver`, `redactionFilter`, `alertSink`, `clockSource`
+Shared: `auditRecorder`, `auditContext`, `identifierHasher`, `secretStore`, `clientAddressResolver`, `redactionFilter`, `eventBuffer`, `alertSink`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `eventBuffer` | |
 
 Decisions:
 - D1 Scope: 
@@ -407,11 +412,10 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `retentionSchedule`, `legalHoldRegister`, `recipientRegister`, `auditRecorder`, `alertSink`, `clockSource`
+Shared: `logInventory`, `retentionSchedule`, `legalHoldRegister`, `recipientRegister`, `auditRecorder`, `authorizationGuard`, `redactionFilter`, `secretStore`, `alertSink`, `clockSource`
 
 | Binding | Use in this repo |
 |---|---|
-| `logInventory` | |
 | `logExpiryJob` | |
 | `logIntegrity` | |
 
@@ -431,12 +435,8 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `eventLogger`, `auditRecorder`, `redactionFilter`, `alertSink`, `clockSource`, `recipientRegister`
+Shared: `eventLogger`, `auditRecorder`, `redactionFilter`, `logShipper`, `siemStore`, `alertSink`, `clockSource`, `recipientRegister`
 
-| Binding | Use in this repo |
-|---|---|
-| `logShipper` | |
-| `siemStore` | |
 
 Decisions:
 - D1 What is forwarded: 
@@ -458,7 +458,7 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `erasureQueue`, `dataInventory`, `retentionSchedule`, `legalHoldRegister`, `recipientRegister`, `processorNotifier`, `requestRegister`, `notifier`, `auditRecorder`, `alertSink`, `clockSource`, `processingLog`, `storeErasers`
+Shared: `erasureQueue`, `dataInventory`, `retentionSchedule`, `legalHoldRegister`, `recipientRegister`, `processorNotifier`, `requestRegister`, `notifier`, `auditRecorder`, `alertSink`, `clockSource`, `processingLog`, `storeErasers`, `erasureLedger`
 
 
 Decisions:
@@ -522,24 +522,19 @@ Gaps:
 
 ## 20 Show DPO Details
 
-Applies when: Always.
-
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `contactSource`, `eventLogger`
+Shared: `contactSource`, `contactDisplayPages`, `rightsResponseTemplates`, `eventLogger`, `authorizationGuard`, `auditRecorder`, `auditContext`, `alertSink`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `contactDisplayPages` | |
-| `rightsResponseTemplates` | |
 
 Decisions:
 - D1 Who is the contact: 
 - D2 One contact or per tenant: 
 - D3 Fields: 
 - D4 Where it appears: 
+- D5 Languages of the contact block: 
 
 Gaps:
 
@@ -629,12 +624,11 @@ Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `findingTracker`
+Shared: `testAccounts`, `findingTracker`
 
 | Binding | Use in this repo |
 |---|---|
 | `testEnvironment` | |
-| `testAccounts` | |
 | `securityTestPlan` | |
 | `pentestReports` | |
 | `releaseChecklist` | |
@@ -739,22 +733,20 @@ Gaps:
 
 ## 29 Add CAPTCHA
 
-Applies when: The product has password sign-in, OTP sending, self sign-up, password reset or a public form. SSO-only products can mark it N/A.
+Applies when: The product has password sign-in, OTP sending, self sign-up, password reset or a public form
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `captchaVerifier`, `rateLimiter`, `secretStore`, `eventLogger`, `alertSink`, `recipientRegister`
+Shared: `captchaVerifier`, `captchaPolicy`, `captchaWidget`, `rateLimiter`, `secretStore`, `eventLogger`, `alertSink`, `auditRecorder`, `recipientRegister`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `captchaPolicy` | |
-| `captchaWidget` | |
 
 Decisions:
 - D1 Provider: 
 - D2 Per-tenant opt-out: 
+- D3 Score threshold (score-based providers only, such as reCAPTCHA v3): 
+- D4 Send the client address to the provider: 
 
 Gaps:
 
@@ -929,24 +921,21 @@ Gaps:
 
 ## 37 Compliance Tests in CI
 
-Applies when: Always. A case may be skipped only when the control that owns its flow (02, 03, 17 or 19) is N/A, with that reason written down.
+Applies when: Always. A case may be skipped only when the control that owns its flow (02, 03, 17 or 19) is N/A, with that reason written down
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `ciSystem`, `securityGate`, `consentStore`, `erasureQueue`, `legalHoldRegister`, `requestRegister`, `clockSource`, `auditRecorder`
+Shared: `complianceTestSuite`, `ciSystem`, `securityGate`, `testAccounts`, `consentStore`, `erasureQueue`, `legalHoldRegister`, `requestRegister`, `clockSource`, `auditRecorder`, `piiScanner`
 
-| Binding | Use in this repo |
-|---|---|
-| `complianceTestSuite` | |
-| `testAccounts` | |
 
 Decisions:
 - D1 Test level: 
 - D2 Gate: 
 - D3 Time: 
 - D4 Data: 
+- D5 Gate scope: 
 
 Gaps:
 
@@ -975,17 +964,14 @@ Gaps:
 
 ## 39 Aadhaar Handling
 
-Applies when: the product collects, stores, displays or verifies Aadhaar numbers or Aadhaar documents
+Applies when: The product collects, stores, displays or verifies Aadhaar numbers or Aadhaar documents
 
 Status: <Implemented | Partial | Missing | Not verifiable | N/A — reason>
 
 Evidence: 
 
-Shared: `purposeRegister`, `dataInventory`, `redactionFilter`, `authorizationGuard`, `auditRecorder`, `secretStore`
+Shared: `aadhaarVault`, `purposeRegister`, `dataInventory`, `fieldCipher`, `redactionFilter`, `piiScanner`, `authorizationGuard`, `auditRecorder`, `secretStore`, `alertSink`, `clockSource`
 
-| Binding | Use in this repo |
-|---|---|
-| `aadhaarVault` | |
 
 Decisions:
 - D1 Need: 

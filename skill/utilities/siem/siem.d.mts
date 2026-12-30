@@ -2,8 +2,8 @@
 // Keep in step with siem.mjs. siem.test.mjs does not check this file: run the command in README.md, section
 // "TypeScript", after changing either file.
 
-import type { EventType } from "../shared-bindings.mjs";
-export type { EventType };
+import type { EventType, LogBatch, LogBatchSignature } from "../shared-bindings.mjs";
+export type { EventType, LogBatch, LogBatchSignature };
 
 export type Kind = "audit" | "alert";
 export type Outcome = "success" | "failure" | "denied";
@@ -90,24 +90,10 @@ export interface SiemAlertRecord {
 export type SiemRecord = SiemAuditRecord | SiemAlertRecord;
 
 /**
- * The exported log batch. 15's shape (format, batchId, logType, store, from, to, count, records) plus the transport
- * fields 16 adds. Proposed for shared-bindings.d.mts.
+ * The exported log batch 16 sends: the shared `LogBatch` (15's shape, ../shared-bindings.d.mts) with the transport
+ * fields always set: `source`, `createdAt`, `digest` (15's digest of the same records) and `signature`.
  */
-export interface LogBatch<R = SiemRecord> {
-  format: "dpdp-log-batch/1";
-  batchId: string;
-  logType: string;
-  store: string;
-  from: string;
-  to: string;
-  count: number;
-  records: R[];
-  source: string;
-  createdAt: string;
-  /** sha256 of each record's canonical JSON, one per line (15's digestOf). */
-  digest: string;
-  signature: { alg: "HMAC-SHA256"; keyName: string; value: string };
-}
+export type SiemBatch = LogBatch<SiemRecord> & Required<Pick<LogBatch<SiemRecord>, "source" | "createdAt" | "digest" | "signature">>;
 
 export declare function toLine(record: object): string;
 export declare function redactRecord<T extends object>(record: T, redactionFilter: RedactionFilter): { record: T; hit: boolean };
@@ -133,7 +119,7 @@ export declare function buildBatch(
   batch: { logType: Kind; store: string; source: string; batchId: string; createdAt: string; records: readonly SiemRecord[] },
   key: string | Uint8Array,
   keyName: string,
-): LogBatch;
+): SiemBatch;
 export type VerifyReason = "bad_shape" | "count_mismatch" | "digest_mismatch" | "bad_signature";
 export declare function verifyBatch(batch: unknown, key: string | Uint8Array): { ok: true } | { ok: false; reason: VerifyReason };
 
@@ -163,7 +149,7 @@ export interface SiemAuditEvent {
 /** 13's `createAuditRecorder(...)` fits as it is. Only `write(event, options?)` is used, never inside a transaction. */
 export interface AuditWriter { write(event: SiemAuditEvent, options?: { onFailure?: "closed" }): Promise<unknown> }
 /** The transport to the SIEM collector: `createHttpsSender(...)`, a vendor SDK, or a syslog-over-TLS client. */
-export interface SiemStore { send(batch: LogBatch): Promise<{ acknowledged: boolean; ref?: string }> }
+export interface SiemStore { send(batch: SiemBatch): Promise<{ acknowledged: boolean; ref?: string }> }
 /** What stop and start take: 13's `auditContext.fromRequest(req)` fits as it is. Only these four fields are read. */
 export interface SiemContext {
   readonly actorId: string;

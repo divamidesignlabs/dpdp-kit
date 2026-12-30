@@ -202,15 +202,21 @@ test("T06 assisted withdrawal needs an identity check and records the staff acto
   await rejectsWith(off.w.withdraw(staff, body, { verifiedIdentity: { verified: true, subjectId: "u1" } }), 403, "proxy_not_allowed");
 });
 
-test("T07 the guardian on the consent row can withdraw it and is recorded as actor; another adult cannot", async () => {
+test("T07 the guardian named on a child's consent row is refused without a current guardianVerifier result; with one she withdraws", async () => {
   const t = setup({ guard: { require: async () => {} } });                                          // who is a guardian: 32 and the host guard
   await t.consentStore.append({ subjectId: "child1", purposeId: "product-analytics", channel: "any", state: "granted", noticeVersion: "3",
     noticeHash: "n3hash", language: "en", source: "direct", consentManagerId: null, proxy: true, actorId: "g1", actorType: "user",
     guardianSubjectId: "g1", verificationMethod: "digilocker-token", verificationRef: "v-1", verifiedBy: "guardianVerifier", at: "2026-12-01T00:00:00.000Z" });
+  const asG1 = { subjectId: "child1", actorId: "g1", actorType: "user" };
   await rejectsWith(t.w.withdraw({ subjectId: "child1", actorId: "u2", actorType: "user" }, { purposeId: "product-analytics" }), 403, "proxy_not_allowed");
-  await t.w.withdraw({ subjectId: "child1", actorId: "g1", actorType: "user" }, { purposeId: "product-analytics" });
+  // Named on the grant, but no fresh verification (her guardianship may have ended since): refused, nothing written.
+  await rejectsWith(t.w.withdraw(asG1, { purposeId: "product-analytics" }), 403, "proxy_not_allowed");
+  await rejectsWith(t.w.withdrawAll(asG1), 403, "proxy_not_allowed");
+  assert.equal((await t.rows("child1")).at(-1).state, "granted");
+  const guardian = { subjectId: "child1", guardianSubjectId: "g1", verificationMethod: "digilocker-token", verificationRef: "v-2", verifiedBy: "guardianVerifier" };
+  await t.w.withdraw(asG1, { purposeId: "product-analytics" }, { guardian });
   const w = (await t.rows("child1")).at(-1);
-  assert.deepEqual([w.state, w.actorId, w.proxy, w.guardianSubjectId], ["withdrawn", "g1", true, null]);
+  assert.deepEqual([w.state, w.actorId, w.proxy, w.guardianSubjectId, w.verificationRef], ["withdrawn", "g1", true, "g1", "v-2"]);
 });
 
 test("T07 a guardian verified by 32 for the person withdraws for her (proxy and guardian recorded); not for another; a plain proxy is refused", async () => {

@@ -2,7 +2,8 @@
 // Keep in step with export.mjs. export.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
-import type { DisclosureLog, DisclosureRow, RateLimiter } from "../shared-bindings.mjs";
+import type { Contact, ContactSource, DisclosureLog, DisclosureRow, RateLimiter } from "../shared-bindings.mjs";
+export type { Contact, ContactSource };
 /** The shared disclosureLog shapes (../shared-bindings.d.mts): the same rows 18 reads; the one rateLimiter of 12. */
 export type { DisclosureLog, DisclosureRow, RateLimiter };
 
@@ -93,8 +94,7 @@ export declare function multiTableReader(options: {
 }): StoreReader;
 
 /** The contact block of 20 (conventions `contactSource.current()`). `email` is required. */
-export interface Contact { role: string; name: string; email: string; phone?: string; address?: string; isDpo: boolean }
-export interface ContactSource { current(): Contact | Promise<Contact> }
+// Contact and ContactSource: the one shape, in ../shared-bindings.d.mts (owner 20).
 
 export interface SummaryDeps {
   dataInventory: DataInventoryLike;

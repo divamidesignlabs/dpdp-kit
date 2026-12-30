@@ -22,9 +22,10 @@ Run the tests: `node --test skill/utilities/withdrawal/withdrawal.test.mjs`
    nothing written (R10).
 4. Checks who is acting: the person; a guardian with 32's `guardianVerifier.verify(...)` result for this person in
    `ctx.guardian` (R07; the result must name the session's actor as `guardianSubjectId` and the session's person as
-   `subjectId`, as 02's `pickGuardian` requires, or 403 `guardian_mismatch`); the guardian named on the grant
-   (`guardianSubjectId`); or staff with an `identityVerifier` result for this person, if D6 allows it (R06). Anyone
-   else: 403.
+   `subjectId`, as 02's `pickGuardian` requires, or 403 `guardian_mismatch`); or staff with an `identityVerifier`
+   result for this person, if D6 allows it (R06). Anyone else: 403. Being named on the grant (`guardianSubjectId`) is
+   not enough: a guardian is verified afresh for every withdrawal, so one whose order was revoked or whose ward has
+   come of age is refused (403 `proxy_not_allowed`).
 5. Builds each `withdrawn` record field by field. Identity and time come from the session and `clockSource`
    (`at` is an ISO string). From the grant it copies only the item and the notice that consent was given under
    (`noticeVersion`, `noticeHash`, `language`). Never its `id`, hashes, proxy or guardian fields, and never anything
@@ -68,7 +69,7 @@ import { consentStore } from "./consent.js";
 import { clockSource, secretStore, alertSink, auditRecorder, auditContext, authorizationGuard, purposeRegister,
          recipientRegister, processorNotifier, erasureQueue, notifier, requestRegister, identityVerifier } from "./bindings.js";
 import { withdrawalTaskAdapter } from "./withdrawal-adapter.js";    // your database, see "Adapter" below
-import { guardianVerifier } from "./guardian.js";                    // 32's guardian.guardianVerifier, once 32 is built
+import { guardianVerifier } from "./guardian.js";                    // 32's guardian.guardianVerifier (createGuardian in ../guardian/)
 
 // authorizationGuard: the guard 02 takes. With 32 built, that is guardianConsentGuard(guard, ...), so a parent or
 // guardian withdraws for her ward with the permission she gave it under (R02, R07).

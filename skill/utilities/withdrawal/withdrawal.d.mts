@@ -67,10 +67,11 @@ export interface WithdrawnRecord {
   proxy: boolean;
   actorId: string;
   actorType: ActorType;
-  guardianSubjectId: null;
-  verificationMethod: null;
-  verificationRef: null;
-  verifiedBy: null;
+  /** The four guardian fields of `ctx.guardian` when a verified guardian withdraws (R07); otherwise null. */
+  guardianSubjectId: string | null;
+  verificationMethod: string | null;
+  verificationRef: string | null;
+  verifiedBy: string | null;
   at: string;
 }
 

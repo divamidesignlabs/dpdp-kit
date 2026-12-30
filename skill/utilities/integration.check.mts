@@ -1,4 +1,4 @@
-// Type check for the kit-level wiring: the twenty utilities with their default options, bound to each other with no
+// Type check for the kit-level wiring: the twenty-nine utilities with their default options, bound to each other with no
 // adapter, wrapper or cast. Not run; only compiled. See README.md, "Use the utilities together".
 // tsc --strict --noEmit --target es2022 --module nodenext --moduleResolution nodenext skill/utilities/integration.check.mts
 
@@ -27,7 +27,17 @@ import { createFieldCipher, loadFieldLists } from "./minimise/minimise.mjs";
 import { checkMaskingPlan, createMasker, createMemoryAdapter as refreshMemory, createNonProdGuard, createRefreshLog, keyFingerprint } from "./masking/masking.mjs";
 import { createBreachNotices, createMemoryAdapter as breachMemory, type StoreScanners } from "./breach/breach.mjs";
 import { createGuardian, createMemoryOrderAdapter, guardianConsentGuard } from "./guardian/guardian.mjs";
-import type { DisclosureLog, GuardianVerification, ProcessorNotifier, RateLimiter } from "./shared-bindings.mjs";
+import type { ContactSource, DisclosureLog, GuardianVerification, LogBatch, PiiScanner, ProcessorNotifier, RateLimiter } from "./shared-bindings.mjs";
+import { scanText } from "./masking/masking.mjs";
+import { createContactSource, createMemoryAdapter as contactMemory } from "./contact/contact.mjs";
+import { createCaptchaVerifier, createMemoryAdapter as captchaMemory } from "./captcha/captcha.mjs";
+import { createMemoryAdapter as mfaMemory, createMfa, loadAuthPolicy } from "./mfa/mfa.mjs";
+import { createMemoryAdapter as tokenMemory, createTokenIssuer, createTokenValidator } from "./tokens/tokens.mjs";
+import { createActorRegistry, createIdentityEraser, createMemoryAdapter as idsMemory, createRedactionFilter } from "./ids/ids.mjs";
+import { createLogExpiryJob, createLogIntegrity, createMemoryLogAdapter, createMemoryLogStore, loadLogPlan } from "./logretention/logretention.mjs";
+import { createAlertForwarder, createCollector, createMemoryOutbox, createSiemShipper, type SiemBatch } from "./siem/siem.mjs";
+import { createAadhaarHandling, createMemoryVaultAdapter, withAadhaarRedaction } from "./aadhaar/aadhaar.mjs";
+import { checkFixtures, evaluate, kitSuites, loadControls, runSuites } from "./compliance/compliance.mjs";
 
 declare const registerFiles: { dataInventory: unknown; purposeRegister: unknown; recipientRegister: unknown };
 declare const permissionsJson: Parameters<typeof loadCatalogue>[0];
@@ -369,6 +379,108 @@ void persisted.ready.then(() => persisted.configure({ id: "s1", type: "staff" },
 // 10's guard with exemptions and the no-session rule.
 void createCsrfGuard({ auditRecorder, eventLogger: { warn: async () => {} } }, { allowedOrigins: ["https://app.example.in"],
   securityPurposeId: "security-monitoring", noSession: "origin", exempt: [{ method: "POST", path: "/api/cm/:id/consents", reason: "HMAC-signed" }] });
+
+// ---- Batch 5: 06, 08, 11, 15, 16, 20, 29, 37 and 39, in the README's order, with no cast -----------------------------
+
+// 16 first: the forwarder is every utility's alertSink. 08's one filter goes to 13 (and 14, 15, 16).
+const siemOutbox = createMemoryOutbox();
+const forwarder = createAlertForwarder({ alertSink, outbox: siemOutbox, clockSource }, { source: "api" });
+const redactionFilter = createRedactionFilter({ secretStore });
+const auditRecorder5 = createAuditRecorder({ adapter: auditMemory(), clockSource, alertSink: forwarder, redactionFilter });
+void auditRecorder5;
+// 20: the one contactSource, of the shared type; 01, 18, 19, 30 and 31 take it as it is (with current(language)).
+const contactSource5 = createContactSource({ adapter: contactMemory(), authorizationGuard, auditRecorder, alertSink: forwarder, clockSource,
+  eventLogger: { warn: () => {} }, purposeRegister: registers.purposeRegister },
+{ fallback: { role: "Privacy Team", name: "Privacy Team", email: "privacy@example.in", address: "1 MG Road, Bengaluru", isDpo: false },
+  purposeId: "privacy-duties", languages: ["en", "hi"] });
+const sharedContact: ContactSource = contactSource5;
+void sharedContact;
+void createNoticeRegistry({ adapter: noticeMemory(), purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
+  retentionSchedule, contactSource: contactSource5, authorizationGuard, auditRecorder, alertSink: forwarder, clockSource, notifier },
+{ noticePurposeId: "privacy-duties", links: { notice: "/privacy", withdraw: "/w", rights: "/r", grievance: "/g", board: "https://board.example.in" } });
+void contactSource5.update(ctx.actorId, { role: "DPO", name: "DPO", email: "dpo@example.in", isDpo: true }, ctx).then((r) => r.republish);
+// 29 into 12: the real verifier replaces `captchaVerifier: null, captcha: "none"`.
+const captchaVerifier = createCaptchaVerifier({ fetch: globalThis.fetch, secretStore, adapter: captchaMemory(), clockSource, alertSink: forwarder,
+  eventLogger: { warn: () => {} }, auditRecorder, recipientRegister: registers.recipientRegister },
+{ provider: "turnstile", siteKey: "0x4AAAAAAA", hostnames: ["app.example.in"], recipientId: "captcha-provider", securityPurposeId: "security-monitoring" });
+void captchaVerifier.widget("signup").siteKey;
+const authThrottle5 = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier, notifier, auditRecorder,
+  alertSink: forwarder, clockSource, authorizationGuard }, { securityPurposeId: "security-monitoring" });
+// 06 after 14: 12's 200 goes to afterPassword; the second step creates the 09 session.
+const mfa = createMfa({ adapter: mfaMemory(), authPolicy: loadAuthPolicy({ routes: [{ method: "POST", path: "/api/login", kind: "password", factors: ["password"] },
+  { method: "POST", path: "/api/login/second", kind: "second-factor", factors: ["passkey", "totp", "recovery"] }] }),
+sessionStore, rateLimiter, attempts, auditRecorder, authorizationGuard, roleStore, secretStore, notifier, alertSink: forwarder, clockSource,
+credentialStore: { isBreached: async (_pw: string) => false, setPasswordHash: async (_id: string, _h: string) => {} }, identityVerifier,
+webauthnVerifier: {                                                       // the host's WebAuthn library
+  verifyAssertion: async () => ({ verified: false, origin: "https://app.example.in", rpId: "example.in", userVerified: false }),
+  verifyRegistration: async () => ({ verified: false, origin: "https://app.example.in", rpId: "example.in", credentialId: "c", publicKey: null }) },
+identityProviderClient: { jwks: async (_issuer: string) => ({ keys: [] }) } },
+{ securityPurposeId: "security-monitoring", origin: "https://app.example.in", rpId: "example.in" });
+void (async () => {
+  const out = await authThrottle5.signin(httpReq, { identifier: httpReq.body.identifier }, async () => ({ ok: true, accountId: "s1" }), publicCtx);
+  if (out.status !== 200) return;
+  const next = await mfa.afterPassword(publicCtx, { route: { method: "POST", path: "/api/login" }, accountId: out.accountId,
+    identifierHash: out.identifierHash, priorFailures: out.priorFailures });
+  const session = next.status === 200 ? next.session : (await mfa.complete(publicCtx, { challenge: next.challenge, method: "totp", code: "123456" })).session;
+  await sessionGuard.check(session.sessionId, { userInitiated: true });
+  await mfa.requireStepUp({ sessionRef: session.sessionRef, actorId: session.actorId, actorType: session.actorType }, "export.bulk");
+})();
+// 19 and 31 take 06's step-up identityVerifier (other strengths go to the host's).
+void createAccessExport({ identityVerifier: mfa.identityVerifier, authorizationGuard, rateLimiter, requestRegister, auditRecorder, clockSource,
+  alertSink: forwarder, dataInventory: registers.dataInventory, purposeRegister: registers.purposeRegister, recipientRegister: registers.recipientRegister,
+  disclosureLog, contactSource: contactSource5, storeReaders: {} }, { purposeId: "privacy-duties" });
+const requestRegister5 = createRequestRegister({ adapter: requestMemory(), clockSource, auditRecorder, alertSink: forwarder,
+  identityVerifier: mfa.identityVerifier, contactSource: contactSource5, purposeRegister: registers.purposeRegister, purposeId: "privacy-duties",
+  serviceActorId: "rights-desk", deadlines: { grievance: 30 } });
+// 11 after 09: a refresh family wraps a 09 session; `active` resets 09's idle timer through sessionGuard.check.
+const tokenIssuer = createTokenIssuer({ secretStore, sessionStore, sessionGuard, adapter: tokenMemory(), auditRecorder, clockSource },
+  { issuer: "https://auth.example.in", signingKey: { name: "token-signing-key", alg: "EdDSA" }, audiences: { "orders-api": ["orders:read"] },
+    securityPurposeId: "security-monitoring" });
+const tokenValidator = createTokenValidator({ keySource: { fetchJwks: async () => tokenIssuer.jwks() }, clockSource, alertSink: forwarder },
+  { issuer: "https://auth.example.in", audience: "orders-api", algorithms: ["EdDSA"] });
+void tokenIssuer.refresh("rt1_x", { clientId: "mobile-app", active: true }, publicCtx).then((r) => r.access_token);
+void tokenValidator.fromRequest(httpReq).then((t) => authorizationGuard.require({ id: t.actorId, type: t.actorType }, "orders:read"));
+// 08 after 14's hasher; its eraser into 17's storeErasers. 39 with 05's cipher; its eraser too.
+const idsAdapter = idsMemory();
+const actorRegistry = createActorRegistry({ adapter: idsAdapter, identifierHasher, auditRecorder, clockSource, alertSink: forwarder, sessionStore,
+  purposeRegister: registers.purposeRegister }, { purposeId: "account-admin" });
+void actorRegistry.register(ctx, { actorType: "user", loginName: "priya@example.in" });
+const identityEraser = createIdentityEraser({ adapter: idsAdapter }, { classIds: ["account.identifiers"] });
+const aadhaar = createAadhaarHandling({ adapter: createMemoryVaultAdapter(), fieldCipher, authorizationGuard, auditRecorder,
+  purposeRegister: registers.purposeRegister, dataInventory: registers.dataInventory, alertSink: forwarder, clockSource },
+{ need: "number", storage: "vault", reveal: "service-role", legalBasis: { "kyc-check": "TBD — legal owner" } });
+void aadhaar.collect(ctx, { subjectId: "u1", purposeId: "kyc-check", number: "234567890124" }).then((k) => k.referenceKey);
+void withAadhaarRedaction(redactionFilter).text("x");
+const legalHoldRegister5 = createLegalHoldRegister({ adapter: createMemoryHoldAdapter(), dataInventory: registers.dataInventory, clockSource });
+void createErasureQueue({ adapter: createMemoryQueueAdapter(), dataInventory: registers.dataInventory, recipientRegister: registers.recipientRegister,
+  legalHoldRegister: legalHoldRegister5, retentionSchedule, processingLog: { lastProcessedAt: async () => null },
+  storeErasers: { "postgres-main": { restrict: async () => {}, erase: async () => {}, holds: async () => false },
+    "identity-store": identityEraser, "aadhaar-vault": aadhaar.storeEraser },
+  processorNotifier, requestRegister: requestRegister5, notifier, auditRecorder, alertSink: forwarder, clockSource, erasurePurposeId: "privacy-duties",
+  purposeRegister: registers.purposeRegister, erasureLedger: createMemoryErasureLedger() });
+// 15 after 17: the same holds; the schedule file's logType rows.
+const logAdapter = createMemoryLogAdapter();
+const logPlan = loadLogPlan({ logInventory: JSON.parse(readText("docs/dpdp/log-inventory.json")), retentionSchedule: JSON.parse(readText("docs/dpdp/retention-schedule.json")) },
+  { recipientRegister: registers.recipientRegister, dataInventory: registers.dataInventory });
+const logExpiryJob = createLogExpiryJob({ logPlan, logStores: { "audit-db": createMemoryLogStore() }, legalHoldRegister: legalHoldRegister5,
+  adapter: logAdapter, auditRecorder, alertSink: forwarder, clockSource, purposeId: "privacy-duties" });
+void logExpiryJob.run({ dryRun: true });
+const logIntegrity = createLogIntegrity({ adapter: logAdapter, secretStore, alertSink: forwarder, clockSource });
+// 16's batch is the shared LogBatch: 15 seals it as it is.
+const collector = createCollector({ secretStore, redactionFilter, alertSink, clockSource }, { senders: { api: { keyName: "siem-sender-key" } } });
+const siemStore = { send: async (batch: SiemBatch) => {
+  const shared: LogBatch<unknown> = batch;
+  const manifest = await logIntegrity.seal(batch);
+  const accepted = await collector.accept("api", shared);
+  return { acknowledged: manifest.digest === batch.digest && accepted.accepted === batch.count };
+} };
+void createSiemShipper({ outbox: siemOutbox, siemStore, secretStore, redactionFilter, alertSink, clockSource, auditRecorder },
+  { source: "api", keyName: "siem-sender-key", capacity: 100_000, securityPurposeId: "security-monitoring" });
+// 37: 28's scanner is the shared piiScanner; the gate reads the controls and the kit's own suites.
+const piiScanner: PiiScanner = { scanText };
+void checkFixtures([{ path: "test/fixtures/users.json", text: "{}" }], { piiScanner });
+void loadControls("skill/controls").then(async (controls) => evaluate({ controls, results: await runSuites(kitSuites(controls, "skill/utilities")) },
+  { clockSource, gate: ["02", "03", "13", "17", "19"] }).ok);
 
 // The retired shapes no longer fit (each line must fail to compile).
 const correctionDeps = { correctionFieldRules: loadFieldRules(fieldRules, registers.dataInventory), correctionStore: createMemoryCorrectionStore(),

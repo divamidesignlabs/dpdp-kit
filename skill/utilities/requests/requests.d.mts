@@ -4,6 +4,8 @@
 
 /** The one rateLimiter of 12 (../shared-bindings.d.mts): the intake calls `consume("rights-request", key)` (README). */
 export type { RateLimiter } from "../shared-bindings.mjs";
+import type { Contact, ContactSource } from "../shared-bindings.mjs";
+export type { Contact, ContactSource };
 
 export type RequestType =
   | "access" | "correction" | "erasure" | "withdrawal" | "objection" | "grievance" | "nomination" | "nominee_action";
@@ -174,16 +176,7 @@ export interface IdentityVerifier {
     ref?: string;
   }>;
 }
-/** The contact block of 20 (conventions `contactSource.current()`). `email` is required. */
-export interface Contact {
-  role: string;
-  name: string;
-  email: string;
-  phone?: string;
-  address?: string;
-  isDpo: boolean;
-}
-export interface ContactSource<C extends Contact = Contact> { current(): C | Promise<C> }
+// Contact and ContactSource (20's contactSource): the one shape, in ../shared-bindings.d.mts.
 export interface NominationStore {
   isActiveNominee(subjectId: string, nomineeId: string): boolean | Promise<boolean>;
   /** true once the D6 review approved proof of death or incapacity for this nominee and person. */

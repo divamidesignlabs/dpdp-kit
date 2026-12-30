@@ -2,6 +2,9 @@
 // Keep in step with notice.mjs. notice.test.mjs does not check this file: run the commands in README.md,
 // section "TypeScript", after changing either file.
 
+import type { Contact, ContactSource } from "../shared-bindings.mjs";
+export type { Contact, ContactSource };
+
 export type ActorType = "user" | "staff" | "service";
 export type RouteName = "withdraw" | "rights" | "grievance" | "board";
 export type SendReason = "pre-commencement" | "older-version" | "material-change" | "third-party";
@@ -84,15 +87,8 @@ export interface RetentionFrames {
   provisional?: string;
 }
 
-/** The contact block of 20 (conventions `contactSource.current()`): `{ role, name, email, phone?, address?, isDpo }`. */
-export interface NoticeContact {
-  role: string;
-  name: string;
-  email: string;
-  phone?: string;
-  address?: string;
-  isDpo: boolean;
-}
+/** The contact block of 20 (`contactSource.current(language)`): the shared `Contact` of ../shared-bindings.d.mts. */
+export type NoticeContact = Contact;
 
 /** One language variant of one version, exactly as hashed and stored. */
 export interface NoticeDocument {
@@ -221,7 +217,7 @@ export interface NoticeDeps<Tx = unknown> {
   /** Required with D2 "include": the periods, keyed by data class (the same schedule 17 erases by). */
   retentionSchedule?: RetentionScheduleLookup;
   /** Control 20. Only CONTACT_FIELDS are copied; a contact with no `email` cannot be published. */
-  contactSource: { current(): MaybePromise<NoticeContact> };
+  contactSource: ContactSource;
   /** `require` throws when refused; its result's actorId and actorType (the 07 Decision) label the publish event. */
   authorizationGuard: {
     require(actor: string, permission: string, subjectId?: string | null, ctx?: { requestId?: string; sourceAddress?: string | null }): unknown;

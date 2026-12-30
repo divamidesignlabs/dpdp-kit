@@ -1,6 +1,9 @@
 // Types for compliance.mjs, so TypeScript projects can import it without allowJs or hand-written types.
 // Keep in step with compliance.mjs. Run the command in README.md, section "TypeScript", after changing either file.
 
+import type { PiiScanHit, PiiScanner } from "../shared-bindings.mjs";
+export type { PiiScanHit, PiiScanner };
+
 export declare const SCHEMA: "dpdp-kit/compliance-evidence@1";
 /** D5 default gate: 02, 03, 13, 17, 19. */
 export declare const DEFAULT_GATE: readonly string[];
@@ -22,8 +25,7 @@ export declare function toHttp(error: unknown): { status: number; body: { error:
 // ---- Bindings -------------------------------------------------------------------------------------------------------
 
 export interface ClockSource { now(): Date }
-/** 28's scanner (`scanText` from utilities/masking): hits carry kind and position, never the value. */
-export interface PiiScanner { scanText(text: string): ReadonlyArray<{ kind: string; line: number; column: number }> }
+// PiiScanner (28's `scanText` from utilities/masking): the one shape, in ../shared-bindings.d.mts.
 
 // ---- Controls -------------------------------------------------------------------------------------------------------
 

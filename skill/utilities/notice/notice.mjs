@@ -230,10 +230,11 @@ export function createNoticeRegistry(deps, options) {
     return { purposes, routes: Object.fromEntries(ROUTES.map((k) => [k, { href: links[k] }])) };
   }
 
-  async function readContact(problems) {
-    const c = await contactSource.current();
+  /** The contact in one language (20 D5: role, name and address may be worded per language). Before any transaction. */
+  async function readContact(problems, language) {
+    const c = await contactSource.current(language);
     const out = Object.fromEntries(CONTACT_FIELDS.filter((f) => c?.[f] != null).map((f) => [f, c[f]]));
-    if (typeof out.email !== "string" || !out.email) problems.push("contactSource.current() has no email (see 20)");
+    if (typeof out.email !== "string" || !out.email) problems.push(`contactSource.current(${JSON.stringify(language)}) has no email (see 20)`);
     return out;
   }
 
@@ -370,7 +371,8 @@ export function createNoticeRegistry(deps, options) {
     const variantLangs = uniq([...langs, ...Object.keys(contents).map(normaliseLanguage)]);
     if (variantLangs.includes(null)) problems.push("a content key is not a language tag");
     const facts = await registerFacts(problems, { allowProvisional: allowProvisional === true });
-    const contact = await readContact(problems);
+    const contacts = {};
+    for (const l of uniq(variantLangs.filter(Boolean))) contacts[l] = await readContact(problems, l);   // one per language variant
     const byLang = Object.fromEntries(Object.entries(contents).map(([k, v]) => [normaliseLanguage(k), v]));
     const read = Object.fromEntries(variantLangs.filter(Boolean).map((l) => [l, readContent(l, byLang[l], facts, problems)]));
     if (problems.length) throw new NoticeError(400, "notice_incomplete", "the notice is missing required items", uniq(problems));
@@ -385,7 +387,7 @@ export function createNoticeRegistry(deps, options) {
       const publishedAt = clockSource.now().toISOString();
       const variants = {};
       for (const [l, r] of Object.entries(read)) {
-        const document = { version, language: l, publishedAt, fullNoticeHref: links.notice, ...r, contact };
+        const document = { version, language: l, publishedAt, fullNoticeHref: links.notice, ...r, contact: contacts[l] };
         variants[l] = { document, hash: hashDocument(document) };
       }
       const prevDoc = prev ? (await verified(prev, prev.variants[fallback] ? fallback : Object.keys(prev.variants)[0], { alert: false })).document : null;
@@ -501,7 +503,7 @@ export function createNoticeRegistry(deps, options) {
     try { const c = await current(fallback); doc = c.document; docProvisional = c.provisional; } catch (e) { problems.push(`no notice: ${e.code ?? "error"}`); }
     // A provisional notice is compared with the registers as published: a period still TBD is not a new gap.
     const facts = await registerFacts(problems, { allowProvisional: docProvisional });
-    const contact = await readContact(problems);
+    const contact = await readContact(problems, doc?.language ?? fallback);
     if (doc) {
       const want = new Set(factKeys(facts, { named }));
       const have = new Set(factKeys(doc, { named }));

@@ -432,6 +432,9 @@ test("T16 every event type is logged with canonical fields, failures carry a cat
   const { secret, session } = await a.enrolTotp("u2");
   const ch = await a.password("u2");
   await failed(a.mfa.complete(a.anon(), { challenge: ch.challenge, method: "totp", code: "000000" }));
+  // 13's actor rule: a second-factor failure after a correct password names the account the password proved, never anonymous.
+  const mfaFail = a.records("auth.mfa").find((r) => r.outcome === "failure");
+  assert.deepEqual([mfaFail.actorId, mfaFail.actorType, mfaFail.subjectId, mfaFail.failureCategory], ["u2", "user", "u2", "bad_otp"]);
   a.advance(16 * 60_000);
   const su = await a.mfa.beginStepUp(session, a.ctxOf(session));
   await a.mfa.completeStepUp(session, a.ctxOf(session), { challenge: su.challenge, method: "totp", code: a.code(secret) });

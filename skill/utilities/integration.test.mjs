@@ -1,11 +1,13 @@
-// Kit-level test: the twenty utilities wired together with their DEFAULT options and no adapter, wrapper or second
+// Kit-level test: the twenty-nine utilities wired together with their DEFAULT options and no adapter, wrapper or second
 // recorder in between, as a host app would wire them. Each utility's own tests prove its control; this file proves
 // that their contracts fit (purposeId on every event, role fields, D2 failure modes, list events, types of calls,
 // for batch 2: the 31 register's verify / close rules, rightsRequestId, the erasure hand-over and its close; for
 // batch 3: the real sessionStore and rateLimiter in place of stubs, 12's sign-in flow recorded by 14 on one hasher,
 // role removal ending sessions, CSRF and public rate-limit refusals in the audit trail; for batch 4: 04's real
 // disclosureLog fed by purposeCheck.disclose, refusals, objections, 05's sealed fields, 32's guardian check through 02,
-// 30's breach notices and 28's non-prod guard).
+// 30's breach notices and 28's non-prod guard; for batch 5: 20's real contactSource, 29's verifier in 12's sign-in, 12
+// then 06's second step into a 09 session, 19 with 06's step-up, 11's tokens on 09, 08's eraser through 17 with its
+// ledger, 15's expiry and a 17 hold, 16's forwarder and shipper with 15's digest, 39 with 05's cipher, and 37's gate).
 // Run: node --test skill/utilities/*.test.mjs skill/utilities/*/*.test.mjs
 
 import assert from "node:assert/strict";
@@ -34,6 +36,17 @@ import { createFieldCipher, isSealedValue, loadFieldLists } from "./minimise/min
 import { createNonProdGuard } from "./masking/masking.mjs";
 import { createBreachNotices, createMemoryAdapter as createBreachAdapter } from "./breach/breach.mjs";
 import { createGuardian, createMemoryOrderAdapter, guardianConsentGuard } from "./guardian/guardian.mjs";
+import { createContactSource, createMemoryAdapter as createContactAdapter, validateContact } from "./contact/contact.mjs";
+import { createCaptchaVerifier, createMemoryAdapter as createCaptchaStore } from "./captcha/captcha.mjs";
+import { base32Decode, createMemoryAdapter as createMfaAdapter, createMfa, loadAuthPolicy, totpCode } from "./mfa/mfa.mjs";
+import { createMemoryAdapter as createTokenAdapter, createTokenIssuer, createTokenValidator } from "./tokens/tokens.mjs";
+import { createActorRegistry, createIdentityEraser, createMemoryAdapter as createIdsAdapter, createRedactionFilter } from "./ids/ids.mjs";
+import { createLogExpiryJob, createLogIntegrity, createMemoryLogAdapter, createMemoryLogStore, loadLogPlan } from "./logretention/logretention.mjs";
+import { createAlertForwarder, createCollector, createMemoryOutbox, createSiemShipper } from "./siem/siem.mjs";
+import { HSM_PROTECTION, createAadhaarHandling, createMemoryVaultAdapter, verhoeffValid } from "./aadhaar/aadhaar.mjs";
+import { evaluate, kitSuites, loadControls, runSuites } from "./compliance/compliance.mjs";
+import { generateKeyPairSync } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 const SECURITY = "security-monitoring";
 const row = (cls, purposeIds) => ({
@@ -255,7 +268,41 @@ const PROFILES_2 = {
   p1: { isChild: false, preferredLanguage: "en", registeredChannels: ["email"] },
 };
 const GOVID_KEY = "field-key-govid";
-const CONTACT = { role: "Data Protection Officer", name: "Data Protection Officer", email: "dpo@example.in", isDpo: true };
+const CONTACT = { role: "Data Protection Officer", name: "Data Protection Officer", email: "dpo@example.in",
+  address: "Example Learning Pvt Ltd, 1 MG Road, Bengaluru 560001", isDpo: true };
+/**
+ * 20's real contactSource. Its table already holds the decided contact (version 1, saved by an earlier deploy through
+ * `update`), so it starts decided: no provisional alert, and 01, 18, 19, 30 and 31 read it with `current(language)`.
+ */
+function realContactSource({ authorizationGuard, auditRecorder, alertSink, clockSource, purposeRegister, eventLogger }) {
+  const adapter = createContactAdapter();
+  const { record } = validateContact(CONTACT);
+  void adapter.transaction((tx) => adapter.append(tx, { version: 1, ...record, changedAt: "2026-12-01T00:00:00.000Z", changedBy: "a1",
+    changedFields: ["address", "email", "isDpo", "name", "role"] }));            // queued before the source's first read
+  return createContactSource({ adapter, authorizationGuard, auditRecorder, alertSink, clockSource, purposeRegister,
+    eventLogger: eventLogger ?? { warn: async (message) => { throw new Error(`contactSource fell back: ${message}`); } } },
+  { fallback: { role: "Privacy Team", name: "Privacy Team", email: "privacy@example.in", address: CONTACT.address, isDpo: false },
+    purposeId: DUTIES });
+}
+/**
+ * 29's real verifier with a fake provider (`fetch`): a token "human:<action>:<n>" passes for that action, once (the
+ * verifier's own single-use store refuses a replay); anything else is a failed check.
+ */
+const CAPTCHA_PROVIDER = { id: "captcha-provider", name: "Example CAPTCHA Pvt Ltd", role: "processor", dataClasses: ["network.ip"],
+  purposeIds: [SECURITY], ground: "s.7(a)", country: "IN", region: "ap-south-1", codeRef: "src/dpdp/captcha.ts",
+  contract: { ref: "DPA-CAPTCHA-1", date: "2026-11-01", securityClauses: true, eraseOnInstruction: true } };
+function realCaptchaVerifier({ secretStore, clockSource, alertSink, auditRecorder, recipientRegister }) {
+  const fetch = async (_url, init) => {
+    const [kind, action] = String(new URLSearchParams(init.body).get("response")).split(":");
+    return { ok: true, status: 200, json: async () => (kind === "human"
+      ? { success: true, hostname: "app.example.in", action, challenge_ts: clockSource.now().toISOString() }
+      : { success: false, "error-codes": ["invalid-input-response"] }) };
+  };
+  return createCaptchaVerifier({ fetch, secretStore, adapter: createCaptchaStore(), clockSource, alertSink, auditRecorder, recipientRegister,
+    eventLogger: { warn: () => {} } },
+  { provider: "turnstile", siteKey: "0x4AAAAAAA-site-key", hostnames: ["app.example.in"], recipientId: CAPTCHA_PROVIDER.id,
+    securityPurposeId: SECURITY });
+}
 const LINKS = { notice: "/privacy", withdraw: "/privacy/consents", rights: "/privacy/requests", grievance: "/privacy/grievance",
   board: "https://board.example.in/complaints" };
 const NOTICE_TEXT = {
@@ -330,7 +377,7 @@ function app2({ breachSubjects = ["u1", "c1"] } = {}) {
   const authorizationGuard = createAuthorizationGuard({ catalogue: loadCatalogue(CATALOGUE_2), roleStore, auditRecorder, alertSink, clockSource,
     securityPurposeId: SECURITY, purposeRegister: registers.purposeRegister,
     scopeResolver: createScopeResolver({ profile: async () => ({ tenantId: "t1" }) }) });
-  const contactSource = { current: async () => CONTACT };
+  const contactSource = realContactSource({ authorizationGuard, auditRecorder, alertSink, clockSource, purposeRegister: registers.purposeRegister });   // 20
   // Host bindings, in the shared shapes of conventions.md.
   const identityVerifier = { verify: async ({ subjectId, strength, proof, session }) => {
     verifications.push({ subjectId, strength });
@@ -874,6 +921,9 @@ const CATALOGUE_3 = {
   },
 };
 const ACCOUNTS_3 = { "asha@example.in": { id: "u1", password: "right" } };
+// 27: the CAPTCHA provider is a recipient of the security purpose (29 R12 refuses to start otherwise).
+const REGISTERS_3 = { ...REGISTERS_2, recipientRegister: [...REGISTERS_2.recipientRegister, CAPTCHA_PROVIDER],
+  purposeRegister: REGISTERS_2.purposeRegister.map((p) => (p.id === SECURITY ? { ...p, recipients: [CAPTCHA_PROVIDER.id] } : p)) };
 const ORIGIN = "https://app.example.in";
 
 function app3() {
@@ -881,15 +931,16 @@ function app3() {
   let now = new Date("2026-12-29T10:00:00.000Z");
   const clockSource = { now: () => new Date(now) };
   const alertSink = { raise: async (name, details) => { alerts.push({ name, ...details }); } };
-  const registers = loadRegisters(REGISTERS_2);
+  const registers = loadRegisters(REGISTERS_3);
   const auditAdapter = createAuditAdapter();
   const auditRecorder = createAuditRecorder({ adapter: auditAdapter, clockSource, alertSink });
   const clientAddressResolver = createClientAddressResolver();                 // 12's: the socket peer here, no proxies
   const auditContext = createAuditContext({ clientAddressResolver });         // records and counters see one address
   const secretStore = createSecretStore({
-    provider: createMemoryProvider({ "identifier-hmac-key": "b2".repeat(32) }), clockSource, alertSink,
+    provider: createMemoryProvider({ "identifier-hmac-key": "b2".repeat(32), "captcha-secret": "turnstile-secret-test-only" }), clockSource, alertSink,
     inventory: [{ name: "identifier-hmac-key", purpose: "identifier hashes for counters and records", owner: "security-lead", kind: "hmac-key",
-      minBytes: 32, encoding: "hex", rotationDays: null, noRotationReason: "a rotation resets every counter" }],
+      minBytes: 32, encoding: "hex", rotationDays: null, noRotationReason: "a rotation resets every counter" },
+    { name: "captcha-secret", purpose: "29's provider secret", owner: "security-lead", kind: "api-key", minBytes: 16, rotationDays: 365 }],
   });
   // One simulated database connection: the role store reads through the session adapter's queue, as a guard whose
   // roles live in the app's SQLite file would. A guard asked inside a session transaction would wait forever.
@@ -905,9 +956,9 @@ function app3() {
   const roleAdmin = createRoleAdmin({ authorizationGuard, roleStore, auditRecorder, alertSink, clockSource, securityPurposeId: SECURITY, sessionStore });
   const identifierHasher = createIdentifierHasher({ secretStore });           // ONE hasher: 12 counts on it, 14 records it
   const rateLimiter = createRateLimiter({ store: createMemoryStore(), clockSource, alertSink });   // no options at all
-  const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher,
-    captchaVerifier: { verify: async (token) => token === "human" }, notifier: { send: async () => {} }, auditRecorder, alertSink,
-    clockSource, authorizationGuard }, { securityPurposeId: SECURITY });
+  const captchaVerifier = realCaptchaVerifier({ secretStore, clockSource, alertSink, auditRecorder, recipientRegister: registers.recipientRegister });   // 29
+  const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier,
+    notifier: { send: async () => {} }, auditRecorder, alertSink, clockSource, authorizationGuard }, { securityPurposeId: SECURITY });
   // 14 R13: the README wires a durable spool (its own SQLite file); this in-memory one stands in for it and says so.
   const attemptSpool = { ...createMemoryEventBuffer(), durable: true };
   const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink, eventBuffer: attemptSpool }, { purposeId: SECURITY });
@@ -916,7 +967,7 @@ function app3() {
     { allowedOrigins: [ORIGIN], securityPurposeId: SECURITY });
   const requestRegister = createRequestRegister({ adapter: createRequestAdapter(), clockSource, auditRecorder, alertSink,
     identityVerifier: { verify: async ({ proof }) => (proof?.otp === "246810" ? { verified: true, subjectId: "u1", method: "otp", ref: "otp-1" } : { verified: false }) },
-    contactSource: { current: async () => CONTACT },
+    contactSource: realContactSource({ authorizationGuard, auditRecorder, alertSink, clockSource, purposeRegister: registers.purposeRegister }),
     purposeRegister: registers.purposeRegister, purposeId: DUTIES, serviceActorId: "rights-desk", deadlines: { grievance: 30 } });
   const httpReq = (extra = {}) => ({ method: "POST", path: "/api/signin", socket: { remoteAddress: "203.0.113.9" }, headers: {}, requestId: "req-3", ...extra });
   const verifyCalls = [];
@@ -925,7 +976,8 @@ function app3() {
    * The sign-in route of attempts/README.md and session/README.md: 12 decides and counts; 14 records 12's result, a
    * failure with outcomeFor, a success inside 09's session transaction; then the session's CSRF token (10).
    */
-  async function signin(identifier, password, { captchaToken = "human" } = {}) {
+  let solved = 0;                                                            // each attempt solves a new CAPTCHA (single use)
+  async function signin(identifier, password, { captchaToken = `human:signin:${++solved}` } = {}) {
     const req = httpReq();
     const ctx = auditContext.fromRequest(req, { publicRoute: true });
     const out = await authThrottle.signin(req, { identifier, captchaToken }, async () => {
@@ -1136,4 +1188,335 @@ test("batch 3 demo: a route's 429 is recorded under the route's own event type (
   for (let i = 0; i < 2; i++) await limited(a.httpReq({ method: "GET", path: "/api/courses", socket: { remoteAddress: "198.51.100.7" } }));
   assert.deepEqual(a.records().filter((r) => r.failureCategory === "rate_limited").map((r) => [r.eventType, r.resourceType, r.outcome, r.actorId]),
     [["request.open", "request", "denied", "anonymous"], ["data.read", "endpoint", "denied", "anonymous"]]);
+});
+
+// ---- Batch 5: 06, 08, 11, 15, 16, 20, 29, 37, 39 with the others, on default options, in the README's order -------
+
+const ACCOUNT = "account-admin";
+const KYC = "kyc-check";
+const rowAt = (cls, purposeIds, storeName, fields) => ({ ...row(cls, purposeIds), fields,
+  store: { name: storeName, country: "IN", region: "ap-south-1", encrypted: true } });
+const REGISTERS_5 = {
+  dataInventory: [rowAt("contact.email", [ACCOUNT, DUTIES], "postgres-main", ["email"]),
+    rowAt("account.identifiers", [ACCOUNT, DUTIES], "identity-store", ["loginNameHash"]),     // 08's registry: hashes only
+    rowAt("network.ip", [SECURITY], "postgres-main", ["ip"]),
+    rowAt("identity.aadhaar", [KYC], "aadhaar-vault", ["aadhaarNumber"]),                       // 39's vault, sealed by 05
+    rowAt("identity.aadhaar-ref", [KYC], "postgres-main", ["aadhaarRef", "aadhaarLast4"])],
+  purposeRegister: [
+    purpose(ACCOUNT, "s.7(a)", "service", ["contact.email", "account.identifiers"]),
+    purpose(SECURITY, "s.7(a)", "service", ["network.ip"], { recipients: [CAPTCHA_PROVIDER.id] }),
+    purpose(DUTIES, "s.7(d)", "legal", ["contact.email", "account.identifiers"], { groundBasis: "DPDP Act s.5, s.11 to s.14; r.8(3)" }),
+    purpose(KYC, "consent", "service", ["identity.aadhaar", "identity.aadhaar-ref"]),
+  ],
+  recipientRegister: [CAPTCHA_PROVIDER],
+};
+const CATALOGUE_5 = {
+  version: "2026-12-30",
+  permissions: {
+    "mfa:revoke": { self: true, event: null }, "mfa:reset": { event: null }, "mfa:link": { event: null },     // conventions, batch 5
+    "personal-data:export": { self: true, purposeId: DUTIES }, "aadhaar:reveal": { event: null }, "contact:manage": { event: null },
+  },
+  roles: { "support-agent": { permissions: ["mfa:revoke", "mfa:reset"] }, "aadhaar-revealer": { permissions: ["aadhaar:reveal"] } },
+};
+// One schedule file (conventions, retentionSchedule): classId rows are 17's, the logType row is 15's.
+const SCHEDULE_5 = [
+  { classId: "contact.email", retainDays: 365, basis: "r.8(3) minimum", owner: "DPO" },
+  { classId: "account.identifiers", retainDays: 365, basis: "r.8(3) minimum", owner: "DPO" },
+  { classId: "network.ip", retainDays: 180, basis: "CERT-In directions", owner: "security-lead" },
+  { classId: "identity.aadhaar", retainDays: 365, basis: "r.8(3) minimum", owner: "DPO" },
+  { classId: "identity.aadhaar-ref", retainDays: 365, basis: "r.8(3) minimum", owner: "DPO" },
+  { logType: "audit", kind: "audit", stores: ["audit-db"], ceilingDays: null, basis: "r.8(3)", owner: "security-lead",
+    readers: ["support-agent"], integrity: "signed-digest", holdClasses: [] },
+];
+const LOG_INVENTORY = { reviewedAt: "2026-12-01", stores: [{ store: "audit-db", content: "13 audit records", owner: "security-lead",
+  location: { country: "IN", region: "ap-south-1" }, kind: "live", periodDays: 366, disposal: "row-delete" }] };
+const LOGIN_5 = { method: "POST", path: "/api/login" };
+const ACCOUNTS_5 = { "asha@example.in": { id: "u1", password: "a long pass phrase" }, "sam@example.in": { id: "s1", password: "staff pass phrase" } };
+const SIEM_KEY = "siem-sender-key";
+const AADHAAR = (() => { for (let d = 0; d < 10; d++) if (verhoeffValid(`23456789012${d}`)) return `23456789012${d}`; throw new Error("none"); })();
+const ed = generateKeyPairSync("ed25519");
+
+function app5() {
+  const alerts = [], sent = [], shipped = [];
+  let now = new Date("2026-12-30T10:00:00.000Z");
+  const clockSource = { now: () => new Date(now) };
+  const onCallSink = { raise: async (name, details) => { alerts.push({ name, ...details }); } };
+  // 16 first: every utility's alertSink is the forwarder, so each alert also reaches the SIEM (siem/README.md).
+  const siemOutbox = createMemoryOutbox();
+  const alertSink = createAlertForwarder({ alertSink: onCallSink, outbox: siemOutbox, clockSource }, { source: "api" });
+  const registers = loadRegisters(REGISTERS_5);
+  const hex = (b) => b.repeat(32);
+  const keys = { "identifier-hmac-key": hex("b2"), "mfa-seal-key": hex("c3"), "captcha-secret": "turnstile-secret-test-only",
+    "token-signing-key": ed.privateKey.export({ type: "pkcs8", format: "pem" }), "log-integrity-key": hex("d4"), [SIEM_KEY]: hex("e5"),
+    "aadhaar-vault-key": hex("f6") };
+  const secretStore = createSecretStore({ provider: createMemoryProvider(keys), clockSource, alertSink,
+    inventory: Object.keys(keys).map((name) => ({ name, purpose: name, owner: "security-lead",
+      kind: name === "token-signing-key" ? "signing-key" : name === "captcha-secret" ? "api-key" : "hmac-key", minBytes: 16,
+      rotationDays: null, noRotationReason: "test keys" })) });
+  const redactionFilter = createRedactionFilter({ secretStore });                           // 08: the one filter, 13 to 16
+  const auditAdapter = createAuditAdapter();
+  // 16's trigger (siem/README.md): each inserted audit record is copied into the outbox in the same write.
+  const auditRecorder = createAuditRecorder({ adapter: { ...auditAdapter, async insert(tx, record) {
+    const out = await auditAdapter.insert(tx, record);
+    await siemOutbox.transaction((t) => siemOutbox.enqueue(t, [{ kind: "audit", payload: record }]));
+    return out;
+  } }, clockSource, alertSink, redactionFilter });
+  const clientAddressResolver = createClientAddressResolver();
+  const auditContext = createAuditContext({ clientAddressResolver });
+  const roleStore = createMemoryRoleStore({ actors: { u1: "user", s1: "staff", s2: "staff", "svc-kyc": "service" },
+    assignments: [["s2", "support-agent"], ["svc-kyc", "aadhaar-revealer"]] });
+  const authorizationGuard = createAuthorizationGuard({ catalogue: loadCatalogue(CATALOGUE_5), roleStore, auditRecorder, alertSink, clockSource,
+    securityPurposeId: SECURITY, purposeRegister: registers.purposeRegister });
+  const { sessionStore, sessionGuard } = createSessions({ adapter: createSessionAdapter(), clockSource, alertSink, auditRecorder,
+    authorizationGuard, securityPurposeId: SECURITY });                                        // 09
+  const rateLimiter = createRateLimiter({ store: createMemoryStore(), clockSource, alertSink }, { policies: D1_ANSWERS });   // 12
+  const identifierHasher = createIdentifierHasher({ secretStore });                           // 14: one hasher for 08, 12, 14
+  const notifier = { send: async (subjectId, templateId, data) => { sent.push({ subjectId, templateId, data }); return { status: "sent" }; } };
+  const captchaVerifier = realCaptchaVerifier({ secretStore, clockSource, alertSink, auditRecorder, recipientRegister: registers.recipientRegister });   // 29
+  const authThrottle = createAuthThrottle({ rateLimiter, clientAddressResolver, identifierHasher, captchaVerifier, notifier, auditRecorder,
+    alertSink, clockSource, authorizationGuard }, { securityPurposeId: SECURITY });
+  const attempts = createAttemptRecorder({ auditRecorder, identifierHasher, alertSink, eventBuffer: { ...createMemoryEventBuffer(), durable: true } },
+    { purposeId: SECURITY });                                                                  // 14
+  // 06 after 14. Host bindings: the password list, the passkey library and the IdP keys (none used here).
+  const hostIdentityVerifier = { verify: async ({ subjectId, strength, proof }) => ({ verified: proof === "id-checked", subjectId, method: strength, ref: `${strength}-1` }) };
+  const mfa = createMfa({ adapter: createMfaAdapter(), authPolicy: loadAuthPolicy({ routes: [{ ...LOGIN_5, kind: "password", factors: ["password"] },
+    { method: "POST", path: "/api/login/second", kind: "second-factor", factors: ["passkey", "totp", "recovery"] }] }),
+  sessionStore, rateLimiter, attempts, auditRecorder, authorizationGuard, roleStore, secretStore, notifier, alertSink, clockSource,
+  credentialStore: { isBreached: async () => false, setPasswordHash: async () => {} }, identityVerifier: hostIdentityVerifier,
+  webauthnVerifier: { verifyAssertion: async () => ({ verified: false }), verifyRegistration: async () => ({ verified: false }) },
+  identityProviderClient: { jwks: async () => ({ keys: [] }) } },
+  { securityPurposeId: SECURITY, origin: "https://app.example.in", rpId: "example.in" });     // resetLinkMinutes TBD: mfa-provisional
+  // 11 after 09: every refresh family wraps a 09 session.
+  const tokenIssuer = createTokenIssuer({ secretStore, sessionStore, sessionGuard, adapter: createTokenAdapter(), auditRecorder, clockSource },
+    { issuer: "https://auth.example.in", signingKey: { name: "token-signing-key", alg: "EdDSA" }, audiences: { "orders-api": ["orders:read"] },
+      securityPurposeId: SECURITY });
+  const tokenValidator = createTokenValidator({ keySource: { fetchJwks: async () => tokenIssuer.jwks() }, clockSource, alertSink },
+    { issuer: "https://auth.example.in", audience: "orders-api", algorithms: ["EdDSA"] });
+  const contactSource = realContactSource({ authorizationGuard, auditRecorder, alertSink, clockSource, purposeRegister: registers.purposeRegister });   // 20, before 31
+  const requestRegister = createRequestRegister({ adapter: createRequestAdapter(), clockSource, auditRecorder, alertSink,
+    identityVerifier: mfa.identityVerifier, contactSource, purposeRegister: registers.purposeRegister, purposeId: DUTIES,
+    serviceActorId: "rights-desk", deadlines: { grievance: 30 } });                            // 31: step-up checked by 06
+  const retentionSchedule = createRetentionSchedule(SCHEDULE_5.filter((r) => "classId" in r));
+  const legalHoldRegister = createLegalHoldRegister({ adapter: createMemoryHoldAdapter(), dataInventory: registers.dataInventory, clockSource });
+  const fieldCipher = createFieldCipher({ dataInventory: registers.dataInventory, secretStore, auditRecorder, alertSink },
+    { highRiskClasses: { "identity.aadhaar": "aadhaar-vault-key" } });                         // 05
+  const aadhaar = createAadhaarHandling({ adapter: createMemoryVaultAdapter(), fieldCipher, authorizationGuard, auditRecorder,
+    purposeRegister: registers.purposeRegister, dataInventory: registers.dataInventory, alertSink, clockSource },
+  { need: "number", storage: "vault", reveal: "service-role", legalBasis: { [KYC]: "Statute X s.1 (counsel memo 7)" },
+    identityDocuments: ["aadhaar", "passport"], keyProtection: HSM_PROTECTION });              // 39 with 05's cipher
+  const idsAdapter = createIdsAdapter();
+  const actorRegistry = createActorRegistry({ adapter: idsAdapter, identifierHasher, auditRecorder, clockSource, alertSink, sessionStore,
+    purposeRegister: registers.purposeRegister }, { purposeId: ACCOUNT });                     // 08 after 14's hasher
+  const identityEraser = createIdentityEraser({ adapter: idsAdapter }, { classIds: ["account.identifiers"] });
+  const erasureLedger = createMemoryErasureLedger();
+  const erasureQueue = createErasureQueue({ adapter: createMemoryQueueAdapter(), dataInventory: registers.dataInventory,
+    recipientRegister: registers.recipientRegister, purposeRegister: registers.purposeRegister, legalHoldRegister, retentionSchedule,
+    processingLog: { lastProcessedAt: async () => "2026-12-01T00:00:00.000Z" },
+    storeErasers: { "postgres-main": { restrict: async () => {}, erase: async () => {}, holds: async () => false },
+      "identity-store": identityEraser, "aadhaar-vault": aadhaar.storeEraser },              // 08's and 39's erasers
+    processorNotifier: { stop: async () => ({ confirmed: true }), restrict: async () => ({ confirmed: true }), erase: async () => ({ confirmed: true }),
+      correct: async () => ({ confirmed: true }) },
+    requestRegister, notifier, auditRecorder, alertSink, clockSource, erasurePurposeId: DUTIES, erasureLedger });   // 17
+  const exporter = createAccessExport({ identityVerifier: mfa.identityVerifier, authorizationGuard, rateLimiter, requestRegister, auditRecorder,
+    clockSource, alertSink, ...registers, disclosureLog: createDisclosureLog({ adapter: createPurposeAdapter() }), contactSource,
+    storeReaders: { "postgres-main": async (subjectId) => [{ data: { email: `${subjectId}@example.in` } }],
+      "identity-store": async () => [], "aadhaar-vault": async () => [] } },
+  { purposeId: DUTIES });                                                                      // 19 with 06's step-up
+  // 15 after 17: the same legalHoldRegister and schedule file.
+  const logAdapter = createMemoryLogAdapter();
+  const logPlan = loadLogPlan({ logInventory: LOG_INVENTORY, retentionSchedule: SCHEDULE_5 },
+    { recipientRegister: registers.recipientRegister, dataInventory: registers.dataInventory });
+  const logStores = { "audit-db": createMemoryLogStore() };
+  const logExpiryJob = createLogExpiryJob({ logPlan, logStores, legalHoldRegister, adapter: logAdapter, auditRecorder, alertSink, clockSource,
+    purposeId: DUTIES });
+  const logIntegrity = createLogIntegrity({ adapter: logAdapter, secretStore, alertSink, clockSource });
+  // 16's shipper and the collector it sends to (here in process; in production over 16's HTTPS sender).
+  const collector = createCollector({ secretStore, redactionFilter, alertSink: onCallSink, clockSource },
+    { senders: { api: { keyName: SIEM_KEY } }, maxDriftMs: 1000 });
+  const siemStore = { send: async (batch) => { shipped.push(batch); const r = await collector.accept("api", batch); return { acknowledged: r.accepted === batch.count }; } };
+  const shipper = createSiemShipper({ outbox: siemOutbox, siemStore, secretStore, redactionFilter, alertSink: onCallSink, clockSource, auditRecorder },
+    { source: "api", keyName: SIEM_KEY, capacity: 100_000, securityPurposeId: SECURITY });
+
+  const httpReq = (extra = {}) => ({ method: "POST", path: "/api/login", socket: { remoteAddress: "203.0.113.9" }, headers: {}, requestId: "req-5", ...extra });
+  const publicCtx = () => auditContext.fromRequest(httpReq(), { publicRoute: true });
+  const ctxOf = (session) => auditContext.fromRequest(httpReq({ session: { actorId: session.actorId, actorType: session.actorType } }));
+  /** The sign-in route of mfa/README.md: 12 decides and counts, 14 records a failure, 06 takes a 200 to the second step. */
+  async function password(identifier, typed = ACCOUNTS_5[identifier]?.password) {
+    const req = httpReq();
+    const ctx = auditContext.fromRequest(req, { publicRoute: true });
+    const out = await authThrottle.signin(req, { identifier }, async () => {
+      const a = ACCOUNTS_5[identifier];                                    // the host's check (06's verifyPassword in production)
+      return { ok: a !== undefined && a.password === typed, accountId: a?.id ?? null };
+    }, ctx);
+    if (out.status !== 200) {
+      await attempts.record(ctx, { flow: "signin", channel: "web", identifierHash: out.identifierHash, accountId: out.accountId,
+        outcome: outcomeFor(out.failureCategory), category: out.failureCategory });
+      return out;
+    }
+    return mfa.afterPassword(ctx, { route: LOGIN_5, accountId: out.accountId, identifierHash: out.identifierHash, priorFailures: out.priorFailures });
+  }
+  const code = (secret) => totpCode(base32Decode(secret), Math.floor(now.getTime() / 30000));
+  const records = (type) => auditAdapter.records().filter((r) => !type || r.eventType === type);
+  return { alerts, sent, shipped, records, auditContext, sessionStore, sessionGuard, mfa, tokenIssuer, tokenValidator, contactSource,
+    requestRegister, exporter, actorRegistry, identityEraser, erasureQueue, erasureLedger, legalHoldRegister, aadhaar, fieldCipher,
+    logStores, logExpiryJob, logIntegrity, shipper, alertSink, redactionFilter, password, publicCtx, ctxOf, code, auditAdapter, auditRecorder,
+    advance: (ms) => { now = new Date(now.getTime() + ms); } };
+}
+
+/** A real use of a person's email by a job: 13's record names the class it processed (17's processingLog, 15's holds). */
+const recordUse = (a, ctx, subjectId) => a.auditRecorder.write({ ...ctx, eventType: "data.read", outcome: "success", subjectId,
+  resourceType: "contact", resourceId: subjectId, purposeId: ACCOUNT, dataClasses: ["contact.email"] });
+
+/** A staff account's first sign-in enrols a TOTP inside the challenge (06 D1), then signs in with password and code. */
+async function staffWithTotp(a) {
+  const first = await a.password("sam@example.in");
+  assert.deepEqual([first.status, first.enrolRequired], [202, true]);
+  const start = await a.mfa.startEnrolment({ challenge: first.challenge }, a.publicCtx(), { kind: "totp" });
+  await a.mfa.confirmEnrolment({ challenge: first.challenge }, a.publicCtx(), { factorId: start.factorId, code: a.code(start.secret) });
+  a.advance(31_000);                                                       // the next code is a new time step
+  return start.secret;
+}
+
+test("batch 5: 12's sign-in, then 06's second step, gives a new 09 session; a wrong code names the proved account, never anonymous", async () => {
+  const a = app5();
+  const secret = await staffWithTotp(a);
+  const ch = await a.password("sam@example.in");
+  assert.equal(ch.status, 202);
+  assert.equal(ch.session, undefined);                                     // no session before the second factor
+  await assert.rejects(a.mfa.complete(a.publicCtx(), { challenge: ch.challenge, method: "totp", code: "000000" }), (e) => e.status === 401);
+  const ch2 = await a.password("sam@example.in");
+  const { session } = await a.mfa.complete(a.publicCtx(), { challenge: ch2.challenge, method: "totp", code: a.code(secret) });
+  const view = await a.sessionGuard.check(session.sessionId, { userInitiated: true });
+  assert.deepEqual([view.actorId, view.actorType], ["s1", "staff"]);
+  const fail = a.records("auth.mfa").find((r) => r.outcome === "failure");
+  assert.deepEqual([fail.actorId, fail.actorType, fail.subjectId, fail.failureCategory], ["s1", "staff", "s1", "bad_otp"]);
+  assert.deepEqual(a.records("auth.mfa").filter((r) => r.outcome === "success").map((r) => r.actorId), ["s1", "s1"]);   // enrolment, then sign-in
+  assert.ok(a.records("auth.signin").every((r) => r.outcome === "success" && r.actorId === "s1"));   // one per password step
+  // An end user with no factor signs in on the password alone (06 D1).
+  const user = await a.password("asha@example.in");
+  assert.deepEqual([user.status, user.session.actorId], [200, "u1"]);
+  assert.deepEqual(a.alerts.map((x) => x.name), ["mfa-provisional"]);                           // D-value TBD, said once at start
+});
+
+test("batch 5: 19's download asks 06's step-up through identityVerifier; 31 records the step-up and closes the row", async () => {
+  const a = app5();
+  const secret = await staffWithTotp(a);
+  const ch = await a.password("sam@example.in");
+  const { session } = await a.mfa.complete(a.publicCtx(), { challenge: ch.challenge, method: "totp", code: a.code(secret) });
+  a.advance(31_000);
+  const ctx = a.ctxOf(session);
+  const asExportSession = { actorId: session.actorId, actorType: session.actorType, requestId: ctx.requestId, sourceAddress: ctx.sourceAddress };
+  await assert.rejects(a.exporter.exportMine(asExportSession, { proof: { challenge: "x".repeat(43), method: "totp", code: "000000" } }),
+    (e) => e.status === 401);                                              // no step-up challenge: refused
+  const su = await a.mfa.beginStepUp(session, ctx);
+  const res = await a.exporter.exportMine(asExportSession, { proof: { challenge: su.challenge, method: "totp", code: a.code(secret) } });
+  assert.equal(res.status, 200);
+  const rid = a.records("data.export").at(-1).rightsRequestId;
+  const row = await a.requestRegister.get(rid);
+  assert.deepEqual([row.subjectId, row.status, row.outcome, row.verificationMethod], ["s1", "closed", "fulfilled", "step-up"]);
+  assert.equal(JSON.parse(res.body.toString("utf8")).contact.email, CONTACT.email);           // 20's contact in the file
+  assert.ok(a.records("auth.stepup").some((r) => r.outcome === "success" && r.actorId === "s1"));
+  assert.ok(!JSON.stringify(a.records()).includes(a.code(secret)));
+});
+
+test("batch 5: 11's tokens ride on a 09 session: validate, rotate (active resets idle), and a reused refresh token revokes the family", async () => {
+  const a = app5();
+  await a.tokenIssuer.checkKeys();
+  const user = await a.password("asha@example.in");
+  const t = await a.tokenIssuer.issue(user.session.sessionId, { clientId: "mobile-app", audience: "orders-api", scope: "orders:read" }, a.publicCtx());
+  const who = await a.tokenValidator.fromRequest({ url: "/api/orders", headers: { authorization: `Bearer ${t.access_token}` } });
+  assert.deepEqual([who.actorId, who.actorType], ["u1", "user"]);
+  a.advance(10 * 60_000);                                                  // 10 of 15 idle minutes
+  const t2 = await a.tokenIssuer.refresh(t.refresh_token, { clientId: "mobile-app", active: true }, a.publicCtx());
+  a.advance(10 * 60_000);                                                  // 20 minutes after sign-in: alive because of `active`
+  const t3 = await a.tokenIssuer.refresh(t2.refresh_token, { clientId: "mobile-app" }, a.publicCtx());
+  await assert.rejects(a.tokenIssuer.refresh(t2.refresh_token, { clientId: "mobile-app" }, a.publicCtx()), (e) => e.status === 400 && e.code === "invalid_grant");
+  await assert.rejects(a.tokenIssuer.refresh(t3.refresh_token, { clientId: "mobile-app" }, a.publicCtx()), (e) => e.status === 400);   // family revoked
+  assert.deepEqual(a.records("token.reuse").map((r) => [r.actorId, r.outcome]), [["u1", "denied"]]);
+  assert.equal(a.records("token.refresh").filter((r) => r.outcome === "success").length, 2);
+  await a.sessionStore.terminateAllFor("u1");                              // 09 ends the session: a new token for it fails
+  await assert.rejects(a.tokenIssuer.issue(user.session.sessionId, { clientId: "mobile-app", audience: "orders-api", scope: "orders:read" }),
+    (e) => e.status >= 400);
+});
+
+test("batch 5: 08's identity eraser runs through the real 17 queue: restricted now, erased after the r.8(3) year, written to the ledger", async () => {
+  const a = app5();
+  const admin = a.auditContext.fromRequest({ session: { actorId: "s2", actorType: "staff" }, requestId: "req-s2", socket: { remoteAddress: "203.0.113.9" }, headers: {} });
+  const { actorId } = await a.actorRegistry.register(admin, { actorType: "user", loginName: "priya.sharma@example.in" });
+  await a.erasureQueue.request({ subjectId: actorId, classIds: ["account.identifiers"], trigger: "request" });
+  const [job] = await a.erasureQueue.statusFor(actorId);
+  const run = await a.erasureQueue.runErasure({ subjectId: actorId, classIds: ["account.identifiers"], trigger: "request" });
+  assert.deepEqual(run.classes.map((c) => [c.status, c.keptReason]), [["restricted", "retention"]]);   // 17's schedule: 365 days
+  assert.deepEqual(await a.actorRegistry.actorForSignIn("priya.sharma@example.in"), { allowed: false, reason: "disabled" });
+  assert.equal(job.classId, "account.identifiers");
+  a.advance(366 * 86_400_000);
+  const due = await a.erasureQueue.runDue();
+  assert.deepEqual(due.results.map((r) => r.status), ["erased"]);
+  assert.equal((await a.actorRegistry.get(actorId)).status, "erased");     // the ID is kept, never reassigned
+  assert.deepEqual(a.erasureLedger.all().map((e) => [e.subjectId, e.classId, e.store]), [[actorId, "account.identifiers", "identity-store"]]);
+  assert.ok(a.records("data.erase").some((r) => r.subjectId === actorId && r.outcome === "success"));
+  assert.ok(!JSON.stringify(a.records()).toLowerCase().includes("priya"));  // 13 holds the opaque ID only
+});
+
+test("batch 5: 15's expiry erases 13's records past the ceiling and keeps the one under a 17 legal hold", async () => {
+  const a = app5();
+  const job = a.auditContext.forJob("svc-mail", { requestId: "job-1" });
+  for (const subjectId of ["u1", "u2"]) await recordUse(a, job, subjectId);                  // real 13 records, with their class
+  for (const r of a.records("data.read")) await a.logStores["audit-db"].append(r);         // the audit-db log store holds 13's table
+  await a.legalHoldRegister.place({ subjectId: "u1", classId: "contact.email", reason: "Case 2027-14", endsAt: "2028-06-30T00:00:00.000Z", placedBy: "s2" });
+  a.advance(400 * 86_400_000);                                             // past the 366-day ceiling (r.8(3) + one job interval)
+  const run = await a.logExpiryJob.run();
+  assert.deepEqual(a.logStores["audit-db"].all().map((r) => r.subjectId), ["u1"]);
+  assert.deepEqual(run.results.map((r) => [r.store, r.status, r.count, r.held]), [["audit-db", "erased", 1, 1]]);
+  const erase = a.records("data.erase").find((r) => r.resourceId === "audit-db");
+  assert.deepEqual([erase.actorId, erase.actorType, erase.purposeId, erase.requestId], ["svc-log-expiry", "service", DUTIES, run.runId]);
+});
+
+test("batch 5: 16's forwarder is every utility's alert sink; the shipper sends 13's records and the alerts, and 15 seals the same digest", async () => {
+  const a = app5();
+  for (const subjectId of ["u1", "u2"]) await recordUse(a, a.auditContext.forJob("svc-mail", { requestId: "job-1" }), subjectId);
+  await a.alertSink.flush();                                               // mfa-provisional, raised by 06 at start
+  const out = await a.shipper.drain();
+  assert.ok(out.sent >= 2, JSON.stringify(out));
+  const audit = a.shipped.find((b) => b.logType === "audit");
+  const alerts = a.shipped.find((b) => b.logType === "alert");
+  assert.deepEqual(audit.records.map((r) => [r.eventType, r.subjectId]), [["data.read", "u1"], ["data.read", "u2"]]);
+  assert.deepEqual(alerts.records.map((r) => r.name), ["mfa-provisional"]);
+  assert.ok(a.alerts.some((x) => x.name === "mfa-provisional"));           // and on call, through the same raise
+  // 15: the batch is the shared LogBatch; its digest is 15's, so seal, verify and shipped agree.
+  const manifest = await a.logIntegrity.seal(audit);
+  assert.equal(manifest.digest, audit.digest);
+  assert.deepEqual(await a.logIntegrity.verifyBatch(audit, manifest), { ok: true, problems: [] });
+  assert.equal(await a.logIntegrity.shipped({ logType: audit.logType, store: audit.store, digest: audit.digest }), true);
+  assert.ok(!a.alerts.some((x) => x.name.startsWith("siem-")));            // nothing dropped, forged or redacted
+});
+
+test("batch 5: 39 seals the Aadhaar number with 05's cipher in the vault, reveals it to the service role with a data.read, and 08's filter masks it", async () => {
+  const a = app5();
+  const user = { actorId: "u1", actorType: "user", requestId: "req-kyc", sourceAddress: "203.0.113.9" };
+  const kept = await a.aadhaar.collect(user, { subjectId: "u1", purposeId: KYC, number: AADHAAR });
+  assert.deepEqual([kept.last4, kept.masked], [AADHAAR.slice(-4), `XXXX XXXX ${AADHAAR.slice(-4)}`]);
+  assert.ok(!JSON.stringify(a.records()).includes(AADHAAR));
+  await assert.rejects(a.aadhaar.reveal(user, { referenceKey: kept.referenceKey, purposeId: KYC }), (e) => e.status === 403);
+  const svc = a.auditContext.forJob("svc-kyc", { requestId: "job-kyc" });
+  const { number } = await a.aadhaar.reveal(svc, { referenceKey: kept.referenceKey, purposeId: KYC });
+  assert.equal(number, AADHAAR);
+  assert.deepEqual(a.records("data.read").map((r) => [r.actorId, r.subjectId, r.purposeId, r.dataClasses]),
+    [["svc-kyc", "u1", KYC, ["identity.aadhaar"]]]);                       // 05's open writes it before the value returns
+  assert.equal(a.redactionFilter.text(`kyc ${AADHAAR}`), "kyc [aadhaar]");  // the one filter (08) masks it in logs
+  await a.erasureQueue.request({ subjectId: "u1", classIds: ["identity.aadhaar"], trigger: "request" });
+  await a.erasureQueue.runErasure({ subjectId: "u1", classIds: ["identity.aadhaar"], trigger: "request" });
+  await assert.rejects(a.aadhaar.reveal(svc, { referenceKey: kept.referenceKey, purposeId: KYC }), (e) => e.status === 404);   // 17 restricted it
+});
+
+test("batch 5: 37's gate over the kit's own tests (20 and 29) maps every result to a T-case: no stale ID, no failure", async () => {
+  const here = fileURLToPath(new URL(".", import.meta.url));
+  const controls = await loadControls(fileURLToPath(new URL("../controls", import.meta.url)));
+  const suites = kitSuites(controls, here).filter((x) => ["20", "29"].includes(x.control));
+  assert.equal(suites.length, 2);
+  const results = await runSuites(suites, { concurrency: 2 });
+  const report = evaluate({ controls, results }, { clockSource: { now: () => new Date("2026-12-30T10:00:00.000Z") }, gate: [] });
+  assert.deepEqual(report.problems.filter((p) => p.severity === "error"), []);
+  assert.equal(report.ok, true);
+  for (const id of ["20", "29"]) assert.ok(report.controls.find((c) => c.id === id).tests.some((t) => t.status === "pass"), id);
 });

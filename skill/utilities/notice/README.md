@@ -104,7 +104,7 @@ R14). The `shownNotice*` fields must never come from the request body.
 | `purposeRegister` | `get(noticePurposeId)` at start-up; `list()`: `id`, `ground`, `dataClasses` of each purpose. `loadRegisters(...).purposeRegister` (27) fits as it is |
 | `recipientRegister` | `list({ purposeIds: purposeId })`: `id`, `name`, `role`, `country`. The 27 lookup fits as it is |
 | `retentionSchedule` (D2 `include`) | `get(classId)` returns `{ retainDays, basis? }`: the same class-keyed schedule 17 erases by (`createRetentionSchedule` in `../erasure/` fits as it is). A class with no row refuses the publish. If 17 is not built yet, create the schedule with that function from your `retention-schedule.json` anyway |
-| `contactSource` | `current()` returns `{ role, name, email, phone?, address?, isDpo }` (see 20); only those fields are copied, and `email` is required |
+| `contactSource` | 20's `createContactSource`: `current(language)` returns `{ role, name, email, phone?, address?, isDpo }` worded for that language (20 D5). `publish` asks once per language variant, before its transaction; only those fields are copied, and `email` is required. A source that ignores the language still fits |
 | `authorizationGuard` | `require(actorId, "notice:publish", undefined, ctx)`; `require(actorId, "consent:write", subjectId, ctx)` for assisted `markShown`. The 07 guard fits as it is |
 | `auditRecorder` | `write(tx, event)` for `notice.published`; `write(event, { onFailure: "closed" })` for `notice.shown` and `notice.sent`. The 13 recorder with its defaults fits as it is |
 | `alertSink` | `raise("notice-tampered", { version, language, reason?, at })` |

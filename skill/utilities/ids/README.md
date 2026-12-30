@@ -30,7 +30,7 @@ Run the tests: `node --test skill/utilities/ids/ids.test.mjs`
 | `recipientIdFor(recipientId, subjectId)`: a different ID per recipient in `recipientRegister` (D6) (R18) | Sending recipients only that ID |
 | `whoIs(ctx, namespace, id)`: 07's guard (`identity:lookup`) first, then the lookup and its `data.read` commit together, or 503 and no answer (R19) | Granting `identity:lookup` to the D7 role only |
 | `findPersonalData`, `checkUrl`, `checkIdSample` for the T10–T12 checks; hits carry the kind and place, never the value | Running them over the access log, URLs, file names, cache keys and queue of a test run |
-| `createRedactionFilter`: emails and phone numbers out of text (26's secrets too), personal fields out of objects (an external ID token's `email`, `name`), opaque IDs kept (R16, R17) | Putting every log writer through it, and passing it to 13's `createAuditRecorder` |
+| `createRedactionFilter`, the kit's one filter (13, 14, 15, 16 take it): emails, Aadhaar-shaped numbers (`[aadhaar]`, 39 R06, run before the phone rule) and phone numbers out of text (26's secrets too), personal fields and keys starting `aadhaar` out of objects (an external ID token's `email`, `name`), opaque IDs kept (R16, R17) | Putting every log writer through it, and passing it to 13's `createAuditRecorder` |
 | `createIdentityEraser`: 17's store eraser for this store: restrict, then erase the mapping and claims; audit records are never touched (R21, R22) | Listing the store in `dataInventory` and `storeErasers` |
 
 **Restrict on doubt.** If the identity store fails, every call is refused with 503 `store_unavailable` and

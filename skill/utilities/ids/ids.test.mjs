@@ -356,6 +356,19 @@ test("T15 (partial) an ID is not a permission: malformed, unknown and restricted
   assert.deepEqual(JSON.parse(answers[0]), { status: 404, body: { error: "not_found", message: "No such record" } });
 });
 
+test("T12 the one redactionFilter also masks Aadhaar-shaped numbers (39 R06), before the phone rule, and keeps opaque IDs", () => {
+  const filter = createRedactionFilter();
+  const AADHAAR = "234123412346";                                              // Verhoeff-valid
+  for (const n of [AADHAAR, "2341 2341 2346", "2341-2341-2346", "987654321098", "919876543210"])   // checksum or not; Aadhaar before phone
+    assert.equal(filter.text(`kyc ${n} done`), "kyc [aadhaar] done", n);
+  assert.equal(filter.text(`call ${PHONE}`), "call [phone]");
+  assert.equal(filter.text("order 1234567890123"), "order 1234567890123");     // 13 digits: not Aadhaar-shaped
+  const id = newPublicId();
+  assert.ok(filter.text(`actor ${id}`).includes(id));
+  assert.deepEqual(filter.clean({ aadhaarNumber: "x", Aadhaar_No: "y", num: Number(AADHAAR), note: `n ${AADHAAR}`, count: 12 }),
+    { aadhaarNumber: "[redacted]", Aadhaar_No: "[redacted]", num: "[aadhaar]", note: "n [aadhaar]", count: 12 });
+});
+
 test("T16 after erasure the audit trail keeps only the opaque ID; the mapping is restricted, then deleted when 17 erases", async () => {
   const a = setup();
   const { actorId } = await a.actors.register(a.admin, person(EMAIL, { businessCodes: ["CUST-77"] }));
