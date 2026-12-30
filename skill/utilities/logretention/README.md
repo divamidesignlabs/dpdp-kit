@@ -107,7 +107,11 @@ export const logMonitor = createLogMonitor({ alertSink, clockSource }, { maxDrif
 ```
 
 ```ts
-// A route: the actor comes from the server session (auditContext), never the body.
+// server/src/routes/logs.ts: the actor comes from the server session (auditContext), never the body.
+import { toHttp } from "../../../dpdp-kit/skill/utilities/logretention/logretention.mjs";
+import { logReader } from "../dpdp/logs.js";
+import { auditContext } from "../dpdp/audit.js";
+
 app.get("/admin/logs/:logType", async (req, res) => {
   const ctx = { ...auditContext.fromRequest(req), purposeId: "security-monitoring" };
   try { res.json(await logReader.read(ctx, { logType: req.params.logType, from: req.query.from, subjectId: req.query.subjectId })); }
